@@ -480,7 +480,6 @@ internal class ImageStackLifecycleCoordinator(
                 false
             } else {
                 ModelDownloadService.start(appCtx, imageModel.id)
-                true
             }
         }
         if (!started) return false

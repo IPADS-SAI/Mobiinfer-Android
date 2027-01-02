@@ -256,6 +256,7 @@
 <string name="model_download_discarding">Dateien dieses Downloads werden gelöscht…</string>
 <string name="model_download_installing">Modelldateien werden installiert…</string>
 <string name="model_download_stopping">Download wird angehalten…</string>
+<string name="model_download_time_limit">Zeitlimit für Hintergrunddownloads erreicht. Öffne die App erneut, um fortzufahren.</string>
 <string name="model_download_discard_failed">Einige Dateien dieses Downloads konnten nicht gelöscht werden</string>
 <string name="model_download_discarded">Dateien dieses Downloads gelöscht</string>
 <string name="model_delete_residual_files">Einige Modelldateien konnten nicht gelöscht werden</string>

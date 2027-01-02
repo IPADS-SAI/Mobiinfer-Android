@@ -198,8 +198,13 @@ internal class InlineDownloadCoordinator(
                         return@withDownloadNotification
                     }
                     if (attachToRunningDownload(card)) return@withDownloadNotification
-                    showRunningDownload(card, 0f, activity.getString(R.string.download_preparing))
-                    ModelDownloadService.start(activity, modelId, backend)
+                    if (ModelDownloadService.start(activity, modelId, backend)) {
+                        showRunningDownload(card, 0f, activity.getString(R.string.download_preparing))
+                    } else {
+                        // No transfer to observe. Leave the paused card intact.
+                        onRestorePendingDraft(false)
+                        enableInput(true)
+                    }
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -281,6 +286,12 @@ internal class InlineDownloadCoordinator(
                         chatAdapter.updateDownloadProgress(card.id, status.fraction, status.message)
                     }
                     is ModelDownloadController.Status.Paused -> {
+                        if (status.resumeRejected) {
+                            showPausedDownload(status.progress)
+                            onRestorePendingDraft(false)
+                            enableInput(true)
+                            return@collect
+                        }
                         val snapshot = resumableProgress(card)
                         if (inlineDownload !== card || card.loadToken != currentConversationToken() ||
                             ModelDownloadController.statusFor(modelId) != status
@@ -298,15 +309,17 @@ internal class InlineDownloadCoordinator(
                     }
                     is ModelDownloadController.Status.Failed -> {
                         finishRunningDownload()
-                        Toast.makeText(
-                            activity,
-                            AppErrorFormatter.formatDownloadFailure(
-                                context = activity,
-                                error = status.error,
-                                fallbackMessage = status.message,
-                            ),
-                            Toast.LENGTH_LONG
-                        ).show()
+                        if (!status.alreadyReported) {
+                            Toast.makeText(
+                                activity,
+                                AppErrorFormatter.formatDownloadFailure(
+                                    context = activity,
+                                    error = status.error,
+                                    fallbackMessage = status.message,
+                                ),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                         onRestorePendingDraft(false)
                     }
                     is ModelDownloadController.Status.Cancelled -> {

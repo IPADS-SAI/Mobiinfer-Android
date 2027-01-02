@@ -2502,7 +2502,8 @@ class ModelManagerActivity : AppCompatActivity() {
                                     if (status.discardedFiles) R.string.model_download_discarded else R.string.toast_no_files_to_delete,
                                     Toast.LENGTH_SHORT,
                                 ).show()
-                            is ModelDownloadController.Status.Failed ->
+                            is ModelDownloadController.Status.Failed -> {
+                                if (status.alreadyReported) continue
                                 Toast.makeText(
                                     this@ModelManagerActivity,
                                     AppErrorFormatter.formatDownloadFailure(
@@ -2512,6 +2513,7 @@ class ModelManagerActivity : AppCompatActivity() {
                                     ),
                                     Toast.LENGTH_LONG
                                 ).show()
+                            }
                             else -> Unit
                         }
                     }

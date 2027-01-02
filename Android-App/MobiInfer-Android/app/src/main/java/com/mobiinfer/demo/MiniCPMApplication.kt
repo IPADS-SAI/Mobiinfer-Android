@@ -97,11 +97,13 @@ class MiniCPMApplication : Application() {
     private fun trackForegroundActivities() {
         val tracker = ImageIdleReleaseController.ProcessForegroundTracker(
             onProcessForeground = {
+                ModelDownloadService.budget.onForeground()
                 OmniWarmSessions.onAppForeground()
                 ImageIdleReleaseController.onForeground()
                 _isInBackground.value = false
             },
             onProcessBackground = {
+                ModelDownloadService.budget.onBackground()
                 OmniWarmSessions.onAppBackground()
                 ImageIdleReleaseController.onBackground()
                 _isInBackground.value = true

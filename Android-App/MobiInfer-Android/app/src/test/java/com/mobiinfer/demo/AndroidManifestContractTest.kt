@@ -24,6 +24,10 @@ class AndroidManifestContractTest {
                 .associateBy { it.getAttributeNS(android, "name") }
         }
         val services = attributes("service")
+        val download = services.getValue(".ModelDownloadService")
+        assertEquals("false", download.getAttributeNS(android, "exported"))
+        assertEquals("dataSync", download.getAttributeNS(android, "foregroundServiceType"))
+        assertTrue("android.permission.FOREGROUND_SERVICE_DATA_SYNC" in attributes("uses-permission"))
         val screen = services.getValue(".OmniScreenShareService")
         assertEquals("false", screen.getAttributeNS(android, "exported"))
         assertEquals(setOf("mediaProjection", "microphone"),

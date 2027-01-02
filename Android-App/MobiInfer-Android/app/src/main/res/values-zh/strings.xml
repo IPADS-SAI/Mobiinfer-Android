@@ -268,6 +268,7 @@
     <string name="model_download_discarding">正在删除本次下载的文件…</string>
     <string name="model_download_installing">正在安装模型文件…</string>
     <string name="model_download_stopping">正在停止下载…</string>
+    <string name="model_download_time_limit">后台下载已达时限。请重新打开应用后继续下载。</string>
     <string name="model_download_discard_failed">未能删除本次下载的全部文件</string>
     <string name="model_download_discarded">本次下载的文件已删除</string>
     <string name="model_delete_residual_files">部分模型文件未能删除</string>
