@@ -15,6 +15,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -56,6 +57,102 @@ class LocalServerChatClientTest {
         } finally {
             server.stop(0)
             executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun largeMultimodalRequestMatchesOriginalJsonOverLoopback() {
+        // Reuse inputs so a 40 MiB wire body fits even in a 64 MiB test JVM.
+        val imageBlock = "A+/B".repeat(2048)
+        val uri = "data:image/jpeg;base64," + imageBlock.repeat(256)
+        val textBlock = "z".repeat(8192)
+        val text = "报告\n\"🧪\\" + textBlock.repeat(128)
+        val turn = LocalServerChatClient.ChatMessage.User(text, listOf(uri, uri))
+        val request = LocalServerChatClient.ChatCompletionRequest(
+            model = "m",
+            messages = List(8) { turn },
+            includeUsage = false,
+            mobiProgress = false,
+        )
+        val result = AtomicReference<Throwable?>()
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    try {
+                        assertNull(exchange.requestHeaders.getFirst("Transfer-Encoding"))
+                        val length = exchange.requestHeaders.getFirst("Content-Length").toInt()
+                        var received = 0
+                        exchange.requestBody.use { input ->
+                            fun expect(value: String) {
+                                val bytes = value.toByteArray()
+                                assertArrayEquals(bytes, input.readNBytes(bytes.size))
+                                received += bytes.size
+                            }
+                            expect("""{"model":"m","stream":true,"messages":[""")
+                            repeat(8) { i ->
+                                if (i != 0) expect(",")
+                                expect("""{"role":"user","content":[""")
+                                repeat(2) {
+                                    expect("""{"type":"image_url","image_url":{"url":"data:image/jpeg;base64,""")
+                                    repeat(256) { expect(imageBlock) }
+                                    expect(""""}},""")
+                                }
+                                expect("""{"type":"text","text":"报告\n\"🧪\\""")
+                                repeat(128) { expect(textBlock) }
+                                expect(""""}]}""")
+                            }
+                            expect("]}")
+                            assertEquals(-1, input.read())
+                        }
+                        assertEquals(length, received)
+                    } catch (failure: Throwable) {
+                        result.set(failure)
+                    }
+                    val response = "data: [DONE]\n\n".toByteArray()
+                    exchange.sendResponseHeaders(200, response.size.toLong())
+                    exchange.responseBody.use { it.write(response) }
+                }
+            }
+        ) { port ->
+            val events = mutableListOf<LocalServerChatClient.StreamEvent>()
+            val completed = LocalServerChatClient.streamChatCompletion(port, "token", request) { events.add(it) }
+            result.get()?.let { throw it }
+            assertEquals(completed, events.single())
+        }
+    }
+
+    @Test
+    fun disconnectedUploadDoesNotReplayOrDeliverStaleEvents() {
+        val attempts = AtomicInteger()
+        val prompt = LocalServerChatClient.ChatMessage.User("x".repeat(1024 * 1024))
+        val request = LocalServerChatClient.ChatCompletionRequest("m", List(8) { prompt })
+        withLoopbackServer(
+            configure = { server ->
+                server.createContext("/v1/chat/completions") { exchange ->
+                    if (attempts.incrementAndGet() == 1) {
+                        exchange.requestBody.readNBytes(64)
+                        exchange.close()
+                    } else {
+                        exchange.requestBody.use { it.readBytes() }
+                        val response = "data: [DONE]\n\n".toByteArray()
+                        exchange.sendResponseHeaders(200, response.size.toLong())
+                        exchange.responseBody.use { it.write(response) }
+                    }
+                }
+            }
+        ) { port ->
+            try {
+                LocalServerChatClient.streamChatCompletion(port, "token", request) { fail("Unexpected $it") }
+                fail("Expected a failed POST")
+            } catch (e: IOException) {
+                assertFalse(e is LocalServerChatClient.LocalServerHttpException)
+            }
+            assertEquals(1, attempts.get())
+            val events = mutableListOf<LocalServerChatClient.StreamEvent>()
+            val retry = request.copy(messages = emptyList())
+            val completed = LocalServerChatClient.streamChatCompletion(port, "token", retry) { events.add(it) }
+            assertEquals(completed, events.single())
+            assertEquals(2, attempts.get())
         }
     }
 

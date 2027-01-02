@@ -15,6 +15,9 @@ import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.InputStreamReader
+import java.io.OutputStream
+import java.io.StringWriter
+import java.io.Writer
 import java.net.HttpRetryException
 import java.net.HttpURLConnection
 import java.net.Proxy
@@ -54,6 +57,9 @@ object LocalServerChatClient {
     const val DEFAULT_STATUS_TIMEOUT_MS = 500
     const val DEFAULT_PREWARM_READ_TIMEOUT_MS = 30_000
 
+    // Match the embedded cpp-httplib CPPHTTPLIB_PAYLOAD_MAX_LENGTH (decoded body).
+    private const val MAX_REQUEST_BYTES = 100 * 1024 * 1024
+    private const val REQUEST_BUFFER_CHARS = 8192
     private const val MAX_ERROR_BODY_BYTES = 8 * 1024
     private const val MAX_STATUS_BODY_BYTES = 16 * 1024
     private const val MAX_SSE_EVENT_BYTES = 4 * 1024 * 1024
@@ -223,12 +229,61 @@ object LocalServerChatClient {
         return trimmed
     }
 
+    /** For small JSON fixtures only. Network requests always use [writeChatRequest]. */
+    internal fun serializeChatRequest(request: ChatCompletionRequest): String =
+        StringWriter().also { writeRequestJson(it, request, validatedTools(request)) }.toString()
+
+    private fun validatedTools(request: ChatCompletionRequest): String? {
+        val json = request.toolsRawJson?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        require(MinimalJson.parse(json) is List<*>) { "toolsRawJson must be a valid JSON array" }
+        return json
+    }
+
     /**
-     * Deterministically serializes [request] into an OpenAI `/v1/chat/completions` JSON
-     * body with fixed field ordering so repeated prefixes remain byte-identical across turns.
+     * Count the exact escaped UTF-8 bytes before opening the socket. cpp-httplib
+     * collects even chunked bodies in memory and caps both encodings at 100 MiB.
+     * Reusing the encoder also keeps Content-Length correct across surrogate pairs.
      */
-    fun serializeChatRequest(request: ChatCompletionRequest): String {
-        val sb = StringBuilder(512)
+    internal suspend fun writeChatRequest(
+        request: ChatCompletionRequest,
+        openStream: (contentLength: Int) -> OutputStream,
+    ) {
+        val context = currentCoroutineContext()
+        context.ensureActive()
+        val tools = validatedTools(request)
+
+        fun encode(destination: OutputStream?): Int {
+            var size = 0
+            val sink = object : OutputStream() {
+                override fun write(b: Int) = write(byteArrayOf(b.toByte()), 0, 1)
+
+                override fun write(bytes: ByteArray, off: Int, len: Int) {
+                    context.ensureActive()
+                    if (len > MAX_REQUEST_BYTES - size) {
+                        throw LocalServerHttpException(413, "Chat request exceeds 100 MiB. Reduce history or images.")
+                    }
+                    destination?.write(bytes, off, len)
+                    size += len
+                }
+            }
+            val writer = sink.writer(StandardCharsets.UTF_8).buffered(REQUEST_BUFFER_CHARS)
+            writeRequestJson(writer, request, tools)
+            // Close the encoder only on success. Closing it after a failed flush
+            // could retry a partial write. The caller owns the actual stream.
+            writer.close()
+            return size
+        }
+
+        val length = encode(null)
+        context.ensureActive()
+        openStream(length).use { output ->
+            if (encode(output) != length) throw IOException("Chat request length changed during upload")
+            output.flush()
+        }
+    }
+
+    /** Fixed field order preserves byte-identical prefixes across turns. */
+    private fun writeRequestJson(sb: Writer, request: ChatCompletionRequest, toolsJson: String?) {
         sb.append('{')
         appendJsonField(sb, "model", request.model, first = true)
         appendJsonBoolField(sb, "stream", true)
@@ -247,14 +302,12 @@ object LocalServerChatClient {
 
         val maxTokens = request.maxTokens
         if (maxTokens != null && maxTokens > 0) {
-            sb.append(",\"max_tokens\":").append(maxTokens)
+            sb.append(",\"max_tokens\":").append(maxTokens.toString())
         }
 
-        val toolsJson = request.toolsRawJson?.trim()
-        if (!toolsJson.isNullOrEmpty()) {
-            val parsedTools = MinimalJson.parse(toolsJson)
-            require(parsedTools is List<*>) { "toolsRawJson must be a valid JSON array" }
-            sb.append(",\"tools\":").append(toolsJson)
+        if (toolsJson != null) {
+            sb.append(",\"tools\":")
+            sb.writeRun(toolsJson, 0, toolsJson.length)
         }
 
         val toolChoice = request.toolChoice?.trim()
@@ -277,7 +330,7 @@ object LocalServerChatClient {
             sb.append(",\"temperature\":").append(formatFloatNumber(temp))
         }
         sampling.topK?.let { topK ->
-            sb.append(",\"top_k\":").append(topK)
+            sb.append(",\"top_k\":").append(topK.toString())
         }
         sampling.topP?.takeIf { it.isFinite() }?.let { topP ->
             sb.append(",\"top_p\":").append(formatFloatNumber(topP))
@@ -286,11 +339,10 @@ object LocalServerChatClient {
             sb.append(",\"repeat_penalty\":").append(formatFloatNumber(pen))
         }
         sampling.seed?.let { seed ->
-            sb.append(",\"seed\":").append(seed)
+            sb.append(",\"seed\":").append(seed.toString())
         }
 
         sb.append('}')
-        return sb.toString()
     }
 
     /**
@@ -312,7 +364,6 @@ object LocalServerChatClient {
     ): StreamEvent.Completed = withCancellationRaceBoundary {
         val url = buildLoopbackUrl(host, port, PATH_CHAT_COMPLETIONS)
         val cleanToken = sanitizeHeaderValue(internalToken)
-        val bodyBytes = serializeChatRequest(request).toByteArray(StandardCharsets.UTF_8)
 
         withContext(ioDispatcher) {
             currentCoroutineContext().ensureActive()
@@ -349,9 +400,9 @@ object LocalServerChatClient {
             }
 
             try {
-                conn.outputStream.use { out ->
-                    out.write(bodyBytes)
-                    out.flush()
+                writeChatRequest(request) { length ->
+                    conn.setFixedLengthStreamingMode(length)
+                    conn.outputStream
                 }
                 currentCoroutineContext().ensureActive()
 
@@ -377,7 +428,10 @@ object LocalServerChatClient {
                         null
                     }
                     val errText = try {
-                        errStream?.use { readBoundedUtf8(it, MAX_ERROR_BODY_BYTES) }.orEmpty()
+                        // Some runtimes discard the 401 body when an upload cannot
+                        // be replayed. Keep the HTTP reason without resending the POST.
+                        errStream?.use { readBoundedUtf8(it, MAX_ERROR_BODY_BYTES) }
+                            ?: if (status == HttpURLConnection.HTTP_UNAUTHORIZED) conn.responseMessage.orEmpty() else ""
                     } catch (_: IOException) {
                         ""
                     }
@@ -816,7 +870,7 @@ object LocalServerChatClient {
         return out.toString(StandardCharsets.UTF_8.name())
     }
 
-    private fun appendMessageJson(sb: StringBuilder, msg: ChatMessage) {
+    private fun appendMessageJson(sb: Writer, msg: ChatMessage) {
         sb.append('{')
         appendJsonField(sb, "role", msg.role, first = true)
         when (msg) {
@@ -879,20 +933,31 @@ object LocalServerChatClient {
         sb.append('}')
     }
 
-    private fun appendJsonField(sb: StringBuilder, key: String, value: String, first: Boolean = false) {
+    private fun appendJsonField(sb: Writer, key: String, value: String, first: Boolean = false) {
         if (!first) sb.append(',')
         appendJsonString(sb, key)
         sb.append(':')
         appendJsonString(sb, value)
     }
 
-    private fun appendJsonBoolField(sb: StringBuilder, key: String, value: Boolean) {
+    private fun appendJsonBoolField(sb: Writer, key: String, value: Boolean) {
         sb.append(',')
         appendJsonString(sb, key)
         sb.append(':').append(if (value) "true" else "false")
     }
 
-    private fun appendJsonString(sb: StringBuilder, raw: String) {
+    // Writer.append(CharSequence, start, end) can allocate a substring. Keep even
+    // a single unescaped Base64 run bounded on writers that copy the input range.
+    private fun Writer.writeRun(raw: String, start: Int, end: Int) {
+        var offset = start
+        while (offset < end) {
+            val count = minOf(end - offset, REQUEST_BUFFER_CHARS)
+            write(raw, offset, count)
+            offset += count
+        }
+    }
+
+    private fun appendJsonString(sb: Writer, raw: String) {
         sb.append('"')
         // Scan for characters that need escaping, then bulk-append the unchanged
         // runs. Image data URIs are multi-megabyte base64 strings with no escapes,
@@ -917,12 +982,12 @@ object LocalServerChatClient {
                 }
             }
             if (escaped != null) {
-                if (i > runStart) sb.append(raw, runStart, i)
+                if (i > runStart) sb.writeRun(raw, runStart, i)
                 sb.append(escaped)
                 runStart = i + 1
             }
         }
-        if (runStart < raw.length) sb.append(raw, runStart, raw.length)
+        if (runStart < raw.length) sb.writeRun(raw, runStart, raw.length)
         sb.append('"')
     }
 
