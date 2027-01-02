@@ -1,11 +1,18 @@
 package com.mobiinfer.demo.math
 
+import org.commonmark.node.AbstractVisitor
+import org.commonmark.node.Code
+import org.commonmark.node.FencedCodeBlock
+import org.commonmark.node.IndentedCodeBlock
+import org.commonmark.parser.Parser
+import java.util.BitSet
+
 /**
  * Extracts LaTeX math segments from Markdown BEFORE CommonMark parsing so that
  * Markdown emphasis (`_`, `*`), line-break/escape rules (`\\`, `\[`, `\]`, `\(`,
  * `\)`, `\{`, `\}`), and tables do not corrupt LaTeX syntax.
  *
- * Supported delimiters (outside fenced code blocks and inline code spans):
+ * Supported delimiters (outside code blocks and inline code spans):
  * - Display math: `$$...$$` and `\[...\]` (single-line or multi-line)
  * - Inline math:  `\(...\)` and currency-safe `$...$`
  */
@@ -14,6 +21,8 @@ internal object MarkdownMathExtractor {
     private const val SENTINEL_OPEN = '\uE000'
     private const val SENTINEL_CLOSE = '\uE001'
     private const val BASE_TAG = "MBM"
+    private val codeParser by lazy { Parser.builder().build() }
+    private val mathDelimiter = Regex("""\$|\\[()\[\]]""")
 
     internal data class MathSegment(
         val id: Int,
@@ -41,81 +50,22 @@ internal object MarkdownMathExtractor {
         }
 
         val tokenPrefix = chooseCollisionFreePrefix(markdown)
+        val codeDelimiters = findCodeDelimiters(markdown, tokenPrefix)
         val segments = ArrayList<MathSegment>()
         val out = StringBuilder(markdown.length + 32)
 
         val n = markdown.length
         var i = 0
-        var atLineStart = true
-        var inFencedCode = false
-        var fenceChar = '\u0000'
-        var fenceLen = 0
-
+        fun closesOutsideCode(close: Int): Boolean {
+            if (close < 0) return false
+            val nextCode = codeDelimiters.nextSetBit(i)
+            return nextCode < 0 || nextCode > close
+        }
         while (i < n) {
-            if (atLineStart) {
-                val fence = matchFenceAtLineStart(markdown, i)
-                if (fence != null) {
-                    val lineEnd = findLineEnd(markdown, i)
-                    if (!inFencedCode) {
-                        inFencedCode = true
-                        fenceChar = fence.first
-                        fenceLen = fence.second
-                    } else if (fence.first == fenceChar && fence.second >= fenceLen &&
-                        isBlankRange(markdown, i + fence.third, lineEnd)
-                    ) {
-                        inFencedCode = false
-                        fenceChar = '\u0000'
-                        fenceLen = 0
-                    }
-                    out.append(markdown, i, lineEnd)
-                    i = lineEnd
-                    if (i < n && markdown[i] == '\n') {
-                        out.append('\n')
-                        i++
-                    }
-                    atLineStart = true
-                    continue
-                }
-            }
-
-            if (inFencedCode) {
-                val lineEnd = findLineEnd(markdown, i)
-                out.append(markdown, i, lineEnd)
-                i = lineEnd
-                if (i < n && markdown[i] == '\n') {
-                    out.append('\n')
-                    i++
-                    atLineStart = true
-                } else {
-                    atLineStart = false
-                }
-                continue
-            }
-
             val ch = markdown[i]
-
-            if (ch == '\n') {
-                out.append('\n')
+            if (codeDelimiters[i]) {
+                out.append(ch)
                 i++
-                atLineStart = true
-                continue
-            }
-
-            // Inline code span (`...`): copy verbatim so `$x$` inside backticks is untouched.
-            if (ch == '`') {
-                val tickEnd = skipSameChar(markdown, i, '`')
-                val tickCount = tickEnd - i
-                val closeEnd = findInlineCodeClose(markdown, tickEnd, tickCount)
-                if (closeEnd > 0) {
-                    out.append(markdown, i, closeEnd)
-                    i = closeEnd
-                    atLineStart = false
-                    continue
-                }
-                // Unclosed backticks: emit literally.
-                out.append(markdown, i, tickEnd)
-                i = tickEnd
-                atLineStart = false
                 continue
             }
 
@@ -127,19 +77,17 @@ internal object MarkdownMathExtractor {
                         // Two backslashes: preserve both so `\\[` is not treated as `\[` math.
                         out.append("\\\\")
                         i += 2
-                        atLineStart = false
                         continue
                     }
                     '$' -> {
                         // Escaped currency dollar `\$`: leave for CommonMark to unescape.
                         out.append("\\$")
                         i += 2
-                        atLineStart = false
                         continue
                     }
                     '[' -> {
                         val closeIdx = findEscapedClose(markdown, i + 2, ']')
-                        if (closeIdx >= 0) {
+                        if (closesOutsideCode(closeIdx)) {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
@@ -147,21 +95,19 @@ internal object MarkdownMathExtractor {
                                 val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                                 i = closeIdx + 2
-                                atLineStart = false
                                 continue
                             }
                         }
                     }
                     '(' -> {
                         val closeIdx = findEscapedClose(markdown, i + 2, ')', abortOnBlankLine = true)
-                        if (closeIdx >= 0) {
+                        if (closesOutsideCode(closeIdx)) {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
                                 val inTable = isTableRowLine(markdown, i)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                                 i = closeIdx + 2
-                                atLineStart = false
                                 continue
                             }
                         }
@@ -172,7 +118,7 @@ internal object MarkdownMathExtractor {
             // Display math `$$...$$`
             if (ch == '$' && i + 1 < n && markdown[i + 1] == '$') {
                 val closeIdx = findDoubleDollarClose(markdown, i + 2)
-                if (closeIdx >= 0) {
+                if (closesOutsideCode(closeIdx)) {
                     val latex = markdown.substring(i + 2, closeIdx).trim()
                     if (latex.isNotEmpty()) {
                         val raw = markdown.substring(i, closeIdx + 2)
@@ -180,28 +126,25 @@ internal object MarkdownMathExtractor {
                         val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                         i = closeIdx + 2
-                        atLineStart = false
                         continue
                     }
                 }
                 // Empty `$$` or unclosed `$$`: emit literally.
                 out.append("$$")
                 i += 2
-                atLineStart = false
                 continue
             }
 
             // Currency-safe inline math `$...$`
             if (ch == '$') {
                 val closeIdx = findSingleDollarClose(markdown, i + 1)
-                if (closeIdx >= 0) {
+                if (closesOutsideCode(closeIdx)) {
                     val latex = markdown.substring(i + 1, closeIdx)
                     if (latex.isNotBlank()) {
                         val raw = markdown.substring(i, closeIdx + 1)
                         val inTable = isTableRowLine(markdown, i)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                         i = closeIdx + 1
-                        atLineStart = false
                         continue
                     }
                 }
@@ -209,13 +152,46 @@ internal object MarkdownMathExtractor {
 
             out.append(ch)
             i++
-            atLineStart = false
         }
 
         if (segments.isEmpty()) {
             return ExtractedMarkdown(markdown, emptyList(), "")
         }
         return ExtractedMarkdown(out.toString(), segments, tokenPrefix)
+    }
+
+    /**
+     * CommonMark 0.13 has no source spans. Tag possible math delimiters in a
+     * temporary parse and recover their original offsets from code literals.
+     * Tags follow the delimiter, so code fences, indentation and backtick runs
+     * stay intact. Only the original source is used for output and LaTeX.
+     */
+    private fun findCodeDelimiters(markdown: String, prefix: String): BitSet {
+        val offsets = BitSet()
+        if (!markdown.contains('`') && !markdown.contains("~~~") &&
+            !markdown.contains("    ") && !markdown.contains('\t')
+        ) return offsets
+        if (!mathDelimiter.containsMatchIn(markdown)) return offsets
+
+        val tagged = mathDelimiter.replace(markdown) {
+            it.value + buildToken(prefix, it.range.first)
+        }
+        val marker = Regex(Regex.escape(prefix) + "([0-9]+)" + SENTINEL_CLOSE)
+        fun collect(literal: String) {
+            for (match in marker.findAll(literal)) {
+                val offset = match.groupValues[1].toIntOrNull() ?: continue
+                if (offset in markdown.indices) offsets.set(offset)
+            }
+        }
+        codeParser.parse(tagged).accept(object : AbstractVisitor() {
+            override fun visit(code: Code) { collect(code.literal) }
+            override fun visit(code: IndentedCodeBlock) { collect(code.literal) }
+            override fun visit(code: FencedCodeBlock) {
+                collect(code.info)
+                collect(code.literal)
+            }
+        })
+        return offsets
     }
 
     private fun emitPlaceholder(
@@ -274,80 +250,12 @@ internal object MarkdownMathExtractor {
         return prefix
     }
 
-    /**
-     * Matches up to 3 leading spaces followed by >= 3 backticks or tildes.
-     * Returns Triple(fenceChar, fenceLen, offsetAfterFence) or null.
-     */
-    private fun matchFenceAtLineStart(s: String, lineStart: Int): Triple<Char, Int, Int>? {
-        val n = s.length
-        var p = lineStart
-        var spaces = 0
-        while (p < n && s[p] == ' ' && spaces < 3) {
-            spaces++
-            p++
-        }
-        if (p >= n) return null
-        val fc = s[p]
-        if (fc != '`' && fc != '~') return null
-        val end = skipSameChar(s, p, fc)
-        val len = end - p
-        if (len < 3) return null
-        // Backtick info string cannot itself contain backticks (CommonMark §4.5).
-        if (fc == '`') {
-            val lineEnd = findLineEnd(s, end)
-            for (k in end until lineEnd) {
-                if (s[k] == '`') return null
-            }
-        }
-        return Triple(fc, len, end - lineStart)
-    }
-
-    private fun skipSameChar(s: String, start: Int, target: Char): Int {
-        var p = start
-        while (p < s.length && s[p] == target) p++
-        return p
-    }
-
-    private fun findLineEnd(s: String, start: Int): Int {
-        var p = start
-        while (p < s.length && s[p] != '\n') p++
-        return p
-    }
-
-    private fun isBlankRange(s: String, start: Int, end: Int): Boolean {
-        for (k in start until end) {
-            val c = s[k]
-            if (c != ' ' && c != '\t' && c != '\r') return false
-        }
-        return true
-    }
-
     private fun isBlankLineAt(s: String, p: Int): Boolean {
         if (s[p] != '\n') return false
         val n = s.length
         var q = p + 1
         while (q < n && (s[q] == ' ' || s[q] == '\t' || s[q] == '\r')) q++
         return q < n && s[q] == '\n'
-    }
-
-    private fun findInlineCodeClose(s: String, start: Int, tickCount: Int): Int {
-        val n = s.length
-        var p = start
-        while (p < n) {
-            if (isBlankLineAt(s, p)) {
-                return -1
-            }
-            if (s[p] == '`') {
-                val end = skipSameChar(s, p, '`')
-                if (end - p == tickCount) {
-                    return end
-                }
-                p = end
-                continue
-            }
-            p++
-        }
-        return -1
     }
 
     private fun findDoubleDollarClose(s: String, start: Int): Int {
