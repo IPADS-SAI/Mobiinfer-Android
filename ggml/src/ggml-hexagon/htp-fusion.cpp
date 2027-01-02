@@ -1089,14 +1089,14 @@ void htp_fusion_tag_graph(struct ggml_cgraph * graph) {
             }
         }
 
-        // Prefill SSM conv + tail-state CPY pattern (Qwen3.5 / Sage-A1.5):
-        // CONCAT(state[3,C], transpose(x)[T,C]) -> conv_input[3+T,C] (T >= 16),
+        // SSM conv + tail-state CPY pattern (Qwen3.5 / Sage-A1.5, decode & prefill):
+        // CONCAT(state[3,C], transpose(x)[T,C]) -> conv_input[3+T,C] (T >= 1, ne[0] >= 4),
         // consumed by exactly 1 single-use non-output VIEW[3,C] -> CPY strictly BEFORE 1 SSM_CONV
         // (cpy_idx < ssm_idx guarantees CONCAT and SSM_CONV are non-adjacent, so only the
         // 3-op htp_fusion_try_fuse_concat_cpy_ssm_conv rule can elide CONCAT together with CPY).
         if (op == GGML_OP_CONCAT && (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
             node->type == GGML_TYPE_F32 && node->ne[2] == 1 && node->ne[3] == 1 &&
-            node->ne[0] >= 19 && (node->ne[1] & 31) == 0 &&
+            node->ne[0] >= 4 && (node->ne[1] & 31) == 0 &&
             ggml_node_get_use_count(graph, i) == 2) {
             int ssm_uses = 0;
             int cpy_view_uses = 0;
