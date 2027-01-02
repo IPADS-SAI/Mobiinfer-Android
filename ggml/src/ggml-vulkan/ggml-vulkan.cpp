@@ -2922,10 +2922,15 @@ struct vk_instance_t {
     std::vector<bool>   device_supports_membudget;
     std::once_flag device_init[GGML_VK_MAX_DEVICES];
     vk_device devices[GGML_VK_MAX_DEVICES];
+    // Set once a device outlives teardown (another owner, or unverified GPU work
+    // left it deliberately alive). The instance must then never be destroyed.
+    bool keep_instance = false;
 
-    ~vk_instance_t() {
+    // Idempotent: called by the shutdown guards and by the destructor.
+    void destroy() {
         bool all_devices_destroyed = true;
-        for (auto & device : devices) {
+        for (auto & slot : devices) {
+            vk_device device = std::atomic_exchange(&slot, vk_device{});
             if (!device) {
                 continue;
             }
@@ -2940,9 +2945,17 @@ struct vk_instance_t {
             all_devices_destroyed &= !retired && device.use_count() == 1;
             device.reset();
         }
-        if (instance && all_devices_destroyed) {
-            instance.destroy();
+        if (!all_devices_destroyed) {
+            keep_instance = true;
         }
+        if (instance && !keep_instance) {
+            instance.destroy();
+            instance = nullptr;
+        }
+    }
+
+    ~vk_instance_t() {
+        destroy();
     }
 };
 
@@ -7038,8 +7051,16 @@ static vk_device ggml_vk_get_device(size_t idx) {
         std::atomic_store(&vk_instance.devices[idx], std::move(device));
     });
 
+    // Tear down Vulkan devices before lazily dlopen'd ICD/compiler libraries
+    // run their own atexit destructors (LIFO order relative to vkCreateDevice).
+    static struct vk_device_shutdown_guard {
+        ~vk_device_shutdown_guard() {
+            vk_instance.destroy();
+        }
+    } device_shutdown_guard;
+
     // The slot is immutable after call_once publishes it.
-    return vk_instance.devices[idx];
+    return std::atomic_load(&vk_instance.devices[idx]);
 }
 
 static void ggml_vk_print_gpu_info(size_t idx) {
@@ -7489,6 +7510,14 @@ static void ggml_vk_instance_init() {
             throw;
         }
     });
+
+    // Tear down VkInstance before lazily dlopen'd ICD libraries run their own
+    // atexit destructors (LIFO order relative to vkCreateInstance).
+    static struct vk_instance_shutdown_guard {
+        ~vk_instance_shutdown_guard() {
+            vk_instance.destroy();
+        }
+    } instance_shutdown_guard;
 }
 
 static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
