@@ -1929,6 +1929,58 @@ static void test_hyperos_dmabuf_cap_vision_policy() {
     }
 }
 
+static void test_app_kv_cache_pref_lowbit_and_mixed() {
+    const std::filesystem::path tmp_dir =
+        std::filesystem::temp_directory_path() / ("mobiinfer_kv_pref_test_" + std::to_string(getpid()));
+    std::error_code ec;
+    std::filesystem::remove_all(tmp_dir, ec);
+    std::filesystem::create_directories(tmp_dir, ec);
+
+    auto write_pref = [&](const std::string & content) {
+        std::ofstream f(tmp_dir / "kv_cache_type.pref", std::ios::binary | std::ios::trunc);
+        f.write(content.data(), static_cast<std::streamsize>(content.size()));
+    };
+
+    // Absent file returns empty string.
+    CHECK(mobiinfer::read_app_kv_cache_pref(tmp_dir.string()).empty(),
+          "missing kv_cache_type.pref returns empty");
+
+    // Legacy & newly supported low-bit / mixed K/V preferences pass validation.
+    for (const auto & [raw, expected] : std::vector<std::pair<std::string, std::string>>{
+             { "f16",            "f16" },
+             { "q8_0\n",         "q8_0" },
+             { "  Q4_0 \t",      "q4_0" },
+             { "tq4_0",          "tq4_0" },
+             { "TQ3_0\r\n",      "tq3_0" },
+             { "tq4_0/tq3_0",    "tq4_0/tq3_0" },
+             { "Q8_0/Q4_0\n",    "q8_0/q4_0" },
+             { "k8v4",           "k8v4" },
+             { "tq4+tq3",        "tq4+tq3" },
+         }) {
+        write_pref(raw);
+        const std::string got = mobiinfer::read_app_kv_cache_pref(tmp_dir.string());
+        CHECK(got == expected, "kv_cache_type.pref '%s' -> '%s' (got '%s')",
+              raw.c_str(), expected.c_str(), got.c_str());
+    }
+
+    // "auto", malformed strings, extra delimiters, and oversized (>= 32 bytes) payloads return empty.
+    for (const std::string & bad : {
+             std::string("auto"),
+             std::string("AUTO\n"),
+             std::string("   "),
+             std::string("q4_k"),
+             std::string("tq4_0/tq3_0/q8_0"),
+             std::string(40, 'a'),
+         }) {
+        write_pref(bad);
+        const std::string got = mobiinfer::read_app_kv_cache_pref(tmp_dir.string());
+        CHECK(got.empty(), "kv_cache_type.pref rejects invalid/auto payload '%s' (got '%s')",
+              bad.c_str(), got.c_str());
+    }
+
+    std::filesystem::remove_all(tmp_dir, ec);
+}
+
 int main() {
     test_qwen4_target_sync_default();
     test_hexagon_htp_arch_detection();
@@ -1960,6 +2012,7 @@ int main() {
     test_htp_sessions_property();
     test_dspine_draft_upper_htp_pin_policy();
     test_hyperos_dmabuf_cap_vision_policy();
+    test_app_kv_cache_pref_lowbit_and_mixed();
 
     test_decode_split_and_hybrid_stage2_defaults();
 

@@ -255,23 +255,6 @@ std::string probe_experts_bundle(const std::string & experts_dir,
     return arch;
 }
 
-bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out) {
-    MoeKvType parsed = MoeKvType::DEFAULT;
-    if (!moe_parse_kv_type_token(raw, parsed)) {
-        return false;
-    }
-    switch (parsed) {
-        case MoeKvType::F16:   out = GGML_TYPE_F16;   return true;
-        case MoeKvType::Q8_0:  out = GGML_TYPE_Q8_0;  return true;
-        case MoeKvType::TQ4_0: out = GGML_TYPE_TQ4_0; return true;
-        // Legacy single-type callers only implement the TQ4_0 safety gate.
-        case MoeKvType::Q4_0:
-        case MoeKvType::TQ3_0:
-        case MoeKvType::DEFAULT:
-        default:               return false;
-    }
-}
-
 bool probe_gguf_supports_tq4_kv(const std::string & model_path) {
     if (model_path.empty()) {
         return false;

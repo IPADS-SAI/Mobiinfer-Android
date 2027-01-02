@@ -2247,6 +2247,126 @@ static void test_nonuniform_chunk_budget_and_128_expert_bank() {
     }
 }
 
+static void test_pair_pref_resolution_for_dense_and_omni() {
+    int probe_calls = 0;
+    auto probe_ok = [&]() { ++probe_calls; return true; };
+    auto probe_no = [&]() { ++probe_calls; return false; };
+
+    // 1. Empty preference uses default_type and lazily skips GGUF probe.
+    {
+        probe_calls = 0;
+        const auto r_def = moe_resolve_kv_type_pair_pref(
+            "", MoeKvType::F16, 4096, /*low_vmem=*/false, /*is_vulkan=*/false, true, probe_ok);
+        CHECK(!r_def.invalid_k && !r_def.invalid_v && !r_def.tq_fallback && !r_def.ultralong_upgraded_f16 &&
+              r_def.type_k == MoeKvType::F16 && r_def.type_v == MoeKvType::F16 && probe_calls == 0,
+              "empty pref keeps F16 default at 4K with 0 probe calls");
+
+        const auto r_long = moe_resolve_kv_type_pair_pref(
+            "", MoeKvType::F16, 65536, /*low_vmem=*/false, /*is_vulkan=*/false, true, probe_ok);
+        CHECK(r_long.type_k == MoeKvType::Q8_0 && r_long.type_v == MoeKvType::Q8_0 &&
+              r_long.ultralong_upgraded_f16 && probe_calls == 0,
+              "empty pref upgrades F16 -> Q8_0 at >32K");
+    }
+
+    // 2. Single low-bit and mixed K/V preferences (Dense & Omni unified path).
+    {
+        probe_calls = 0;
+        const auto r_q4 = moe_resolve_kv_type_pair_pref(
+            "q4_0", MoeKvType::Q8_0, 65536, false, true, true, probe_ok);
+        CHECK(!r_q4.invalid_k && !r_q4.invalid_v && !r_q4.tq_fallback &&
+              r_q4.type_k == MoeKvType::Q4_0 && r_q4.type_v == MoeKvType::Q4_0 && probe_calls == 0,
+              "Q4_0 works on Vulkan at 64K with 0 TQ probe calls");
+
+        const auto r_k8v4 = moe_resolve_kv_type_pair_pref(
+            "k8v4", MoeKvType::F16, 16384, false, false, true, probe_ok);
+        CHECK(r_k8v4.type_k == MoeKvType::Q8_0 && r_k8v4.type_v == MoeKvType::Q4_0 && probe_calls == 0,
+              "k8v4 alias resolves to Q8_0/Q4_0 with 0 TQ probe calls");
+
+        const auto r_tq_mix = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::Q8_0, 16384, false, false, true, probe_ok);
+        CHECK(r_tq_mix.type_k == MoeKvType::TQ4_0 && r_tq_mix.type_v == MoeKvType::TQ3_0 &&
+              !r_tq_mix.tq_fallback && probe_calls == 1,
+              "tq4_0/tq3_0 resolves cleanly when GGUF head_dim %% 128 == 0");
+
+        probe_calls = 0;
+        const auto r_vk_mix = moe_resolve_kv_type_pair_pref(
+            "q4_0/tq3_0", MoeKvType::Q8_0, 16384, false, /*is_vulkan=*/true, true, probe_ok);
+        CHECK(r_vk_mix.type_k == MoeKvType::Q4_0 && r_vk_mix.type_v == MoeKvType::Q8_0 &&
+              r_vk_mix.tq_fallback && probe_calls == 0,
+              "Vulkan falls back only TQ3_0 V -> Q8_0 while preserving Q4_0 K (0 probe calls)");
+    }
+
+    // 3. low_vmem safety gate: unsupported TQ4_0 / TQ3_0 falls back to F16, never Q8_0.
+    {
+        probe_calls = 0;
+        const auto r_lv_tq4 = moe_resolve_kv_type_pair_pref(
+            "tq4_0", MoeKvType::F16, 4096, /*low_vmem=*/true, false, true, probe_no);
+        CHECK(r_lv_tq4.type_k == MoeKvType::F16 && r_lv_tq4.type_v == MoeKvType::F16 &&
+              r_lv_tq4.tq_fallback && probe_calls == 1,
+              "low_vmem unsupported TQ4_0 falls back to F16 (not Q8_0)");
+
+        probe_calls = 0;
+        const auto r_lv_mix = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::F16, 4096, /*low_vmem=*/true, false, true, probe_no);
+        CHECK(r_lv_mix.type_k == MoeKvType::F16 && r_lv_mix.type_v == MoeKvType::F16 &&
+              r_lv_mix.tq_fallback && probe_calls == 1,
+              "low_vmem unsupported TQ4_0/TQ3_0 falls back to F16/F16");
+    }
+
+    // 4. Invalid preferences mark invalid_k && invalid_v and preserve default + >32K safety.
+    {
+        probe_calls = 0;
+        const auto r_bad = moe_resolve_kv_type_pair_pref(
+            "bogus_kv", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(r_bad.invalid_k && r_bad.invalid_v && !r_bad.tq_fallback &&
+              r_bad.type_k == MoeKvType::Q8_0 && r_bad.type_v == MoeKvType::Q8_0 && probe_calls == 0,
+              "invalid pair pref flags invalid_k/v and falls back to default Q8_0");
+
+        const auto r_auto_long = moe_resolve_kv_type_pair_pref(
+            "auto", MoeKvType::F16, 65536, false, false, true, probe_ok);
+        CHECK(r_auto_long.invalid_k && r_auto_long.invalid_v && r_auto_long.ultralong_upgraded_f16 &&
+              r_auto_long.type_k == MoeKvType::Q8_0 && r_auto_long.type_v == MoeKvType::Q8_0,
+              "unparseable pref still respects >32K F16 -> Q8_0 upgrade");
+    }
+
+    // 5. Standalone Omni HTP behavior (default Q8_0, allow_ultralong_f16_upgrade=false).
+    {
+        probe_calls = 0;
+        const auto r_omni_f16 = moe_resolve_kv_type_pair_pref(
+            "f16", MoeKvType::Q8_0, 65536, false, false, /*allow_ultralong_f16_upgrade=*/false, probe_ok);
+        CHECK(!r_omni_f16.ultralong_upgraded_f16 &&
+              r_omni_f16.type_k == MoeKvType::F16 && r_omni_f16.type_v == MoeKvType::F16 && probe_calls == 0,
+              "Omni explicit f16 stays F16 when allow_ultralong_f16_upgrade=false");
+
+        const auto r_omni_no = moe_resolve_kv_type_pair_pref(
+            "q4_0/tq3_0", MoeKvType::Q8_0, 8192, false, false, false, probe_no);
+        CHECK(r_omni_no.type_k == MoeKvType::Q4_0 && r_omni_no.type_v == MoeKvType::Q8_0 &&
+              r_omni_no.tq_fallback && probe_calls == 1,
+              "Omni unsupported TQ3_0 V falls back to Q8_0 while preserving Q4_0 K");
+
+        CHECK(!moe_kv_requires_flash_attn(r_omni_f16.type_v),
+              "Omni F16 V does not force Flash Attention");
+        CHECK(moe_kv_requires_flash_attn(r_omni_no.type_v),
+              "Omni Q8_0 fallback V requires Flash Attention");
+        const auto r_omni_q4 = moe_resolve_kv_type_pair_pref(
+            "q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_q4.type_v),
+              "Omni Q4_0 V requires Flash Attention");
+        const auto r_omni_tq3 = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_tq3.type_v),
+              "Omni TQ3_0 V requires Flash Attention");
+        const auto r_omni_k8vf16 = moe_resolve_kv_type_pair_pref(
+            "q8_0/f16", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(!moe_kv_requires_flash_attn(r_omni_k8vf16.type_v),
+              "Omni mixed Q8_0 K / F16 V does not force Flash Attention");
+        const auto r_omni_kf16v4 = moe_resolve_kv_type_pair_pref(
+            "f16/q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_kf16v4.type_v),
+              "Omni mixed F16 K / Q4_0 V requires Flash Attention");
+    }
+}
+
 int main() {
     test_minicpm_o55_prefill_budget();
     test_low_vmem_static_window_estimate();
@@ -2270,6 +2390,7 @@ int main() {
     test_tq4_tq3_kv_accounting_and_slots();
     test_lowbit_kv_q4_pair_parsing_and_resolution();
     test_nonuniform_chunk_budget_and_128_expert_bank();
+    test_pair_pref_resolution_for_dense_and_omni();
     std::printf("test-moe-memory-plan: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

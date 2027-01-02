@@ -35,11 +35,22 @@ std::string probe_experts_bundle(const std::string & experts_dir,
                                  int & min_quant_group_layers,
                                  nlohmann::json & qwen3_entries);
 
-// Parse Hexagon-supported KV cache type strings ("f16"/"fp16", "q8_0"/"q8", "tq4_0"/"tq4").
-bool parse_htp_kv_cache_type(const std::string & raw, ggml_type & out);
+// Convert a resolved MoeKvType to its corresponding ggml_type for llama.cpp context/params.
+inline ggml_type moe_kv_type_to_ggml(MoeKvType type) {
+    switch (type) {
+        case MoeKvType::Q8_0:  return GGML_TYPE_Q8_0;
+        case MoeKvType::Q4_0:  return GGML_TYPE_Q4_0;
+        case MoeKvType::TQ4_0: return GGML_TYPE_TQ4_0;
+        case MoeKvType::TQ3_0: return GGML_TYPE_TQ3_0;
+        case MoeKvType::F16:
+        case MoeKvType::DEFAULT:
+        default:               return GGML_TYPE_F16;
+    }
+}
 
 // Probe a GGUF header (no tensor allocation) to verify every attention layer's
-// K and V head dimensions are positive multiples of 128, as required by GGML_TYPE_TQ4_0.
+// K and V head dimensions are positive multiples of 128, as required by
+// GGML_TYPE_TQ4_0 and GGML_TYPE_TQ3_0.
 bool probe_gguf_supports_tq4_kv(const std::string & model_path);
 
 // Reasoning tag markers shared by MoeRuntime streaming & restore.

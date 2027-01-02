@@ -74,6 +74,11 @@ inline bool moe_kv_type_is_quantized(MoeKvType type) {
            type == MoeKvType::TQ3_0;
 }
 
+/// True iff the resolved V cache format is quantized and requires Flash Attention enabled.
+inline bool moe_kv_requires_flash_attn(MoeKvType type_v) {
+    return moe_kv_type_is_quantized(type_v);
+}
+
 inline const char * moe_kv_type_canonical_name(MoeKvType type) {
     switch (type) {
         case MoeKvType::F16:     return "f16";
@@ -244,6 +249,41 @@ inline MoeKvTypeResolution moe_resolve_kv_types(
             res.ultralong_upgraded_f16 = true;
         }
     }
+    return res;
+}
+
+/// Convenience wrapper over `moe_parse_kv_type_pair` + `moe_resolve_kv_types` for single-string
+/// KV preference sources (e.g., `debug.mobiinfer.kv_type` or `kv_cache_type.pref`, which may hold
+/// either a single type like `"q4_0"` / `"tq3_0"` or a mixed K/V pair like `"tq4_0/tq3_0"` / `"k8v4"`).
+/// When `kv_pref` is empty, resolves from `default_type`; when non-empty and unparseable, marks
+/// both `invalid_k` and `invalid_v` and falls back to `default_type`.
+inline MoeKvTypeResolution moe_resolve_kv_type_pair_pref(
+        const std::string &           kv_pref,
+        MoeKvType                     default_type,
+        int                           context_size,
+        bool                          low_vmem,
+        bool                          is_vulkan,
+        bool                          allow_ultralong_f16_upgrade,
+        const std::function<bool()> & probe_supports_tq_fn) {
+    if (kv_pref.empty()) {
+        return moe_resolve_kv_types(
+            "", "", default_type, context_size, low_vmem, is_vulkan,
+            allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    }
+    MoeKvType parsed_k = MoeKvType::DEFAULT;
+    MoeKvType parsed_v = MoeKvType::DEFAULT;
+    if (moe_parse_kv_type_pair(kv_pref, parsed_k, parsed_v)) {
+        return moe_resolve_kv_types(
+            moe_kv_type_canonical_name(parsed_k),
+            moe_kv_type_canonical_name(parsed_v),
+            default_type, context_size, low_vmem, is_vulkan,
+            allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    }
+    MoeKvTypeResolution res = moe_resolve_kv_types(
+        "", "", default_type, context_size, low_vmem, is_vulkan,
+        allow_ultralong_f16_upgrade, probe_supports_tq_fn);
+    res.invalid_k = true;
+    res.invalid_v = true;
     return res;
 }
 

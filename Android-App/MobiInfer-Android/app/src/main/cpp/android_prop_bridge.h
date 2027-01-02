@@ -116,7 +116,9 @@ inline bool load_runtime_json_file(
 }
 
 // Reads the optional app-level KV cache precision preference written by
-// ModelPrefsStore into `<cache_dir>/kv_cache_type.pref` ("f16", "q8_0", "tq4_0").
+// ModelPrefsStore into `<cache_dir>/kv_cache_type.pref` (any single type or
+// mixed K/V pair accepted by `moe_parse_kv_type_pair`, e.g. "f16", "q8_0",
+// "q4_0", "tq4_0", "tq3_0", "tq4_0/tq3_0", "k8v4").
 // Returns empty string when absent, "auto", oversized, or unreadable so built-in
 // defaults and explicit runtime.json / system-property overrides take precedence.
 inline std::string read_app_kv_cache_pref(const std::string & cache_dir) {
@@ -144,7 +146,9 @@ inline std::string read_app_kv_cache_pref(const std::string & cache_dir) {
     raw.erase(0, start);
     std::transform(raw.begin(), raw.end(), raw.begin(),
                    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    if (raw == "f16" || raw == "q8_0" || raw == "tq4_0") {
+    MoeKvType parsed_k = MoeKvType::DEFAULT;
+    MoeKvType parsed_v = MoeKvType::DEFAULT;
+    if (moe_parse_kv_type_pair(raw, parsed_k, parsed_v)) {
         return raw;
     }
     return {};

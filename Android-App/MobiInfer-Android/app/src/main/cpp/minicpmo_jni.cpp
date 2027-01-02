@@ -709,28 +709,47 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 p.cache_ram_mib     = 0;
                 p.n_ctx_checkpoints = 0;
 
-                ggml_type target_kv = GGML_TYPE_Q8_0;
-                const std::string app_kv = mobiinfer::read_app_kv_cache_pref(cache_dir);
-                if (!app_kv.empty() && !mobiinfer::parse_htp_kv_cache_type(app_kv, target_kv)) {
-                    LOG_W("nativeInit: unsupported Hexagon KV preference '%s'; using %s",
-                          app_kv.c_str(), ggml_type_name(target_kv));
+                std::string kv_pref = mobiinfer::read_android_kv_type_prop();
+                if (kv_pref.empty()) {
+                    kv_pref = mobiinfer::read_app_kv_cache_pref(cache_dir);
                 }
                 if (mobiinfer::android_env_is_one("MOBI_OMNI_KV_TQ4")) {
-                    target_kv = GGML_TYPE_TQ4_0;
+                    kv_pref = "tq4_0";
                 }
-                if (target_kv == GGML_TYPE_TQ4_0 && !mobiinfer::probe_gguf_supports_tq4_kv(llm_path)) {
-                    LOG_W("nativeInit: TQ4_0 KV cache requires head_dim %% 128 == 0; falling back to Q8_0");
-                    target_kv = GGML_TYPE_Q8_0;
+                const MoeKvTypeResolution resolved_kv = moe_resolve_kv_type_pair_pref(
+                    kv_pref,
+                    MoeKvType::Q8_0,
+                    p.n_ctx,
+                    /*low_vmem=*/false,
+                    /*is_vulkan=*/false,
+                    /*allow_ultralong_f16_upgrade=*/false,
+                    [&]() { return mobiinfer::probe_gguf_supports_tq4_kv(llm_path); });
+                if (resolved_kv.invalid_k || resolved_kv.invalid_v) {
+                    LOG_W("nativeInit: unsupported Hexagon KV preference '%s'; using %s/%s",
+                          kv_pref.c_str(),
+                          moe_kv_type_canonical_name(resolved_kv.type_k),
+                          moe_kv_type_canonical_name(resolved_kv.type_v));
                 }
-                p.cache_type_k = target_kv;
-                p.cache_type_v = target_kv;
-                // Compare equal-length cache payloads, including quantization scales.
+                if (resolved_kv.tq_fallback) {
+                    LOG_W("nativeInit: TurboQuant KV cache requires head_dim %% 128 == 0; falling back to %s/%s",
+                          moe_kv_type_canonical_name(resolved_kv.type_k),
+                          moe_kv_type_canonical_name(resolved_kv.type_v));
+                }
+                p.cache_type_k = mobiinfer::moe_kv_type_to_ggml(resolved_kv.type_k);
+                p.cache_type_v = mobiinfer::moe_kv_type_to_ggml(resolved_kv.type_v);
+                if (p.cache_type_v != GGML_TYPE_F16 || moe_kv_requires_flash_attn(resolved_kv.type_v)) {
+                    p.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+                }
+                // Compare equal-length K+V cache payloads, including quantization scales.
                 constexpr int64_t kKvComparisonElements = 128;
-                const size_t kv_bytes = ggml_row_size(target_kv, kKvComparisonElements);
-                const size_t f16_bytes = ggml_row_size(GGML_TYPE_F16, kKvComparisonElements);
-                LOG_I("nativeInit: standalone Hexagon KV preference K=%s V=%s n_ctx=%d (%zu bytes saved per 128 elements vs F16)",
-                      ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v), p.n_ctx,
-                      f16_bytes - kv_bytes);
+                const size_t kv_bytes =
+                    ggml_row_size(p.cache_type_k, kKvComparisonElements) +
+                    ggml_row_size(p.cache_type_v, kKvComparisonElements);
+                const size_t f16_bytes = 2 * ggml_row_size(GGML_TYPE_F16, kKvComparisonElements);
+                LOG_I("nativeInit: standalone Hexagon KV preference K=%s V=%s flash_attn=%s n_ctx=%d (%zu bytes saved per 128 K+V elements vs F16)",
+                      ggml_type_name(p.cache_type_k), ggml_type_name(p.cache_type_v),
+                      llama_flash_attn_type_name(p.flash_attn_type), p.n_ctx,
+                      f16_bytes > kv_bytes ? (f16_bytes - kv_bytes) : 0u);
 
                 auto set_moe_env = [&](const char * name, const auto & value) {
                     if (!handle->env_guard.set(name, value)) {
