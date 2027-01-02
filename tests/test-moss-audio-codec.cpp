@@ -2141,6 +2141,51 @@ bool test_adversarial_safety_and_transactions() {
         CHECK(!c.load(nc, f32_params, &err), "block_causal=false GGUF must fail closed at load()");
     }
 
+    // 6: Learned square quantizer in_proj / out_proj (input_dim == rvq_dim == output_dim) must be loaded & applied
+    {
+        SynCodecModel sq_model = build_synthetic_nano_model(9091);
+        CHECK(sq_model.code_dim == sq_model.rvq_dim, "nano model must have code_dim == rvq_dim");
+        std::mt19937                          rng(9092);
+        std::normal_distribution<float>       nd(0.0f, 0.2f);
+        sq_model.q_in_w.resize(static_cast<size_t>(sq_model.rvq_dim) * sq_model.code_dim);
+        sq_model.q_in_b.resize(sq_model.rvq_dim);
+        sq_model.q_out_w.resize(static_cast<size_t>(sq_model.code_dim) * sq_model.rvq_dim);
+        sq_model.q_out_b.resize(sq_model.code_dim);
+        for (float & v : sq_model.q_in_w)  v = nd(rng);
+        for (float & v : sq_model.q_in_b)  v = nd(rng) * 0.1f;
+        for (float & v : sq_model.q_out_w) v = nd(rng);
+        for (float & v : sq_model.q_out_b) v = nd(rng) * 0.1f;
+
+        const std::string sq_path = make_temp_gguf_path("square_qproj");
+        TempFileGuard     g_sq(sq_path);
+        CHECK(write_synthetic_gguf(sq_model, "unified", sq_path), "write square_qproj GGUF");
+
+        MossAudioCodec sq_codec;
+        CHECK(sq_codec.load(sq_path, f32_params, &err), "load square_qproj GGUF: " + err);
+
+        const size_t         n_frames = 4;
+        std::vector<int32_t> codes(n_frames * sq_model.num_quantizers, 0);
+        for (size_t i = 0; i < codes.size(); ++i) {
+            codes[i] = static_cast<int32_t>((i * 7u + 3u) % sq_model.codebook_size);
+        }
+
+        const std::vector<float> ref_wav = ref_decode_waveform(sq_model, codes, n_frames);
+        std::vector<float>       got_wav;
+        CHECK(sq_codec.decode(codes.data(), n_frames, 0, got_wav, &err), "square_qproj decode failed: " + err);
+        CHECK(compute_metrics(ref_wav, got_wav).max_abs_diff < 5e-4,
+              "square quantizer out_proj must be applied when rvq_dim == output_dim");
+
+        const size_t         tot_smp = n_frames * sq_model.downsample_rate;
+        std::vector<float>   ref_lat;
+        std::vector<int32_t> ref_codes;
+        ref_encode_waveform(sq_model, got_wav, tot_smp, ref_lat, ref_codes);
+        std::vector<float>   got_lat;
+        std::vector<int32_t> got_codes;
+        CHECK(sq_codec.encode(got_wav.data(), tot_smp, 0, got_codes, &got_lat, &err),
+              "square_qproj encode failed: " + err);
+        CHECK(got_codes == ref_codes, "square quantizer in_proj must be applied when input_dim == rvq_dim");
+    }
+
     std::printf("[PASS] test_adversarial_safety_and_transactions\n");
     return true;
 }
