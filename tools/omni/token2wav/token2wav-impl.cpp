@@ -6297,7 +6297,7 @@ bool hg2_hift_generator::build_graph_decode(ggml_context * ctx,
     real_ftb               = ggml_cont(ctx, real_ftb);
     imag_ftb               = ggml_cont(ctx, imag_ftb);
     ggml_tensor * wave_tb = nullptr;
-    if (!hg2_istft16::hg_istft16_build_graph(ctx, dsp, real_ftb, imag_ftb, &wave_tb)) {
+    if (!hg2_istft16::hg_istft16_build_graph(ctx, dsp, real_ftb, imag_ftb, &wave_tb, use_cpu_custom_ops)) {
         LOG_ERROR( "hg2_hift.build_graph_decode: istft failed\n");
         return false;
     }
@@ -6327,12 +6327,190 @@ static ggml_tensor * hg_istft16_repeat_checked(ggml_context * ctx,
     }
     return ggml_repeat(ctx, a, like);
 }
+// Fused multi-threaded CPU iSTFT16 (N_FFT=16, HOP=4, PAD=8, F=9, B=1).
+// Partitions the trimmed output into disjoint 4-sample groups across threads so
+// each frame's 16-point windowed IRFFT is computed once per thread slice with zero
+// write contention and deterministic accumulation order across thread counts.
+static void hg_istft16_cpu_op(struct ggml_tensor * dst, int ith, int nth, void * /*userdata*/) {
+    constexpr int64_t N   = hg2_stft16_params::HG2_N_FFT;
+    constexpr int64_t HOP = hg2_stft16_params::HG2_HOP;
+    constexpr int64_t PAD = hg2_stft16_params::HG2_PAD;
+    constexpr int64_t F   = hg2_stft16_params::HG2_F;
+
+    const ggml_tensor * real_t = dst->src[0];
+    const ggml_tensor * imag_t = dst->src[1];
+    const auto * real_data     = static_cast<const float *>(real_t->data);
+    const auto * imag_data     = static_cast<const float *>(imag_t->data);
+    const auto * window        = static_cast<const float *>(dst->src[2]->data);
+    const auto * window_sq     = static_cast<const float *>(dst->src[3]->data);
+    const auto * dft_cos_t     = static_cast<const float *>(dst->src[4]->data);
+    const auto * dft_sin_t     = static_cast<const float *>(dst->src[5]->data);
+    const auto * nyq_sign      = static_cast<const float *>(dst->src[6]->data);
+    auto *       out           = static_cast<float *>(dst->data);
+
+    const int64_t TT       = real_t->ne[1];
+    const int64_t T_trim   = dst->ne[0];
+    const int64_t n_groups = T_trim / HOP;
+
+    const int64_t g0 = (n_groups * ith) / nth;
+    const int64_t g1 = (n_groups * (ith + 1)) / nth;
+    if (g0 >= g1) {
+        return;
+    }
+
+    const int64_t i_start = g0 * HOP;
+    const int64_t i_end   = g1 * HOP;
+    std::memset(out + i_start, 0, static_cast<size_t>(i_end - i_start) * sizeof(float));
+
+    // Pre-fold (1/N) * window[r], Nyquist sign, and 2x mid-band scaling into
+    // 16-wide row tables (1 KiB total, stays in L1).
+    alignas(64) float w_re[F][N];
+    alignas(64) float w_im[F - 2][N];
+    constexpr float inv_n     = 1.0f / static_cast<float>(N);
+    constexpr float two_inv_n = 2.0f / static_cast<float>(N);
+    for (int r = 0; r < N; ++r) {
+        const float w_scaled = window[r] * inv_n;
+        const float w_mid    = window[r] * two_inv_n;
+        w_re[0][r]           = w_scaled;
+        w_re[F - 1][r]       = nyq_sign[r] * w_scaled;
+        for (int k = 1; k < F - 1; ++k) {
+            w_re[k][r]     =  dft_cos_t[r + N * k] * w_mid;
+            w_im[k - 1][r] = -dft_sin_t[r + N * k] * w_mid;
+        }
+    }
+
+    // Frames whose trimmed support [4*t - PAD, 4*t - PAD + N) overlaps [i_start, i_end).
+    const int64_t t_begin = std::max<int64_t>(0, g0 - 1);
+    const int64_t t_end   = std::min<int64_t>(TT, g1 + 2);
+
+    for (int64_t t = t_begin; t < t_end; ++t) {
+        const float * xr = real_data + t * F;
+        const float * xi = imag_data + t * F;
+        alignas(64) float buf[N];
+
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t acc0 = vmulq_n_f32(vld1q_f32(&w_re[0][0]),  xr[0]);
+        float32x4_t acc1 = vmulq_n_f32(vld1q_f32(&w_re[0][4]),  xr[0]);
+        float32x4_t acc2 = vmulq_n_f32(vld1q_f32(&w_re[0][8]),  xr[0]);
+        float32x4_t acc3 = vmulq_n_f32(vld1q_f32(&w_re[0][12]), xr[0]);
+
+        acc0 = vfmaq_n_f32(acc0, vld1q_f32(&w_re[F - 1][0]),  xr[F - 1]);
+        acc1 = vfmaq_n_f32(acc1, vld1q_f32(&w_re[F - 1][4]),  xr[F - 1]);
+        acc2 = vfmaq_n_f32(acc2, vld1q_f32(&w_re[F - 1][8]),  xr[F - 1]);
+        acc3 = vfmaq_n_f32(acc3, vld1q_f32(&w_re[F - 1][12]), xr[F - 1]);
+
+        for (int k = 1; k < F - 1; ++k) {
+            const float rk = xr[k];
+            const float ik = xi[k];
+            acc0 = vfmaq_n_f32(acc0, vld1q_f32(&w_re[k][0]),  rk);
+            acc1 = vfmaq_n_f32(acc1, vld1q_f32(&w_re[k][4]),  rk);
+            acc2 = vfmaq_n_f32(acc2, vld1q_f32(&w_re[k][8]),  rk);
+            acc3 = vfmaq_n_f32(acc3, vld1q_f32(&w_re[k][12]), rk);
+
+            acc0 = vfmaq_n_f32(acc0, vld1q_f32(&w_im[k - 1][0]),  ik);
+            acc1 = vfmaq_n_f32(acc1, vld1q_f32(&w_im[k - 1][4]),  ik);
+            acc2 = vfmaq_n_f32(acc2, vld1q_f32(&w_im[k - 1][8]),  ik);
+            acc3 = vfmaq_n_f32(acc3, vld1q_f32(&w_im[k - 1][12]), ik);
+        }
+
+        const int64_t base = t * HOP - PAD;
+        if (base >= i_start && base + N <= i_end) {
+            float * dst_p = out + base;
+            vst1q_f32(dst_p + 0,  vaddq_f32(vld1q_f32(dst_p + 0),  acc0));
+            vst1q_f32(dst_p + 4,  vaddq_f32(vld1q_f32(dst_p + 4),  acc1));
+            vst1q_f32(dst_p + 8,  vaddq_f32(vld1q_f32(dst_p + 8),  acc2));
+            vst1q_f32(dst_p + 12, vaddq_f32(vld1q_f32(dst_p + 12), acc3));
+            continue;
+        }
+        vst1q_f32(&buf[0],  acc0);
+        vst1q_f32(&buf[4],  acc1);
+        vst1q_f32(&buf[8],  acc2);
+        vst1q_f32(&buf[12], acc3);
+#else
+        const float r0   = xr[0];
+        const float rnyq = xr[F - 1];
+        for (int r = 0; r < N; ++r) {
+            buf[r] = r0 * w_re[0][r] + rnyq * w_re[F - 1][r];
+        }
+        for (int k = 1; k < F - 1; ++k) {
+            const float rk = xr[k];
+            const float ik = xi[k];
+            for (int r = 0; r < N; ++r) {
+                buf[r] += rk * w_re[k][r] + ik * w_im[k - 1][r];
+            }
+        }
+        const int64_t base = t * HOP - PAD;
+        if (base >= i_start && base + N <= i_end) {
+            float * dst_p = out + base;
+            for (int r = 0; r < N; ++r) {
+                dst_p[r] += buf[r];
+            }
+            continue;
+        }
+#endif
+        const int r_begin = (base < i_start) ? static_cast<int>(i_start - base) : 0;
+        const int r_end   = (base + N > i_end) ? static_cast<int>(i_end - base) : static_cast<int>(N);
+        float *   dst_p   = out + base;
+        for (int r = r_begin; r < r_end; ++r) {
+            dst_p[r] += buf[r];
+        }
+    }
+
+    // Window-squared overlap-add normalization.
+    // All interior samples i in [HOP, T_trim - HOP) have full 4-frame overlap.
+    float inv_wsum_inner[HOP];
+    for (int rem = 0; rem < HOP; ++rem) {
+        const float s = window_sq[rem] + window_sq[rem + HOP] + window_sq[rem + 2 * HOP] + window_sq[rem + 3 * HOP];
+        inv_wsum_inner[rem] = 1.0f / std::max(s, 1e-8f);
+    }
+
+    const int64_t left_end    = std::min(i_end, std::min<int64_t>(HOP, T_trim));
+    const int64_t inner_begin = std::max(i_start, left_end);
+    const int64_t inner_end   = std::max(inner_begin, std::min(i_end, T_trim - HOP));
+
+    auto normalize_boundary = [&](int64_t lo, int64_t hi) {
+        for (int64_t i = lo; i < hi; ++i) {
+            const int64_t p      = i + PAD;
+            const int64_t t_lo   = std::max<int64_t>(0, (p - (N - 1) + HOP - 1) / HOP);
+            const int64_t t_hi   = std::min<int64_t>(TT - 1, p / HOP);
+            float         wsum   = 0.0f;
+            for (int64_t t = t_lo; t <= t_hi; ++t) {
+                wsum += window_sq[p - t * HOP];
+            }
+            out[i] /= std::max(wsum, 1e-8f);
+        }
+    };
+
+    if (i_start < left_end) {
+        normalize_boundary(i_start, left_end);
+    }
+    if (inner_begin < inner_end) {
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        const float32x4_t v_inv = vld1q_f32(inv_wsum_inner);
+        for (int64_t i = inner_begin; i < inner_end; i += HOP) {
+            vst1q_f32(out + i, vmulq_f32(vld1q_f32(out + i), v_inv));
+        }
+#else
+        for (int64_t i = inner_begin; i < inner_end; i += HOP) {
+            out[i + 0] *= inv_wsum_inner[0];
+            out[i + 1] *= inv_wsum_inner[1];
+            out[i + 2] *= inv_wsum_inner[2];
+            out[i + 3] *= inv_wsum_inner[3];
+        }
+#endif
+    }
+    if (inner_end < i_end) {
+        normalize_boundary(inner_end, i_end);
+    }
+}
+
 // 构建 istft 计算
 bool hg2_istft16::hg_istft16_build_graph(ggml_context *            ctx,
                                           const hg2_stft16_params & params,
                                           ggml_tensor *             real_ftb,
                                           ggml_tensor *             imag_ftb,
-                                          ggml_tensor **            out_y_tb) {
+                                          ggml_tensor **            out_y_tb,
+                                          bool                      use_cpu_custom_ops) {
     if (!ctx || !real_ftb || !imag_ftb || !out_y_tb) {
         return false;
     }
@@ -6363,6 +6541,25 @@ bool hg2_istft16::hg_istft16_build_graph(ggml_context *            ctx,
     if (B != 1) {
         LOG_ERROR( "hg2_istft16_build_graph: only B==1 is supported for now, got B=%lld\n", (long long) B);
         return false;
+    }
+    if (use_cpu_custom_ops) {
+        const int64_t out_len = (TT - 1) * (int64_t) hg2_stft16_params::HG2_HOP + (int64_t) hg2_stft16_params::HG2_N_FFT;
+        const int64_t trim    = 2 * (int64_t) hg2_stft16_params::HG2_PAD;
+        if (out_len <= trim) {
+            LOG_ERROR( "hg2_istft16_build_graph: output too short to trim\n");
+            return false;
+        }
+        const int64_t T_trim = out_len - trim;
+        ggml_tensor * xr_cont = ggml_is_contiguous(real_ftb) ? real_ftb : ggml_cont(ctx, real_ftb);
+        ggml_tensor * xi_cont = ggml_is_contiguous(imag_ftb) ? imag_ftb : ggml_cont(ctx, imag_ftb);
+        ggml_tensor * args[]  = {
+            xr_cont, xi_cont, params.window, params.window_sq, params.dft_cos_t, params.dft_sin_t, params.nyq_sign
+        };
+        ggml_tensor * y_trim = ggml_custom_4d(ctx, GGML_TYPE_F32, T_trim, 1, 1, 1, args, 7,
+                                              hg_istft16_cpu_op, GGML_N_TASKS_MAX, nullptr);
+        ggml_set_name(y_trim, "hg2.istft16.y_tb");
+        *out_y_tb = y_trim;
+        return true;
     }
     ggml_tensor * xr_ft = real_ftb;
     ggml_tensor * xi_ft = imag_ftb;
