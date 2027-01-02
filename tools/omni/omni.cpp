@@ -28,6 +28,10 @@
 #include "ggml-cuda.h"
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 #define STB_IMAGE_IMPLEMENTATION
 #include "stb/stb_image.h"
 
@@ -3199,6 +3203,8 @@ static void tts_weights_free(struct omni_context * ctx_omni) {
         free(*weight);
         *weight = nullptr;
     }
+    free(ctx_omni->head_code_weight_f16);
+    ctx_omni->head_code_weight_f16 = nullptr;
     free(ctx_omni->emb_text_weight_f16_owned);
 #if !defined(_WIN32)
     if (ctx_omni->emb_text_mmap_size != 0) {
@@ -3608,15 +3614,32 @@ static bool load_tts_weights(
                     (long) expected_num_audio_tokens, (long) expected_hidden_size);
             return false;
         }
-        if (!read_f32(head_code_tensor, ctx_omni->head_code_weight)) {
+        float * head_code_f32_raw = nullptr;
+        const bool head_code_read_ok = read_f32(head_code_tensor, head_code_f32_raw);
+        std::unique_ptr<float, decltype(&free)> head_code_f32(head_code_f32_raw, free);
+        if (!head_code_read_ok) {
             return false;
         }
 
         // Legacy o4.5 GGUFs omit the layout KV and store the head transposed.
-        if (kv_head_code_layout != "row_major" &&
-            !transpose(ctx_omni->head_code_weight, expected_hidden_size, expected_num_audio_tokens)) {
+        if (kv_head_code_layout != "row_major") {
+            float * raw = head_code_f32.release();
+            const bool transpose_ok = transpose(raw, expected_hidden_size, expected_num_audio_tokens);
+            head_code_f32.reset(raw);
+            if (!transpose_ok) {
+                return false;
+            }
+        }
+
+        const size_t n_elems = (size_t) expected_num_audio_tokens * (size_t) expected_hidden_size;
+        auto * head_code_f16 = static_cast<ggml_fp16_t *>(malloc(n_elems * sizeof(ggml_fp16_t)));
+        if (!head_code_f16) {
             return false;
         }
+        ggml_fp32_to_fp16_row(head_code_f32.get(), head_code_f16, (int64_t) n_elems);
+        head_code_f32.reset();
+        ctx_omni->head_code_weight_f16 = head_code_f16;
+        ctx_omni->head_code_weight = nullptr;
         ctx_omni->head_code_hidden_size = (int) expected_hidden_size;
         ctx_omni->head_code_num_audio_tokens = (int) expected_num_audio_tokens;
     } else {
@@ -4137,9 +4160,41 @@ int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
     return candidates[keep - 1].second;
 }
 
-// Accelerated [num_audio_tokens x hidden_size] ([6562 x 768]) TTS head_code projection:
-// 4-way unrolled float accumulators for ARM NEON/FMA auto-vectorization + optional OpenMP 4-thread split.
-static void compute_tts_head_code_logits(
+bool omni_tts_use_argmax(float llm_temperature, float tts_temperature) {
+    return llm_temperature <= 0.0f || tts_temperature <= 0.0f || !std::isfinite(tts_temperature);
+}
+
+float omni_tts_effective_temperature(float tts_temperature) {
+    if (!std::isfinite(tts_temperature) || tts_temperature <= 0.0f) {
+        return 0.0f;
+    }
+    return std::max(tts_temperature, 1e-4f);
+}
+
+int omni_tts_select_argmax(const float * logits, int count, int eos_idx, bool force_no_eos) {
+    if (!logits || count <= 0) {
+        return 0;
+    }
+    int best_idx = -1;
+    float best_val = -std::numeric_limits<float>::infinity();
+    for (int i = 0; i < count; ++i) {
+        if (force_no_eos && i == eos_idx) {
+            continue;
+        }
+        const float v = logits[i];
+        if (!std::isfinite(v)) {
+            continue;
+        }
+        if (best_idx < 0 || v > best_val) {
+            best_val = v;
+            best_idx = i;
+        }
+    }
+    return best_idx >= 0 ? best_idx : 0;
+}
+
+// Accelerated [num_audio_tokens x hidden_size] ([6562 x 768]) TTS head_code projection (FP32 fallback).
+void omni_tts_head_code_logits_f32(
     const float * hidden_state,
     const float * head_code_w,
     int           num_audio_tokens,
@@ -4167,6 +4222,81 @@ static void compute_tts_head_code_logits(
             sum += hidden_state[j] * row[j];
         }
         audio_logits[i] = sum;
+    }
+}
+
+// Accelerated [num_audio_tokens x hidden_size] ([6562 x 768]) TTS head_code projection (FP16 weights, FP32 accumulation).
+void omni_tts_head_code_logits_f16(
+    const float *       hidden_state,
+    const ggml_fp16_t * head_code_w,
+    int                 num_audio_tokens,
+    int                 hidden_size,
+    float *             audio_logits
+) {
+#ifdef _OPENMP
+    #pragma omp parallel for schedule(static) num_threads(4)
+#endif
+    for (int i = 0; i < num_audio_tokens; ++i) {
+        const ggml_fp16_t * row = head_code_w + (size_t) i * (size_t) hidden_size;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        float32x4_t acc2 = vdupq_n_f32(0.0f);
+        float32x4_t acc3 = vdupq_n_f32(0.0f);
+        int j = 0;
+        for (; j + 15 < hidden_size; j += 16) {
+            const uint16x8_t w01 = vld1q_u16(row + j);
+            const uint16x8_t w23 = vld1q_u16(row + j + 8);
+            const float32x4_t wf0 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w01)));
+            const float32x4_t wf1 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w01)));
+            const float32x4_t wf2 = vcvt_f32_f16(vreinterpret_f16_u16(vget_low_u16(w23)));
+            const float32x4_t wf3 = vcvt_f32_f16(vreinterpret_f16_u16(vget_high_u16(w23)));
+            acc0 = vfmaq_f32(acc0, vld1q_f32(hidden_state + j),      wf0);
+            acc1 = vfmaq_f32(acc1, vld1q_f32(hidden_state + j + 4),  wf1);
+            acc2 = vfmaq_f32(acc2, vld1q_f32(hidden_state + j + 8),  wf2);
+            acc3 = vfmaq_f32(acc3, vld1q_f32(hidden_state + j + 12), wf3);
+        }
+        for (; j + 3 < hidden_size; j += 4) {
+            const float32x4_t wf = vcvt_f32_f16(vreinterpret_f16_u16(vld1_u16(row + j)));
+            acc0 = vfmaq_f32(acc0, vld1q_f32(hidden_state + j), wf);
+        }
+        float sum = vaddvq_f32(vaddq_f32(vaddq_f32(acc0, acc1), vaddq_f32(acc2, acc3)));
+        for (; j < hidden_size; ++j) {
+            sum += hidden_state[j] * ggml_fp16_to_fp32(row[j]);
+        }
+        audio_logits[i] = sum;
+#else
+        float sum0 = 0.0f;
+        float sum1 = 0.0f;
+        float sum2 = 0.0f;
+        float sum3 = 0.0f;
+        int j = 0;
+        for (; j + 3 < hidden_size; j += 4) {
+            sum0 += hidden_state[j + 0] * ggml_fp16_to_fp32(row[j + 0]);
+            sum1 += hidden_state[j + 1] * ggml_fp16_to_fp32(row[j + 1]);
+            sum2 += hidden_state[j + 2] * ggml_fp16_to_fp32(row[j + 2]);
+            sum3 += hidden_state[j + 3] * ggml_fp16_to_fp32(row[j + 3]);
+        }
+        float sum = (sum0 + sum1) + (sum2 + sum3);
+        for (; j < hidden_size; ++j) {
+            sum += hidden_state[j] * ggml_fp16_to_fp32(row[j]);
+        }
+        audio_logits[i] = sum;
+#endif
+    }
+}
+
+static void compute_tts_head_code_logits(
+    const omni_context * ctx_omni,
+    const float *        hidden_state,
+    int                  num_audio_tokens,
+    int                  hidden_size,
+    float *              audio_logits
+) {
+    if (ctx_omni->head_code_weight_f16 != nullptr) {
+        omni_tts_head_code_logits_f16(hidden_state, ctx_omni->head_code_weight_f16, num_audio_tokens, hidden_size, audio_logits);
+    } else {
+        omni_tts_head_code_logits_f32(hidden_state, ctx_omni->head_code_weight, num_audio_tokens, hidden_size, audio_logits);
     }
 }
 
@@ -4211,7 +4341,7 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
         return 0;
     }
     
-    if (ctx_omni->head_code_weight == nullptr) {
+    if (!ctx_omni->has_tts_head_code()) {
         LOG_ERR("TTS simplex: head_code weight not loaded\n");
         return 0;
     }
@@ -4223,26 +4353,23 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     
     auto & audio_logits = ctx_omni->tts_logits;
     audio_logits.resize(num_audio_tokens);
-    const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
-    compute_tts_head_code_logits(hidden_state, head_code_w, num_audio_tokens, hidden_size, audio_logits.data());
+    compute_tts_head_code_logits(ctx_omni, hidden_state, num_audio_tokens, hidden_size, audio_logits.data());
     
-    bool use_argmax = (params->sampling.temp <= 0.0f);
+    const bool use_argmax = omni_tts_use_argmax(params->sampling.temp, ctx_omni->tts_temperature);
     
     int selected_relative_idx;
     if (use_argmax) {
-        float max_logit = audio_logits[0];
-        selected_relative_idx = 0;
-        for (int i = 1; i < num_audio_tokens; ++i) {
-            if (audio_logits[i] > max_logit) {
-                max_logit = audio_logits[i];
-                selected_relative_idx = i;
-            }
+        if (force_no_eos) {
+            audio_logits[eos_relative_idx] = -std::numeric_limits<float>::infinity();
         }
+        selected_relative_idx = omni_tts_select_argmax(
+            audio_logits.data(), num_audio_tokens, eos_relative_idx, force_no_eos);
     } else {
+        const float tts_temp = omni_tts_effective_temperature(ctx_omni->tts_temperature);
         for (float & logit : audio_logits) {
-            logit /= 0.8f;
+            logit /= tts_temp;
         }
         if (!is_audio_bos) {
             omni_tts_apply_repetition_penalty(audio_logits.data(), num_audio_tokens,
@@ -4353,7 +4480,7 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
     }
     
     // 2. 检查head_code权重是否已加载
-    if (ctx_omni->head_code_weight == nullptr) {
+    if (!ctx_omni->has_tts_head_code()) {
         LOG_ERR("TTS: head_code weight not loaded\n");
         return 0;
     }
@@ -4369,12 +4496,10 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
     // hidden_state: (768,), head_code_weight: [6562, 768] (转置后存储) -> logits: (6562,)
     auto & audio_logits = ctx_omni->tts_logits;
     audio_logits.resize(num_audio_tokens);
-    const float * head_code_w = ctx_omni->head_code_weight;
     const int hidden_size = ctx_omni->head_code_hidden_size;
     
-    // ⚡ 优化：head_code_weight已转置为[6562, 768]，每行连续存储
-    // 4-way unrolled NEON/FMA + OpenMP (4 threads) 加速计算
-    compute_tts_head_code_logits(hidden_state, head_code_w, num_audio_tokens, hidden_size, audio_logits.data());
+    // ⚡ 优化：head_code_weight_f16已转置为[6562, 768] FP16，每行连续存储
+    compute_tts_head_code_logits(ctx_omni, hidden_state, num_audio_tokens, hidden_size, audio_logits.data());
     
     int eos_relative_idx = num_audio_tokens - 1;  // EOS token relative index: 6561
     
@@ -4407,23 +4532,22 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
         }
     }
     
-    // Get temperature from params if specified (for argmax mode)
-    bool use_argmax = (params->sampling.temp <= 0.0f);
+    // Get temperature from params or session config (for argmax mode)
+    const bool use_argmax = omni_tts_use_argmax(params->sampling.temp, ctx_omni->tts_temperature);
     
     int selected_relative_idx;
     if (use_argmax) {
-        // Deterministic sampling: select argmax (highest logit)
-        float max_logit = audio_logits[0];
-        selected_relative_idx = 0;
-        for (int i = 1; i < num_audio_tokens; ++i) {
-            if (audio_logits[i] > max_logit) {
-                max_logit = audio_logits[i];
-                selected_relative_idx = i;
-            }
+        // Deterministic sampling: select argmax (highest logit), respecting force_no_eos.
+        const bool mask_eos = ctx_omni->duplex_mode && force_no_eos;
+        if (mask_eos) {
+            audio_logits[eos_relative_idx] = -std::numeric_limits<float>::infinity();
         }
+        selected_relative_idx = omni_tts_select_argmax(
+            audio_logits.data(), num_audio_tokens, eos_relative_idx, mask_eos);
     } else {
+        const float tts_temp = omni_tts_effective_temperature(ctx_omni->tts_temperature);
         for (float & logit : audio_logits) {
-            logit /= 0.8f;
+            logit /= tts_temp;
         }
         if (!skip_processors) {
             const auto * history = ctx_omni->duplex_mode && chunk_generated_tokens
@@ -8549,7 +8673,7 @@ static bool generate_audio_tokens_local_simplex(
         return false;
     }
     
-    if (!ctx_omni->head_code_weight || !ctx_omni->emb_code_weight) {
+    if (!ctx_omni->has_tts_head_code() || !ctx_omni->emb_code_weight) {
         LOG_ERR("TTS Simplex: TTS weights not loaded\n");
         return false;
     }
@@ -8623,22 +8747,23 @@ static bool generate_audio_tokens_local_simplex(
     }
     print_with_timestamp("TTS Simplex: prefill completed, n_past_tts=%d\n", n_past_tts);
     
-    // Create sampler - matching Python TTSStreamingGenerator
-    // Create sampler - matching Python TTSStreamingGenerator
-    // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
-    common_params_sampling tts_sampling = params->sampling;
-    tts_sampling.temp = ctx_omni->tts_temperature;  // [与 Python 对齐] TTSSamplingParams.temperature
-    tts_sampling.top_k = 25;
-    tts_sampling.penalty_repeat = 1.05f;
-    tts_sampling.min_p = 0.01f;
-    tts_sampling.penalty_last_n = 16;
-    
-    struct common_sampler * tts_sampler = common_sampler_init(ctx_omni->model_tts, tts_sampling);
+    // Reuse persistent TTS sampler (owned by ctx_omni) to avoid per-chunk allocation.
+    struct common_sampler * tts_sampler = ctx_omni->ctx_tts_sampler;
+    bool owned_tts_sampler = false;
     if (!tts_sampler) {
-        LOG_ERR("TTS Simplex: failed to create sampler\n");
-        return false;
+        common_params_sampling tts_sampling = params->sampling;
+        tts_sampling.temp = ctx_omni->tts_temperature;
+        tts_sampling.top_k = 25;
+        tts_sampling.penalty_repeat = 1.05f;
+        tts_sampling.min_p = 0.01f;
+        tts_sampling.penalty_last_n = 16;
+        tts_sampler = common_sampler_init(ctx_omni->model_tts, tts_sampling);
+        if (!tts_sampler) {
+            LOG_ERR("TTS Simplex: failed to create sampler\n");
+            return false;
+        }
+        owned_tts_sampler = true;
     }
-    print_with_timestamp("TTS Simplex: sampler created\n");
     
     output_audio_tokens.clear();
     
@@ -8877,7 +9002,9 @@ static bool generate_audio_tokens_local_simplex(
         print_with_timestamp("TTS Simplex: 发送 is_chunk_end=true 信号\n");
     }
     
-    common_sampler_free(tts_sampler);
+    if (owned_tts_sampler) {
+        common_sampler_free(tts_sampler);
+    }
     
     print_with_timestamp("TTS Simplex: generated %zu audio tokens for chunk %d\n",
                         output_audio_tokens.size(), chunk_idx);
@@ -9028,7 +9155,7 @@ static bool generate_audio_tokens_local(
     }
     
     // Verify TTS weights are loaded
-    if (!ctx_omni->head_code_weight || !ctx_omni->emb_code_weight) {
+    if (!ctx_omni->has_tts_head_code() || !ctx_omni->emb_code_weight) {
         LOG_ERR("TTS Local: TTS weights not loaded (head_code or emb_code)\n");
         return false;
     }
@@ -9151,21 +9278,23 @@ static bool generate_audio_tokens_local(
     }
     print_with_timestamp("TTS Local: prefill completed, n_past_tts=%d\n", n_past_tts);
     
-    // 2. Create sampler for TTS with correct TTS sampling parameters
-    // 🔧 TTS流式采样参数 - 与 Python TTSStreamingGenerator 对齐
-    // Python TTSSamplingParams 默认 temperature=0.8 (modeling_minicpmo.py line 75)
-    common_params_sampling tts_sampling = params->sampling;
-    tts_sampling.temp = ctx_omni->tts_temperature;  // [与 Python 对齐] TTSSamplingParams.temperature
-    tts_sampling.top_p = 0.85f;  // 🔧 [与 Python 对齐] TTSSamplingParams.top_p=0.85             // 🔧 [与 Python streaming 对齐] top_p=0.8
-    tts_sampling.top_k = 25;               // top_k = 25
-    tts_sampling.penalty_repeat = 1.05f;   // repetition_penalty = 1.05
-    tts_sampling.min_p = 0.01f;            // min_p = 0.01
-    tts_sampling.penalty_last_n = 16;      // past_window = 16 (与Python对齐)
-    
-    struct common_sampler * tts_sampler = common_sampler_init(ctx_omni->model_tts, tts_sampling);
+    // 2. Reuse persistent TTS sampler (owned by ctx_omni) to avoid per-chunk init/free.
+    struct common_sampler * tts_sampler = ctx_omni->ctx_tts_sampler;
+    bool owned_tts_sampler = false;
     if (!tts_sampler) {
-        LOG_ERR("TTS Local: failed to create sampler\n");
-        return false;
+        common_params_sampling tts_sampling = params->sampling;
+        tts_sampling.temp = ctx_omni->tts_temperature;
+        tts_sampling.top_p = 0.85f;
+        tts_sampling.top_k = 25;
+        tts_sampling.penalty_repeat = 1.05f;
+        tts_sampling.min_p = 0.01f;
+        tts_sampling.penalty_last_n = 16;
+        tts_sampler = common_sampler_init(ctx_omni->model_tts, tts_sampling);
+        if (!tts_sampler) {
+            LOG_ERR("TTS Local: failed to create sampler\n");
+            return false;
+        }
+        owned_tts_sampler = true;
     }
     
     // 3. Generate audio tokens with streaming to T2W queue
@@ -9312,8 +9441,10 @@ static bool generate_audio_tokens_local(
         generation_ok = omni_enqueue_duplex_audio(ctx_omni, std::move(t2w_out));
     }
     
-    // Cleanup sampler
-    common_sampler_free(tts_sampler);
+    // Cleanup fallback sampler if allocated locally
+    if (owned_tts_sampler) {
+        common_sampler_free(tts_sampler);
+    }
     
     const bool still_current = omni_audio_current(ctx_omni, audio_generation);
     if (!still_current) {
