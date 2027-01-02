@@ -1232,4 +1232,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM konnte nicht geladen werden. System-Sprachausgabe wird verwendet.</string>
     <string name="read_aloud_system_error">Die System-Sprachausgabe konnte diese Antwort nicht vorlesen.</string>
     <string name="read_aloud_playback_error">Die Antwort konnte nicht vorgelesen werden.</string>
+
+    <!-- Hintergrundbetrieb & Akku-Optimierung -->
+    <string name="battery_optimization_title">Hintergrundbetrieb &amp; Akku-Optimierung</string>
+    <string name="battery_optimization_status_unrestricted">Uneingeschränkt — läuft auch bei gesperrtem Bildschirm weiter</string>
+    <string name="battery_optimization_status_restricted">Empfohlen: Auf „Uneingeschränkt“ stellen, damit Inferenz und lokale Dienste im Sperrzustand weiterlaufen</string>
+    <string name="battery_optimization_open_failed">System-Akkueinstellungen konnten nicht geöffnet werden</string>
 </resources>

@@ -1296,4 +1296,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM 无法加载，已切换至系统语音。</string>
     <string name="read_aloud_system_error">系统语音无法播报此回复。</string>
     <string name="read_aloud_playback_error">无法播放回复语音。</string>
+
+    <!-- 后台保活与电池优化 -->
+    <string name="battery_optimization_title">后台保活与电池优化</string>
+    <string name="battery_optimization_status_unrestricted">已设为无限制，支持锁屏持续运行</string>
+    <string name="battery_optimization_status_restricted">建议设为「无限制」，避免锁屏后推理或本地服务被系统暂停</string>
+    <string name="battery_optimization_open_failed">无法打开系统电池优化设置</string>
 </resources>

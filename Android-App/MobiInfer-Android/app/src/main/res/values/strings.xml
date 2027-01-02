@@ -1298,4 +1298,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM could not load. Using System TTS.</string>
     <string name="read_aloud_system_error">System TTS could not read this reply.</string>
     <string name="read_aloud_playback_error">Could not play the reply aloud.</string>
+
+    <!-- Background keep-alive & battery optimization -->
+    <string name="battery_optimization_title">Background Keep-Alive &amp; Battery Optimization</string>
+    <string name="battery_optimization_status_unrestricted">Unrestricted — keeps running while the screen is locked</string>
+    <string name="battery_optimization_status_restricted">Recommended: set to Unrestricted so inference and local services are not paused when locked</string>
+    <string name="battery_optimization_open_failed">Unable to open system battery settings</string>
 </resources>

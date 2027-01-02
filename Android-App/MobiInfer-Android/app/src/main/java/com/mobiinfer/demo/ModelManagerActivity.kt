@@ -137,6 +137,10 @@ class ModelManagerActivity : AppCompatActivity() {
             modelStoragePicker.openSettings()
         }
         refreshModelStorageDescription()
+        findViewById<View>(R.id.settings_battery_optimization).setOnClickListener {
+            BatteryOptimizationHelper.openBatteryOptimizationSettings(this)
+        }
+        refreshBatteryOptimizationStatus()
         readAloudSettings = ReadAloudSettingsController(this)
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
@@ -2731,9 +2735,30 @@ class ModelManagerActivity : AppCompatActivity() {
         }
     }
 
+    private fun refreshBatteryOptimizationStatus() {
+        val unrestricted = BatteryOptimizationHelper.isIgnoringBatteryOptimizations(this)
+        findViewById<TextView?>(R.id.tv_battery_optimization_status)?.apply {
+            setText(BatteryOptimizationHelper.statusTextRes(unrestricted))
+            setTextColor(
+                getColor(
+                    if (unrestricted) R.color.welcome_chipset_supported
+                    else R.color.settings_text_secondary
+                )
+            )
+        }
+        findViewById<View?>(R.id.settings_battery_optimization_dot)?.let { dot ->
+            val dotColor = getColor(
+                if (unrestricted) R.color.welcome_chipset_supported
+                else R.color.settings_dot_inactive
+            )
+            ViewCompat.setBackgroundTintList(dot, ColorStateList.valueOf(dotColor))
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshModelStorageDescription()
+        refreshBatteryOptimizationStatus()
         if (localeSync.syncOnResume(this)) return
         readAloudSettings.refreshAvailability()
         // Keep the loaded model on standalone thresholds while Model Manager is
