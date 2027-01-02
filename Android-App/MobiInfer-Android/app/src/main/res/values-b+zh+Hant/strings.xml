@@ -1297,4 +1297,10 @@
     <string name="read_aloud_fallback_unavailable">無法載入 VoxCPM，已切換至系統語音。</string>
     <string name="read_aloud_system_error">系統語音無法播報此回覆。</string>
     <string name="read_aloud_playback_error">無法播放回覆語音。</string>
+
+    <!-- 背景保活與電池最佳化 -->
+    <string name="battery_optimization_title">背景保活與電池最佳化</string>
+    <string name="battery_optimization_status_unrestricted">已設為無限制，支援鎖定螢幕後持續執行</string>
+    <string name="battery_optimization_status_restricted">建議設為「無限制」，避免鎖定螢幕後推論或本機服務遭系統暫停</string>
+    <string name="battery_optimization_open_failed">無法開啟系統電池最佳化設定</string>
 </resources>

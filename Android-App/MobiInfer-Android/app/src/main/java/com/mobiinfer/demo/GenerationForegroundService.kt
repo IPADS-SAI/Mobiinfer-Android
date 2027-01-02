@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.PowerManager
 import android.util.Log
 import androidx.activity.ComponentActivity
 import androidx.annotation.MainThread
@@ -24,10 +25,16 @@ class GenerationForegroundService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     private var latestStartId = 0
+    private val wakeLockController = GenerationWakeLockController(
+        timeoutMs = WAKE_LOCK_TIMEOUT_MS,
+        factory = ::createPartialWakeLock,
+        onError = { message, error -> Log.w(TAG, message, error) },
+    )
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         latestStartId = startId
         if (intent?.action == ACTION_STOP) {
+            releaseWakeLock()
             cancelActiveWork()
             if (!isActive()) stopIfIdle()
             return START_NOT_STICKY
@@ -53,17 +60,33 @@ class GenerationForegroundService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
         }.onFailure { Log.w(TAG, "Couldn't promote generation service", it) }.isSuccess
-        if (!promoted || !isActive()) stopServiceInstance()
+        if (!promoted || !isActive()) {
+            stopServiceInstance()
+        } else if (policy.hasUncancelledWork()) {
+            acquireWakeLock()
+        } else {
+            releaseWakeLock()
+        }
         return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        Log.w(TAG, "Generation foreground service timeout reached (startId=$startId, fgsType=$fgsType)")
+        latestStartId = startId
+        releaseWakeLock()
+        cancelActiveWork()
+        stopServiceInstance()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         // The HTP guard service owns bounded native teardown.
+        releaseWakeLock()
         cancelActiveWork()
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         clearInstance()
         super.onDestroy()
     }
@@ -80,11 +103,32 @@ class GenerationForegroundService : Service() {
     }
 
     private fun stopServiceInstance() {
+        releaseWakeLock()
         clearInstance()
         runCatchingNonCancellation {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         }.onFailure { Log.w(TAG, "Couldn't remove generation notification", it) }
         stopSelf(latestStartId)
+    }
+
+    private fun createPartialWakeLock(): WakeLockHandle? {
+        val pm = ContextCompat.getSystemService(this, PowerManager::class.java) ?: return null
+        val wakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG).apply {
+            setReferenceCounted(false)
+        }
+        return object : WakeLockHandle {
+            override val isHeld: Boolean get() = wakeLock.isHeld
+            override fun acquire(timeoutMs: Long) = wakeLock.acquire(timeoutMs)
+            override fun release() = wakeLock.release()
+        }
+    }
+
+    private fun acquireWakeLock() {
+        wakeLockController.acquireOrRefresh()
+    }
+
+    private fun releaseWakeLock() {
+        wakeLockController.release()
     }
 
     private fun buildNotification(): Notification {
@@ -113,6 +157,10 @@ class GenerationForegroundService : Service() {
         private const val CHANNEL_ID = "generation_background"
         private const val NOTIFICATION_ID = 0xA9_30
         private const val ACTION_STOP = "com.mobiinfer.demo.action.STOP_GENERATION"
+        internal const val WAKE_LOCK_TAG = "MobiInfer:GenerationWakeLock"
+        // Bounded PARTIAL_WAKE_LOCK safety cap while active generation runs under
+        // specialUse FGS (refreshed on re-entry and strictly released on stop/cancel/destroy).
+        internal const val WAKE_LOCK_TIMEOUT_MS = 30L * 60 * 1000L
         private val policy = GenerationForegroundServicePolicy()
         private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
         private var instance: GenerationForegroundService? = null
@@ -130,6 +178,7 @@ class GenerationForegroundService : Service() {
             val wasActive = isActive()
             val token = policy.acquire(task, stop)
             if (!wasActive) HtpLifecycleDefenseManager.onGenerationStateChanged()
+            instance?.acquireWakeLock()
             ensureForegroundIfActive(activity)
             // Completion also covers a lazy job cancelled before entering its body.
             job.invokeOnCompletion {
@@ -165,6 +214,7 @@ class GenerationForegroundService : Service() {
         }
 
         internal fun cancelActiveWork() = onMain {
+            instance?.releaseWakeLock()
             policy.requestStop { Log.w(TAG, "Couldn't cancel generation", it) }
         }
 
