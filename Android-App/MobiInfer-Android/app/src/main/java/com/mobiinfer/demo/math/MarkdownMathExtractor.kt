@@ -91,7 +91,7 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                val inTable = isTableRowLine(markdown, i)
+                                val inTable = isTableRowLine(markdown, i, i + raw.length)
                                 val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                                 i = closeIdx + 2
@@ -105,7 +105,7 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                val inTable = isTableRowLine(markdown, i)
+                                val inTable = isTableRowLine(markdown, i, i + raw.length)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                                 i = closeIdx + 2
                                 continue
@@ -122,7 +122,7 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 2, closeIdx).trim()
                     if (latex.isNotEmpty()) {
                         val raw = markdown.substring(i, closeIdx + 2)
-                        val inTable = isTableRowLine(markdown, i)
+                        val inTable = isTableRowLine(markdown, i, i + raw.length)
                         val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                         i = closeIdx + 2
@@ -142,7 +142,7 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 1, closeIdx)
                     if (latex.isNotBlank()) {
                         val raw = markdown.substring(i, closeIdx + 1)
-                        val inTable = isTableRowLine(markdown, i)
+                        val inTable = isTableRowLine(markdown, i, i + raw.length)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                         i = closeIdx + 1
                         continue
@@ -339,7 +339,8 @@ internal object MarkdownMathExtractor {
         return -1
     }
 
-    private fun isTableRowLine(s: String, index: Int): Boolean {
+    /** Pipes inside the candidate math span `[mathStart, mathEnd)` (e.g. `|x|`, `P(A|B)`) are not cell separators. */
+    private fun isTableRowLine(s: String, index: Int, mathEnd: Int): Boolean {
         var lineStart = index
         while (lineStart > 0 && s[lineStart - 1] != '\n') lineStart--
         var lineEnd = index
@@ -350,6 +351,7 @@ internal object MarkdownMathExtractor {
         if (s[p] == '|') return true
         var pipes = 0
         for (k in p until lineEnd) {
+            if (k in index until mathEnd) continue
             if (s[k] == '|' && (k == p || s[k - 1] != '\\')) {
                 pipes++
                 if (pipes >= 2) return true
