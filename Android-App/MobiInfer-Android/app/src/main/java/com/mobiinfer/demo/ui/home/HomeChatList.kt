@@ -97,8 +97,11 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.text
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
@@ -1288,18 +1291,24 @@ private fun DownloadPromptItem(
                 )
             }
             if (!item.downloading) {
+                val confirmLabel = stringResource(R.string.model_download_confirm)
                 Button(
                     onClick = {
                         callbacks.onDownloadAction?.invoke(item, DownloadAction.START)
                     },
-                    modifier = Modifier.padding(start = 8.dp).homeResourceId("btn_download_confirm"),
+                    modifier = Modifier
+                        .padding(start = 8.dp)
+                        .homeResourceId("btn_download_confirm")
+                        .semantics(mergeDescendants = true) {
+                            this.text = AnnotatedString(confirmLabel)
+                        },
                     shape = RoundedCornerShape(20.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colors.primary,
                         contentColor = colors.onPrimary,
                     ),
                 ) {
-                    Text(stringResource(R.string.model_download_confirm))
+                    Text(confirmLabel, modifier = Modifier.clearAndSetSemantics {})
                 }
             }
         }
@@ -1315,14 +1324,16 @@ private fun DownloadTextButton(
 ) {
     TextButton(
         onClick = onClick,
-        modifier = modifier,
+        modifier = modifier.semantics(mergeDescendants = true) {
+            this.text = AnnotatedString(text)
+        },
         shape = RoundedCornerShape(20.dp),
         colors = ButtonDefaults.textButtonColors(
             containerColor = Color.Transparent,
             contentColor = colors.primary,
         ),
     ) {
-        Text(text)
+        Text(text, modifier = Modifier.clearAndSetSemantics {})
     }
 }
 
@@ -1969,6 +1980,9 @@ private fun ChatTextAction(
                 role = Role.Button,
                 onClick = onClick,
             )
+            .semantics(mergeDescendants = true) {
+                this.text = AnnotatedString(text)
+            }
             .padding(contentPadding),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
@@ -1989,6 +2003,7 @@ private fun ChatTextAction(
             lineHeight = lineHeight,
             fontWeight = fontWeight,
             textAlign = TextAlign.Center,
+            modifier = Modifier.clearAndSetSemantics {},
         )
     }
 }

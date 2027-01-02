@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import android.app.UiAutomation
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.graphics.Rect
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
@@ -20,8 +21,23 @@ internal class HomeAccessibility {
         }
     }
 
+    private fun activeRoot(): AccessibilityNodeInfo? {
+        // Compose's accessibility delegate only emits window-content-changed events when
+        // getEnabledAccessibilityServiceList(-1) is non-empty. Under UiAutomation alone,
+        // Android's AccessibilityCache would otherwise serve stale Compose subtrees after
+        // state changes (e.g. ACTION_SET_TEXT, download progress updates, or resizes).
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            automation.clearCache()
+        }
+        return automation.rootInActiveWindow?.also { root ->
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                root.refresh()
+            }
+        }
+    }
+
     fun find(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo? {
-        val root = automation.rootInActiveWindow ?: return null
+        val root = activeRoot() ?: return null
         val fullId = "$packageName:id/$id"
         // Platform findAccessibilityNodeInfosByViewId resolves R.id via Resources.getIdentifier
         // and only scans physical android.view.View instances, missing Compose virtual nodes
@@ -39,6 +55,7 @@ internal class HomeAccessibility {
         matches: (AccessibilityNodeInfo) -> Boolean,
     ): AccessibilityNodeInfo? {
         if (root == null) return null
+        val refreshChildren = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         val visited = HashSet<AccessibilityNodeInfo>()
         queue.add(root)
@@ -54,6 +71,7 @@ internal class HomeAccessibility {
             val childCount = current.childCount
             for (i in 0 until childCount) {
                 val child = current.getChild(i) ?: continue
+                if (refreshChildren) child.refresh()
                 if (visited.add(child)) {
                     queue.add(child)
                 }
@@ -69,10 +87,11 @@ internal class HomeAccessibility {
             SystemClock.sleep(50)
         } while (SystemClock.uptimeMillis() < deadline)
         val fullId = "$packageName:id/$id"
-        val anyMatch = findInTree(automation.rootInActiveWindow, fullId, requireVisible = false) { true }
+        val anyMatch = findInTree(activeRoot(), fullId, requireVisible = false) { true }
         val detail = anyMatch?.let {
             " (found visible=${it.isVisibleToUser} clickable=${it.isClickable}" +
-                " enabled=${it.isEnabled} editable=${it.isEditable} text=${it.text})"
+                " enabled=${it.isEnabled} editable=${it.isEditable}" +
+                " text=${it.text} range=${it.rangeInfo?.current})"
         } ?: ""
         throw AssertionError("No visible $id matching the expected state$detail")
     }
@@ -85,7 +104,7 @@ internal class HomeAccessibility {
     fun setText(text: String) {
         val editor = node("et_input") { it.isEnabled && it.isEditable }
         val arguments = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+            putString(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
         }
         assertTrue("Composer did not accept text", editor.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments))
         node("et_input") { it.text?.toString() == text }
