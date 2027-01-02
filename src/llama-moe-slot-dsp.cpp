@@ -1247,9 +1247,15 @@ void llama_moe_slot_runtime::end_stage2_step(bool ok) {
                 }
                 if ((int) il == pimpl->first_moe_layer) {
                     observe_l0_experts(log_ids, n_rows, (int32_t) pimpl->model.hparams.n_expert_used);
+                    if (pimpl->hot_cache_active && n_rows > 0) {
+                        pimpl->hot_cache_tokens.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
+                    }
                 }
 
                 std::lock_guard<std::mutex> lk(st.mutex);
+                if (pimpl->hot_cache_active) {
+                    pimpl->record_hot_expert_hits_locked(st, log_ids, count, 2u);
+                }
                 const bool managed = (st.manager != nullptr);
                 if (pimpl->chunk_paging) {
                     ++pimpl->chunk_paging_install_seen;

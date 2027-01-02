@@ -1142,6 +1142,10 @@ extern "C" {
     // Must be called while no decode is in flight (e.g. after the vision encoder is unloaded).
     LLAMA_API void llama_moe_prewarm_experts(struct llama_context * ctx);
 
+    // Persist per-layer hot-expert history to LLAMA_MOE_HOT_CACHE_PATH (atomic write).
+    // When force=false, throttles saves to >=30s intervals and requires >=16 observed tokens.
+    LLAMA_API bool llama_moe_save_hot_cache(struct llama_context * ctx, bool force);
+
     // Effective prompt-tail size requested by the expert window runtime.
     LLAMA_API int32_t llama_moe_prefill_warm_rows(const struct llama_context * ctx);
 

@@ -666,7 +666,7 @@ target_compile_features(test-moe-compute PRIVATE cxx_std_17)
 llama_test(test-moe-compute)
 set_tests_properties(test-moe-compute PROPERTIES TIMEOUT 30)
 
-foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety test-moe-stage2-lifecycle)
+foreach(test IN ITEMS test-moe-fixture-a test-moe-fixture-b test-moe-c-boundary-safety test-moe-stage2-lifecycle test-moe-slot)
     add_executable(${test} ${test}.cpp)
     target_include_directories(${test} PRIVATE
         ${PROJECT_SOURCE_DIR}/src
@@ -1528,6 +1528,7 @@ set(MOBI_L0_CTESTS
     test-moe-route
     test-moe-runtime-config
     test-moe-shared-pf-dec-pool
+    test-moe-slot
     test-moe-stage2-lifecycle
     test-moe-step
     test-moe-unmap-state

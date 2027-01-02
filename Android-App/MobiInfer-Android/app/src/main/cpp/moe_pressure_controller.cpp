@@ -258,6 +258,9 @@ int PressureControllerState::worker_step(llama_context * ctx, bool all_slots_idl
             if (handled_steps > 0) {
                 break;
             }
+            if (all_slots_idle) {
+                llama_moe_save_hot_cache(ctx, /*force=*/false);
+            }
             if (elastic_on &&
                 progressive_boot_kick_.exchange(false, std::memory_order_acq_rel) &&
                 llama_moe_progressive_boot_pending(ctx)) {

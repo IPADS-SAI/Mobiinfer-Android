@@ -53,6 +53,7 @@ add_library(llama
             llama-moe-expert-roles.inc
             llama-moe-experts.cpp
             llama-moe-experts.h
+            llama-moe-hot-cache.h
             llama-moe-layout.h
             llama-moe-model-spec.h
             llama-moe-plan.h

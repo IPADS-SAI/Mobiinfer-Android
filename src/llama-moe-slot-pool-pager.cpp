@@ -1343,7 +1343,10 @@ int64_t llama_moe_slot_runtime::impl::progressive_boot_step(int32_t max_chunks, 
                 full_resident_identity_active.load(std::memory_order_acquire))) {
             try_reenter_full_resident_identity();
         }
-        if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
+        if (env.prewarm_fill_empty && !model.moe_phase_reuse() && !in_shared_tick &&
+            !full_resident_identity_active.load(std::memory_order_acquire)) {
+            prewarm_fill_empty_slots(-1);
+        } else if (prewarm_enabled && !prewarm_ready && !model.moe_phase_reuse() && !in_shared_tick) {
             prewarm_windows(-1);
         }
     }

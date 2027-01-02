@@ -252,6 +252,10 @@ void llama_moe_prewarm_experts(llama_context * ctx) {
     }
 }
 
+bool llama_moe_save_hot_cache(llama_context * ctx, bool force) {
+    return ctx ? ctx->save_moe_hot_cache(force) : false;
+}
+
 llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
     return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
 }

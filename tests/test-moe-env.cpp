@@ -103,6 +103,8 @@ static void clear_test_envs() {
         "LLAMA_MOE_MERGE_PREFETCH",
         "LLAMA_MOE_MERGE_SCRATCH_MB",
         "LLAMA_MOE_PREWARM_PIN",
+        "LLAMA_MOE_PREWARM_FILL_EMPTY",
+        "LLAMA_MOE_HOT_CACHE_PATH",
         "LLAMA_MOE_VERIFY_CRC_ONCE",
         "LLAMA_MOE_PREFETCH_READ",
         "LLAMA_MOE_PREFETCH_QUEUE",

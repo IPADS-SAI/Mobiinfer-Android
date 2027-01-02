@@ -464,6 +464,12 @@ llama_moe_slot_runtime::impl::impl(const llama_model & model) :
         }
         init_dsp_slot_tables();
         try_preload_full_resident_identity();
+        if (env.prewarm_fill_empty && decode_window > 0 &&
+            !full_resident_identity_active.load(std::memory_order_acquire) &&
+            !progressive_boot.pending() &&
+            !model.moe_phase_reuse()) {
+            prewarm_fill_empty_slots(-1);
+        }
         moe_log("decode-split: mode=%s active_layers=%d/%d W=%d min_rows=%d expert_bytes=%.2fMiB",
                 llama_moe::decode_split::mode_name(env.decode_split_overlap),
                 n_ds_active, n_ds_enabled, (int) decode_window,
@@ -965,6 +971,9 @@ llama_moe_slot_runtime::impl::~impl() {
     }
     adaptive_lookahead.demand_gate().close();
     lookahead.stop();
+    if (hot_cache_active) {
+        maybe_save_hot_cache(/*force=*/true);
+    }
     if (dynamic_window) {
         // The claim must cover the whole lifetime: workers are joined and
         // the arena is released before another context may claim the model.
@@ -1178,6 +1187,9 @@ std::vector<ggml_backend_buffer_t> llama_moe_slot_runtime::impl::expert_buffers(
 void llama_moe_slot_runtime::impl::park_expert_memory() {
     if (!env.park_window) {
         return;
+    }
+    if (hot_cache_active) {
+        maybe_save_hot_cache(/*force=*/false);
     }
     abort_all_decode_split();
     prefill_warm_drain();
@@ -1845,9 +1857,19 @@ int32_t llama_moe_slot_runtime::layer_cached_experts(int32_t layer) const {
     if (layer < 0 || (size_t) layer >= pimpl->layers.size()) {
         return -1;
     }
-    const auto & st = pimpl->layers[(size_t) layer];
+    auto & st = pimpl->layers[(size_t) layer];
     if (!st.enabled) {
         return -1;
+    }
+    std::lock_guard<std::mutex> lk(st.mutex);
+    if (st.manager) {
+        int32_t n = 0;
+        for (int32_t e = 0; e < pimpl->n_expert; ++e) {
+            if (st.manager->resident_slot(e) >= 0) {
+                ++n;
+            }
+        }
+        return n;
     }
     int32_t n = 0;
     for (int32_t slot : st.expert_to_slot) {
@@ -1951,6 +1973,10 @@ void llama_moe_slot_runtime::reset_prefill_turn_tokens() {
 
 void llama_moe_slot_runtime::prewarm_experts() {
     pimpl->prewarm_experts();
+}
+
+bool llama_moe_slot_runtime::save_hot_cache(bool force) noexcept {
+    return pimpl->maybe_save_hot_cache(force);
 }
 
 llama_moe_slot_runtime::counters llama_moe_slot_runtime::counters_snapshot() const {
