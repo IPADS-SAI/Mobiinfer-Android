@@ -439,6 +439,8 @@ run_tier_l0() {
             "cd bench/qwen4-multiturn && python3 -B -m unittest -v test_run.py"
         run_check L0 "tools_imagegen_prepare_sdcpp" \
             "python3 -B -m unittest -v tools/imagegen/test_prepare_sdcpp.py"
+        run_check L0 "tools_imagegen_minimax_h3_regression" \
+            "python3 -B -m unittest -v tools/imagegen/test_minimax_h3_device_regression.py"
         run_check L0 "tools_linux_shell_prepare" \
             "python3 -B -m unittest -v Android-App/MobiInfer-Android/tools/linux-shell/test_prepare.py"
         run_check L0 "omni_minicpmo55_converter" \
