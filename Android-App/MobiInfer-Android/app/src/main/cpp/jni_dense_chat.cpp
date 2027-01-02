@@ -370,7 +370,7 @@ int DenseSession::prefill_image_bitmap(mtmd_bitmap * bitmap, const char * caller
 
     mtmd_input_text text;
     const std::string image_prompt =
-        std::string(is_moe_ && !image_prefilled_ ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+        std::string(is_moe_ && !image_prefilled_ ? "<|im_start|>user\n" : "") + media_marker_;
     text.text = image_prompt.c_str();
     text.add_special = current_position_ == 0;
     text.parse_special = true;
@@ -733,7 +733,7 @@ int DenseSession::generic_restore_prefill_image(const std::vector<uint8_t> & ima
 
     mtmd_input_text text;
     const std::string image_prompt =
-        std::string(!image_prefilled_ ? "<|im_start|>user\n" : "") + mtmd_default_marker();
+        std::string(!image_prefilled_ ? "<|im_start|>user\n" : "") + media_marker_;
     text.text          = image_prompt.c_str();
     text.add_special   = current_position_ == 0;
     text.parse_special = true;

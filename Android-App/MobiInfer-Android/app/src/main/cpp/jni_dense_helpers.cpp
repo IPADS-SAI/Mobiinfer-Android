@@ -4,7 +4,11 @@
 #include "nlohmann/json.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cinttypes>
+#include <cstdio>
 #include <exception>
+#include <random>
 #include <sstream>
 
 namespace mobiinfer {
@@ -289,6 +293,23 @@ std::string format_dense_diagnostics_json(
         }},
     };
     return j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
+}
+
+const char * dense_media_marker() {
+    static const std::string marker = [] {
+        uint64_t bits = static_cast<uint64_t>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        try {
+            std::random_device rd;
+            bits ^= (static_cast<uint64_t>(rd()) << 32) ^ rd();
+        } catch (...) {
+            // Keep the clock-derived value; never throw across JNI.
+        }
+        char hex[17];
+        std::snprintf(hex, sizeof(hex), "%016" PRIx64, bits);
+        return std::string("<__media_") + hex + "__>";
+    }();
+    return marker.c_str();
 }
 
 } // namespace mobiinfer

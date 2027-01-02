@@ -946,6 +946,29 @@ target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
 llama_test(test-jni-moe-plan)
 set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
 
+# Observe real JNI and shared mtmd decodes with a tiny CPU vision model.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS AND LLAMA_BUILD_TOOLS
+        AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(DENSE_MARKER_JNI_SOURCE ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-jni-dense-media-marker test-jni-dense-media-marker.cpp
+        ${DENSE_MARKER_JNI_SOURCE}/jni_dense_chat.cpp
+        ${DENSE_MARKER_JNI_SOURCE}/jni_dense_helpers.cpp
+        ${DENSE_MARKER_JNI_SOURCE}/jni_dense_lifecycle.cpp
+        ${DENSE_MARKER_JNI_SOURCE}/jni_device_probe.cpp)
+    target_include_directories(test-jni-dense-media-marker PRIVATE
+        ${DENSE_MARKER_JNI_SOURCE}/tests/host-log ${DENSE_MARKER_JNI_SOURCE}/tests/dense-marker-host
+        ${DENSE_MARKER_JNI_SOURCE}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(test-jni-dense-media-marker PRIVATE cxx_std_17)
+    target_compile_options(test-jni-dense-media-marker PRIVATE
+        -fno-access-control -ffunction-sections -fdata-sections)
+    target_link_options(test-jni-dense-media-marker PRIVATE -Wl,--gc-sections)
+    target_link_libraries(test-jni-dense-media-marker PRIVATE
+        llama-common mtmd llama ggml ggml-base ${CMAKE_DL_LIBS})
+    llama_test(test-jni-dense-media-marker ARGS ${PROJECT_SOURCE_DIR}/models/ggml-vocab-qwen2.gguf)
+    set_tests_properties(test-jni-dense-media-marker PROPERTIES TIMEOUT 60)
+endif()
+
 add_executable(test-jni-qwen-text
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-qwen-text.cpp)
 target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
@@ -1452,6 +1475,7 @@ set(MOBI_L0_CTESTS
     test-jni-c-abi-guard
     test-jni-moe-plan
     test-jni-qwen-text
+    test-jni-dense-media-marker
     test-jni-utf8
     test-kv-block-index
     test-kv-cells
