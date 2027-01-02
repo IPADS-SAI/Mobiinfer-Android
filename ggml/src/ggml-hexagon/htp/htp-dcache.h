@@ -31,6 +31,22 @@ struct htp_l2flush_multi_task {
     uint32_t                  blocks_per_hvx;
 };
 
+// Compute the byte span [start_out, start_out + size_out) for a worker's
+// block slice [lo, hi) within rg, using subtraction so high 32-bit VA ranges
+// up to 0xffffffc0 never overflow uint32_t and bypass rg->end clamping.
+static inline void htp_dcache_l2flush_chunk(
+        const struct htp_l2flush_range * rg,
+        uint32_t lo,
+        uint32_t hi,
+        uint32_t * start_out,
+        uint32_t * size_out) {
+    const uint32_t s         = rg->start + (lo - rg->block_first) * HTP_DCACHE_BLOCK_SIZE;
+    const uint32_t rem       = rg->end - s;
+    const uint32_t blk_bytes = (hi - lo) * HTP_DCACHE_BLOCK_SIZE;
+    *start_out = s;
+    *size_out  = blk_bytes < rem ? blk_bytes : rem;
+}
+
 // DSP-local internal flag (bit 31, never sent over wire) for VTCM-pinned transient tensors.
 #ifndef HTP_TENSOR_VTCM_PINNED
 #define HTP_TENSOR_VTCM_PINNED (1U << 31)
