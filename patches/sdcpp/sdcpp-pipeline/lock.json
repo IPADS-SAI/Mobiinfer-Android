@@ -1,8 +1,8 @@
 {
   "lock_version": 2,
   "layer_id": "sdcpp-pipeline",
-  "layer_toml_sha256": "96058ce6e177bdacff02a1c0a43a9ecd49b6ee557da5f620a6798004b0479054",
-  "series_sha256": "18d6f047c6de7f6089abb732a6374e0016562aa3d4616a60bbda96f86faeeb51",
+  "layer_toml_sha256": "9dc60bea0aef54cbc716c98b7525370aafe0ff4e67d1356cfb3629bf77e3774c",
+  "series_sha256": "3c50621b917e09fec1093e778f6a41f42599526f7ca57ce54d2976d5b66948b0",
   "patches": [
     {
       "name": "sd-runtime-and-memory.patch",
@@ -35,6 +35,10 @@
     {
       "name": "sd-pipeline-video-progress-stages.patch",
       "sha256": "468d47a420e744a5dc6cc1c9502ef278ab5e45a8bc2d43bc94e0a49425a479e9"
+    },
+    {
+      "name": "sd-audio-vae-conv1d-and-shared-host-workspace.patch",
+      "sha256": "809c958ecc2bfb9c98cdab9f703fcaa00abd7e983c3a5ca6fd531d64dd014751"
     }
   ],
   "overlays": [
@@ -92,6 +96,11 @@
       "path": "src/core/weight_prefetch_common.h",
       "mode": "100644",
       "sha256": "27f601f5dd49cb924dd7c20f87eb63e4ce0d66548408f65f01d48deb9213481a"
+    },
+    {
+      "path": "src/model/vae/audio_upconv_fused.hpp",
+      "mode": "100644",
+      "sha256": "bddb8c5bc5ec8e75d550b4849d01b234bda2bdb4423eb7a9b0d618deada3b01b"
     }
   ]
 }

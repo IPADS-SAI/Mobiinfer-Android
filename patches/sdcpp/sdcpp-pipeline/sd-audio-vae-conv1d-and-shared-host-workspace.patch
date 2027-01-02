@@ -1,0 +1,256 @@
+diff --git a/src/core/compute_workspace.cpp b/src/core/compute_workspace.cpp
+--- a/src/core/compute_workspace.cpp
++++ b/src/core/compute_workspace.cpp
+@@ -30,6 +30,7 @@ namespace sd {
+             GGML_ASSERT(!active_);
+             release();
+             extra_backends_ = backends;
++            sticky_scheduler_ = false;
+         }
+     }
+ 
+@@ -45,6 +46,10 @@ namespace sd {
+         return false;
+     }
+ 
++    bool ComputeWorkspace::prefers_scheduler(ggml_cgraph* graph) const {
++        return (allow_sticky_scheduler_ && sticky_scheduler_) || needs_scheduler(graph);
++    }
++
+     ggml_backend_sched_t ComputeWorkspace::make_scheduler(size_t graph_size) {
+         std::vector<ggml_backend_t> backends{backend_};
+         backends.insert(backends.end(), extra_backends_.begin(), extra_backends_.end());
+@@ -57,11 +62,20 @@ namespace sd {
+             }
+             backends.push_back(cpu_backend_);
+         }
++        ggml_backend_buffer_type_t shared_host_buft = nullptr;
++#ifdef GGML_USE_HEXAGON
++        if (shared_host_compute_buffers_ && backend_ != nullptr && ggml_backend_is_hexagon(backend_)) {
++            shared_host_buft = ggml_backend_hexagon_host_buffer_type(ggml_backend_get_device(backend_));
++        }
++#endif
+         std::vector<ggml_backend_buffer_type_t> bufts;
+         for (auto backend : backends) {
+-            auto buft = backend == cpu_backend_
+-                            ? ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend_))
+-                            : nullptr;
++            ggml_backend_buffer_type_t buft = nullptr;
++            if (shared_host_buft != nullptr && (backend == backend_ || backend == cpu_backend_)) {
++                buft = shared_host_buft;
++            } else if (backend == cpu_backend_) {
++                buft = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(backend_));
++            }
+             bufts.push_back(buft != nullptr ? buft : ggml_backend_get_default_buffer_type(backend));
+         }
+         return ggml_backend_sched_new(backends.data(), bufts.data(), static_cast<int>(backends.size()),
+@@ -69,7 +83,7 @@ namespace sd {
+     }
+ 
+     bool ComputeWorkspace::measurement_matches(ggml_cgraph* graph, const Measurement& measurement) const {
+-        return measurement.scheduler == needs_scheduler(graph);
++        return measurement.scheduler == prefers_scheduler(graph);
+     }
+ 
+     bool ComputeWorkspace::prepare(const Measurement& measurement) {
+@@ -172,8 +186,11 @@ namespace sd {
+ #endif
+             }
+         } rpcmem_pool_finish_guard;
+-        const bool use_scheduler = needs_scheduler(graph);
++        const bool use_scheduler = prefers_scheduler(graph);
+         if (use_scheduler) {
++            if (allow_sticky_scheduler_ && !sticky_scheduler_ && needs_scheduler(graph)) {
++                sticky_scheduler_ = true;
++            }
+             if (allocator_ != nullptr) {
+                 release();
+             }
+@@ -250,7 +267,7 @@ namespace sd {
+         size_t direct_bytes,
+         const std::function<ggml_backend_t(const ggml_tensor*)>& external_backend,
+         const AssignNodes& assign_nodes) {
+-        if (!needs_scheduler(graph)) {
++        if (!prefers_scheduler(graph)) {
+             if (allocator_ == nullptr && scheduler_ == nullptr &&
+                 pending_reserve_graph_ == nullptr && direct_bytes > 0) {
+                 pending_reserve_graph_ = graph;
+@@ -432,6 +449,7 @@ namespace sd {
+         if (active_) {
+             return false;
+         }
++        sticky_scheduler_ = false;
+         if ((allocator_ != nullptr || scheduler_ != nullptr) && release_fence_) {
+             release_fence_();
+         }
+diff --git a/src/core/compute_workspace.h b/src/core/compute_workspace.h
+--- a/src/core/compute_workspace.h
++++ b/src/core/compute_workspace.h
+@@ -27,10 +27,24 @@ namespace sd {
+         std::vector<ggml_tensor*> pending_reserve_external_;
+         bool active_         = false;
+         size_t reservations_ = 0;
++        // Opt-in policy for mixed HTP/CPU runners (e.g., AudioVAERunner): once
++        // a segment has required the backend scheduler, keep using it until
++        // release() so alternating segments do not tear down and rebuild the
++        // compute buffer on every boundary. Pure-HTP runners keep this false.
++        bool allow_sticky_scheduler_ = false;
++        bool sticky_scheduler_       = false;
++        // When set, the scheduler allocates this workspace's Hexagon and CPU
++        // fallback compute buffers from the Hexagon host-mapped shared buffer
++        // type (rpcmem DMA-BUF mapped to both CPU and DSP). Cache coherency
++        // across CPU<->HTP split boundaries is maintained by DSP batch-start /
++        // batch-end full L2 clean+invalidate, intra-batch 64B-aligned dcache
++        // dirty/flush tracking, and ggml_backend_sched split synchronization.
++        bool shared_host_compute_buffers_ = false;
+         std::function<void()> release_fence_;
+ 
+         ggml_backend_sched_t make_scheduler(size_t graph_size);
+         bool needs_scheduler(ggml_cgraph* graph) const;
++        bool prefers_scheduler(ggml_cgraph* graph) const;
+         bool reserve_high_water(ggml_cgraph* graph);
+ 
+     public:
+@@ -47,6 +61,13 @@ namespace sd {
+         ComputeWorkspace& operator=(const ComputeWorkspace&) = delete;
+ 
+         void set_extra_backends(const std::vector<ggml_backend_t>& backends);
++        void set_shared_host_compute_buffers(bool enabled) { shared_host_compute_buffers_ = enabled; }
++        void set_sticky_scheduler(bool enabled) {
++            allow_sticky_scheduler_ = enabled;
++            if (!enabled) {
++                sticky_scheduler_ = false;
++            }
++        }
+         void set_release_fence(std::function<void()> fence) { release_fence_ = std::move(fence); }
+         bool measurement_matches(ggml_cgraph* graph, const Measurement& measurement) const;
+         bool prepare(const Measurement& measurement);
+diff --git a/src/model/vae/audio_vae.hpp b/src/model/vae/audio_vae.hpp
+--- a/src/model/vae/audio_vae.hpp
++++ b/src/model/vae/audio_vae.hpp
+@@ -7,7 +7,15 @@
+ struct AudioVAERunner : public GGMLRunner {
+     AudioVAERunner(ggml_backend_t backend,
+                    std::shared_ptr<RunnerWeightManager> weight_manager = nullptr)
+-        : GGMLRunner(backend, weight_manager) {}
++        : GGMLRunner(backend, weight_manager) {
++        // The audio decoder graph interleaves many small CPU fallback ops
++        // (Snake sinf, 12-tap upsampling matvecs, ConvTranspose1D) with HTP
++        // ops. Sharing one host-mapped buffer type between both backends lets
++        // the scheduler keep intermediate tensors in place instead of copying
++        // them across every split boundary; values and layouts are unchanged.
++        workspace_.set_shared_host_compute_buffers(true);
++        workspace_.set_sticky_scheduler(true);
++    }
+ 
+     virtual void get_param_tensors(std::map<std::string, ggml_tensor*>& tensors) = 0;
+     virtual size_t get_params_mem_size()                                         = 0;
+diff --git a/src/model/vae/ltx_audio_vae.hpp b/src/model/vae/ltx_audio_vae.hpp
+--- a/src/model/vae/ltx_audio_vae.hpp
++++ b/src/model/vae/ltx_audio_vae.hpp
+@@ -13,6 +13,7 @@
+ #include "core/ggml_tensor_utils.h"
+ #include "core/util.h"
+ #include "model/common/ggml_block.hpp"
++#include "model/vae/audio_upconv_fused.hpp"
+ #include "model/vae/audio_vae.hpp"
+ #include "model_loader.h"
+ #include "model_manager.h"
+@@ -359,7 +360,12 @@ namespace LTXV {
+ 
+         auto x_flat = ggml_reshape_3d(ctx, x, 1, time, channels);
+         if (stride > 1) {
+-            auto zero_unit = ggml_ext_scale(ctx, x_flat, 0.0f);
++            // Scale in the natural [time, channels] layout and reshape the zero
++            // vector to [1, time, channels] afterwards: the elementwise kernel
++            // then vectorizes along `time` instead of iterating `time*channels`
++            // single-element rows. Values and output layout are identical.
++            auto x_2d      = ggml_reshape_2d(ctx, x, time, channels);
++            auto zero_unit = ggml_reshape_3d(ctx, ggml_ext_scale(ctx, x_2d, 0.0f), 1, time, channels);
+             auto zero_tail = zero_unit;
+             for (int i = 1; i < stride - 1; ++i) {
+                 zero_tail = ggml_concat(ctx, zero_tail, zero_unit, 0);
+@@ -632,6 +638,16 @@ namespace LTXV {
+             params["beta"]  = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, channels);
+         }
+ 
++        ggml_tensor* alpha_param() {
++            auto it = params.find("alpha");
++            return it == params.end() ? nullptr : it->second;
++        }
++
++        ggml_tensor* beta_param() {
++            auto it = params.find("beta");
++            return it == params.end() ? nullptr : it->second;
++        }
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
+             auto alpha       = ggml_exp(ctx->ggml_ctx, params["alpha"]);
+             auto beta        = ggml_exp(ctx->ggml_ctx, params["beta"]);
+@@ -674,11 +690,61 @@ namespace LTXV {
+             int up_pad_left  = up_pad * up_ratio + (up_kernel_size - up_ratio) / 2;
+             int up_pad_right = up_pad * up_ratio + (up_kernel_size - up_ratio + 1) / 2;
+ 
+-            x = replicate_pad_1d(ctx, x, up_pad, up_pad);
+-            x = depthwise_conv_transpose1d(ctx->ggml_ctx, x, up_filter, up_ratio);
+-            x = ggml_ext_slice(ctx->ggml_ctx, x, 0, up_pad_left, x->ne[0] - up_pad_right);
+-
+-            x = act->forward(ctx, x);
++            ggml_tensor* act_alpha = act ? act->alpha_param() : nullptr;
++            ggml_tensor* act_beta  = act ? act->beta_param() : nullptr;
++            const bool act_ok = act && act_alpha && act_beta &&
++                                act_alpha->type == GGML_TYPE_F32 && act_beta->type == GGML_TYPE_F32 &&
++                                act_alpha->ne[0] == x->ne[1] && act_beta->ne[0] == x->ne[1] &&
++                                act_alpha->ne[1] == 1 && act_alpha->ne[2] == 1 && act_alpha->ne[3] == 1 &&
++                                act_beta->ne[1] == 1 && act_beta->ne[2] == 1 && act_beta->ne[3] == 1 &&
++                                act_alpha->nb[0] == sizeof(float) && act_beta->nb[0] == sizeof(float);
++
++            audio_upconv_fused::Params fused_params;
++            const bool fused_match = audio_upconv_fused::enabled() && act_ok &&
++                                     audio_upconv_fused::match(x, up_filter, up_kernel_size, up_ratio, up_pad, up_pad_left, up_pad_right, &fused_params);
++            bool use_fused   = false;
++            bool kept_on_htp = false;
++            bool div_recip   = false;
++            if (fused_match && sd_backend_is_cpu(ctx->backend)) {
++                // CPU baseline takes the same double-accumulation path.
++                use_fused = true;
++            } else if (fused_match && sd_backend_is(ctx->backend, "HTP")) {
++                // Keep the original graph for the shapes whose matvec runs on
++                // the DSP, whose reduction tree has different rounding.
++                kept_on_htp = audio_upconv_fused::htp_supports_baseline_mul_mat(ctx->backend,
++                                                                                fused_params,
++                                                                                x->ne[0],
++                                                                                x->ne[1]);
++                use_fused   = !kept_on_htp;
++                if (use_fused) {
++                    // Follow the backend's own choice for the baseline DIV node:
++                    // its accelerator scalar kernel multiplies by RN(1/denom),
++                    // its CPU fallback divides.  If the probe cannot be built,
++                    // keep the baseline graph (fail-closed).
++                    const int div_mode = audio_upconv_fused::htp_supports_baseline_div(ctx->backend, 2 * x->ne[0], x->ne[1]);
++                    if (div_mode < 0) {
++                        use_fused = false;
++                    } else {
++                        div_recip = div_mode != 0;
++                    }
++                }
++            }
++            if (use_fused) {
++                fused_params.div_recip = div_recip ? 1 : 0;
++                fused_params.eps       = act->eps;
++                ggml_tensor* alpha     = ggml_exp(ctx->ggml_ctx, act_alpha);
++                ggml_tensor* beta      = ggml_exp(ctx->ggml_ctx, act_beta);
++                LOG_DEBUG("audio activation fused: T=%lld C=%lld K=%d div_recip=%d", (long long) x->ne[0], (long long) x->ne[1], up_kernel_size, (int) div_recip);
++                x = audio_upconv_fused::build(ctx->ggml_ctx, x, up_filter, alpha, beta, fused_params);
++            } else {
++                if (kept_on_htp) {
++                    LOG_DEBUG("audio upconv kept on HTP: T=%lld C=%lld K=%d", (long long) x->ne[0], (long long) x->ne[1], up_kernel_size);
++                }
++                x = replicate_pad_1d(ctx, x, up_pad, up_pad);
++                x = depthwise_conv_transpose1d(ctx->ggml_ctx, x, up_filter, up_ratio);
++                x = ggml_ext_slice(ctx->ggml_ctx, x, 0, up_pad_left, x->ne[0] - up_pad_right);
++                x = act->forward(ctx, x);
++            }
+ 
+             int down_pad_left  = down_kernel_size / 2 - (down_kernel_size % 2 == 0 ? 1 : 0);
+             int down_pad_right = down_kernel_size / 2;
