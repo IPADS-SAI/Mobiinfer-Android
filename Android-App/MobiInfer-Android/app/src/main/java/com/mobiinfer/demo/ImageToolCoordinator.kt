@@ -320,7 +320,11 @@ internal class ImageToolCoordinator(
             ImageActivation.CHECKING -> R.string.toast_please_wait_model
             ImageActivation.UNAVAILABLE -> R.string.imagegen_backend_unavailable
         }
-        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        if (!activity.isDestroyed && !activity.isFinishing &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        }
         return false
     }
 
@@ -906,7 +910,9 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
+                val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+                failImageResult(work, resultId, cancelled)
+                finishUnavailableImageReply(work, aiMsgId, cancelled)
                 null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
@@ -920,8 +926,12 @@ internal class ImageToolCoordinator(
                     // so the wait was visible). Nothing else will stop it on this path.
                     drawUi.stop()
                     if (canUpdateUi(work)) {
-                        val reason = imageStackCoordinator.lastImagePreparationError
-                            ?: activity.getString(R.string.image_generate_failed)
+                        val reason = resolveToolPreparationFailureReason(
+                            jobActive = job.isActive,
+                            lastPreparationError = imageStackCoordinator.lastImagePreparationError,
+                            cancelledMessage = activity.getString(R.string.error_image_generation_cancelled),
+                            genericFailureMessage = activity.getString(R.string.image_generate_failed),
+                        )
                         failImageResult(work, resultId, reason)
                         finishUnavailableImageReply(work, aiMsgId, reason)
                     }
@@ -933,7 +943,9 @@ internal class ImageToolCoordinator(
             ImageLocalApiController.endInteractiveEngineSession()
         }
         if (!job.isActive) {
-            failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
+            val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+            failImageResult(work, resultId, cancelled)
+            finishUnavailableImageReply(work, aiMsgId, cancelled)
         }
         if (drawResult == null || !job.isActive) {
             withContext(NonCancellable) {
@@ -1001,6 +1013,9 @@ internal class ImageToolCoordinator(
                 // is the same cost the other direction already pays.
                 releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = true)
                 reloadChatModel(work)
+            } catch (e: CancellationException) {
+                finishUnavailableImageReply(work, aiMsgId, activity.getString(R.string.reply_stopped))
+                throw e
             } finally {
                 isQuietReload = false
                 reloadStatusMessageId = null
@@ -1102,7 +1117,9 @@ internal class ImageToolCoordinator(
                 } else {
                     Log.e(TAG, "Continuation failed", failure)
                     withContext(Dispatchers.Main) {
-                        if (generationJobProvider() === selfJob && canUpdateUi(work)) {
+                        if (generationJobProvider() === selfJob && canUpdateUi(work) &&
+                            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        ) {
                             Toast.makeText(activity, onFormatStreamError(failure), Toast.LENGTH_LONG).show()
                         }
                     }
@@ -1145,6 +1162,15 @@ internal class ImageToolCoordinator(
         private val lastImageGenerationToken = AtomicLong()
     }
 }
+
+internal fun resolveToolPreparationFailureReason(
+    jobActive: Boolean,
+    lastPreparationError: String?,
+    cancelledMessage: String,
+    genericFailureMessage: String,
+): String =
+    if (!jobActive) cancelledMessage
+    else lastPreparationError ?: genericFailureMessage
 
 internal fun closePendingImageReply(
     messages: MutableList<ChatMessage>,

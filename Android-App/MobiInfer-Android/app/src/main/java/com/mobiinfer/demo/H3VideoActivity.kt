@@ -20,6 +20,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.CancellationException
@@ -362,7 +363,7 @@ class H3VideoActivity : AppCompatActivity() {
             } finally {
                 isGenerating = false
                 updateBusy(false)
-                if (isDestroyed) runCatchingNonCancellation { eng.destroy() }
+                if (isDestroyed) releaseH3EngineIfFinished()
             }
         }
         generationJob = job
@@ -379,7 +380,9 @@ class H3VideoActivity : AppCompatActivity() {
 
     private fun fail(message: String) {
         statusText = message
-        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        if (!isDestroyed && !isFinishing && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            Toast.makeText(this, message, Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun updateBusy(busy: Boolean) {
@@ -447,6 +450,10 @@ class H3VideoActivity : AppCompatActivity() {
     override fun onDestroy() {
         super.onDestroy()
         generationJob?.cancel()
+        releaseH3EngineIfFinished()
+    }
+
+    private fun releaseH3EngineIfFinished() {
         if (isFinishing && !isChangingConfigurations && !ImageLocalApiController.isRunning &&
             !isGenerating && !DualStackArbitrator.isProcessImageBusy()
         ) {

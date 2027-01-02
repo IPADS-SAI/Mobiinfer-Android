@@ -3353,6 +3353,9 @@ class MainActivity : AppCompatActivity() {
         super.onStart()
         isActivityStarted = true
         if (::chatAdapter.isInitialized) chatAdapter.setStreamingVisible(true)
+        if (GenerationForegroundService.isActive()) {
+            GenerationForegroundService.ensureForegroundIfActive(this, requireStartedLifecycle = false)
+        }
     }
 
     override fun onResume() {
@@ -3590,9 +3593,12 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         omniCallSheet?.dismiss()
         cancelHeldVoiceSession()
-        if (isFinishing) {
+        val destroyStopPlan = MainActivityLifecycleGuard.planDestroyStops(isFinishing = isFinishing)
+        if (destroyStopPlan.stopChatGeneration) {
             requestGenerationStop()
-            if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.stopGeneration()
+        }
+        if (destroyStopPlan.stopImageGeneration && imageToolCoordinatorDelegate.isInitialized()) {
+            imageToolCoordinator.stopGeneration()
         }
         resetManualCompactionState(cancelInFlight = true)
         if (modelSessionCoordinatorDelegate.isInitialized()) {

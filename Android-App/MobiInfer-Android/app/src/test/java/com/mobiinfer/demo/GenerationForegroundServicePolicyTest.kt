@@ -58,6 +58,9 @@ class GenerationForegroundServicePolicyTest {
         assertEquals(denied, policy.requestForeground { throw denied }.exceptionOrNull())
         assertTrue(policy.isActive())
         assertTrue(policy.requestForeground {}.getOrThrow())
+        assertFalse(policy.requestForeground { error("Already promoted") }.getOrThrow())
+        policy.foregroundStopped()
+        assertTrue(policy.requestForeground {}.getOrThrow())
         assertTrue(policy.release(token))
     }
 }

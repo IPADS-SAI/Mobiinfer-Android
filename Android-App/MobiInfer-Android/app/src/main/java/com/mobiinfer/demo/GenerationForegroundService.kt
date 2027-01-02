@@ -130,14 +130,7 @@ class GenerationForegroundService : Service() {
             val wasActive = isActive()
             val token = policy.acquire(task, stop)
             if (!wasActive) HtpLifecycleDefenseManager.onGenerationStateChanged()
-            if (activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) && !activity.isFinishing) {
-                val context = activity.applicationContext
-                policy.requestForeground {
-                    ContextCompat.startForegroundService(
-                        context, Intent(context, GenerationForegroundService::class.java)
-                    )
-                }.onFailure { Log.w(TAG, "Couldn't start generation service", it) }
-            }
+            ensureForegroundIfActive(activity)
             // Completion also covers a lazy job cancelled before entering its body.
             job.invokeOnCompletion {
                 onMain {
@@ -147,6 +140,28 @@ class GenerationForegroundService : Service() {
                     }
                 }
             }
+        }
+
+        /**
+         * Opportunistically promotes the service when active work is running and
+         * an earlier start was skipped or failed during a background race.
+         * No-op if already promoted or idle.
+         */
+        @MainThread
+        internal fun ensureForegroundIfActive(
+            activity: ComponentActivity,
+            requireStartedLifecycle: Boolean = true,
+        ) {
+            if (!isActive() || activity.isFinishing || activity.isDestroyed) return
+            if (requireStartedLifecycle && !activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                return
+            }
+            val context = activity.applicationContext
+            policy.requestForeground {
+                ContextCompat.startForegroundService(
+                    context, Intent(context, GenerationForegroundService::class.java)
+                )
+            }.onFailure { Log.w(TAG, "Couldn't start generation service", it) }
         }
 
         internal fun cancelActiveWork() = onMain {
