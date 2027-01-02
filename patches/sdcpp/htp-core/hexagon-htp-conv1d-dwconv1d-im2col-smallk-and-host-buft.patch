@@ -1,0 +1,2095 @@
+diff --git a/ggml/include/ggml-hexagon.h b/ggml/include/ggml-hexagon.h
+--- a/ggml/include/ggml-hexagon.h
++++ b/ggml/include/ggml-hexagon.h
+@@ -18,6 +18,11 @@ GGML_BACKEND_API ggml_backend_t ggml_backend_hexagon_init(void);
+ 
+ GGML_BACKEND_API bool ggml_backend_is_hexagon(ggml_backend_t backend);
+ 
++// Host-mapped shared buffer type of a Hexagon device. Unlike the generic
++// device host buffer type it is always resolvable, so a caller can explicitly
++// opt into shared host buffers for a specific workspace.
++GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_hexagon_host_buffer_type(ggml_backend_dev_t dev);
++
+ GGML_BACKEND_API ggml_backend_reg_t ggml_backend_hexagon_reg(void);
+ 
+ // Scopes an explicit Hexagon arch override (e.g. "v85") to this ggml-hexagon
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+--- a/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
++++ b/ggml/src/ggml-hexagon/ggml-hexagon-sd-config.h
+@@ -72,6 +72,9 @@ struct ggml_hexagon_sd_resolved_config {
+     bool        norm_mod_hoist_fuse = true;
+     bool        fa_exp2_fast        = true;
+     bool        fa_post_scale_fused = true;
++    bool        dwconv1d_fused      = true;
++    bool        dwconv1d_padfuse    = true;
++    bool        conv1d_fused        = true;
+     int         opfusion          = 1;
+     std::string opfilter;
+     bool        batch_stats       = false;
+@@ -415,6 +418,21 @@ inline ggml_hexagon_sd_resolved_config ggml_hexagon_sd_resolve_config(
+         cfg.fa_exp2_fast = resolve_tri_bool(-1, "SD_FA_EXP2_FAST", true);
+     }
+     cfg.fa_post_scale_fused = resolve_tri_bool(-1, "SD_HEXAGON_FA_POST_SCALE_FUSED", true);
++    if (lookup_nonempty(lookup, "SD_HEXAGON_DWCONV1D_FUSED") != nullptr) {
++        cfg.dwconv1d_fused = resolve_tri_bool(-1, "SD_HEXAGON_DWCONV1D_FUSED", true);
++    } else {
++        cfg.dwconv1d_fused = resolve_tri_bool(-1, "SD_H3_DWCONV1D_FUSED", true);
++    }
++    if (lookup_nonempty(lookup, "SD_HEXAGON_DWCONV1D_PADFUSE") != nullptr) {
++        cfg.dwconv1d_padfuse = resolve_tri_bool(-1, "SD_HEXAGON_DWCONV1D_PADFUSE", true);
++    } else {
++        cfg.dwconv1d_padfuse = resolve_tri_bool(-1, "SD_H3_DWCONV1D_PADFUSE", true);
++    }
++    if (lookup_nonempty(lookup, "SD_HEXAGON_CONV1D_FUSED") != nullptr) {
++        cfg.conv1d_fused = resolve_tri_bool(-1, "SD_HEXAGON_CONV1D_FUSED", true);
++    } else {
++        cfg.conv1d_fused = resolve_tri_bool(-1, "SD_H3_CONV1D_FUSED", true);
++    }
+     read_int("SD_HEXAGON_OPFUSION", 0, 1, cfg.opfusion);
+     read_int("SD_HEXAGON_ETM",      0, 1, cfg.etm);
+     read_size("SD_HEXAGON_NHVX",    0, 32, cfg.nhvx);
+diff --git a/ggml/src/ggml-hexagon/ggml-hexagon.cpp b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+--- a/ggml/src/ggml-hexagon/ggml-hexagon.cpp
++++ b/ggml/src/ggml-hexagon/ggml-hexagon.cpp
+@@ -72,6 +72,7 @@
+ #endif
+ #include <time.h>
+ #include "ggml-impl.h"
++#include "ggml-hexagon-dwconv1d-match.h"
+ #include "ggml-quants.h"
+ #include "htp-opnode.h"
+ #include "htp-ops.h"
+@@ -89,6 +90,8 @@
+ #include "htp/conv2dhmx-ops.h"
+ #include "htp/rope-apply-ops.h"
+ #include "htp/causal-conv1d-ops.h"
++#include "htp/dwconv1d-ops.h"
++#include "htp/conv1d-ops.h"
+ #include "htp/ssm-conv.h"
+ #include "htp/gated-delta-net-ops.h"
+ #include "htp/argsort-ops.h"
+@@ -233,6 +236,9 @@ static bool opt_nx_swiglu_dead_alloc = true;
+ static bool opt_norm_mod_hoist_fuse = true;
+ static bool opt_fa_exp2_fast = true;
+ static bool opt_fa_post_scale_fused = true;
++static bool opt_dwconv1d_fused = true;
++static bool opt_dwconv1d_padfuse = true;
++static bool opt_conv1d_fused = true;
+ static int opt_opfusion = 1;    // enable/disable op fusion
+ 
+ static inline uint64_t ggml_hexagon_now_ms() {
+@@ -1813,7 +1819,10 @@ void ggml_backend_hexagon_rpcmem_pool_end(void) {
+ struct ggml_hexagon_shared_buffer {
+     ggml_hexagon_session *                     sess;
+     std::shared_ptr<ggml_hexagon_rpcmem_block> mem;
+-    std::vector<ggml_hexagon_tensor_extra *>   tensor_extra;
++    // One extra per tensor ever bound to this buffer. Keyed by tensor so a
++    // recycled params buffer (Disk weights re-initialised every segment)
++    // reuses its entry instead of appending a fresh allocation on each load.
++    std::unordered_map<const ggml_tensor *, ggml_hexagon_tensor_extra *> tensor_extra;
+     std::atomic<bool> mapped;
+     bool     pinned;
+     std::atomic<bool> extended;
+@@ -1984,8 +1993,8 @@ struct ggml_hexagon_shared_buffer {
+ 
+     ~ggml_hexagon_shared_buffer() {
+         free();
+-        for (auto * extra : tensor_extra) {
+-            delete extra;
++        for (auto & entry : tensor_extra) {
++            delete entry.second;
+         }
+     }
+ };
+@@ -2071,8 +2080,19 @@ static enum ggml_status ggml_backend_hexagon_buffer_init_tensor(ggml_backend_buf
+     HEX_VERBOSE("ggml-hex: %s init-tensor %s : base %p data %p nbytes %zu\n", sess->c_name(),
+                 tensor->name, (void *) sbuf->base(), tensor->data, ggml_nbytes(tensor));
+ 
+-    auto extra = new ggml_hexagon_tensor_extra();
+-    sbuf->tensor_extra.push_back(extra);
++    ggml_hexagon_tensor_extra * extra = nullptr;
++    auto existing = sbuf->tensor_extra.find(tensor);
++    if (existing != sbuf->tensor_extra.end()) {
++        // Buffer reuse binds the same tensor again (or a tensor object at a
++        // reused address): reset the per-binding state in place.
++        extra = existing->second;
++        extra->flags        = 0;
++        extra->shadow_size  = 0;
++        extra->shadow_buf.clear();
++    } else {
++        extra = new ggml_hexagon_tensor_extra();
++        sbuf->tensor_extra.emplace(tensor, extra);
++    }
+ 
+     tensor->extra = extra;
+     if (ggml_hexagon_half_alloc_lookup(sess, tensor)) {
+@@ -4777,6 +4797,15 @@ static void ggml_backend_hexagon_buffer_clear(ggml_backend_buffer_t buffer, uint
+     memset(sbuf->base(), value, sbuf->size());
+ }
+ 
++static void ggml_backend_hexagon_buffer_reset(ggml_backend_buffer_t buffer) {
++    auto sbuf = (ggml_hexagon_shared_buffer *) buffer->context;
++    if (!sbuf) return;
++    for (auto & entry : sbuf->tensor_extra) {
++        delete entry.second;
++    }
++    sbuf->tensor_extra.clear();
++}
++
+ static ggml_backend_buffer_i ggml_backend_hexagon_buffer_interface = {
+     /* .free_buffer     = */ ggml_backend_hexagon_buffer_free_buffer,
+     /* .get_base        = */ ggml_backend_hexagon_buffer_get_base,
+@@ -4788,7 +4817,7 @@ static ggml_backend_buffer_i ggml_backend_hexagon_buffer_interface = {
+     /* .get_tensor_2d   = */ ggml_backend_hexagon_buffer_get_tensor_2d,
+     /* .cpy_tensor      = */ ggml_backend_hexagon_buffer_cpy_tensor,
+     /* .clear           = */ ggml_backend_hexagon_buffer_clear,
+-    /* .reset           = */ NULL,
++    /* .reset           = */ ggml_backend_hexagon_buffer_reset,
+ };
+ 
+ // ** backend buffer type
+@@ -4822,7 +4851,7 @@ static ggml_backend_buffer_i ggml_backend_hexagon_host_buffer_interface = {
+     /* .get_tensor_2d   = */ NULL,
+     /* .cpy_tensor      = */ ggml_backend_hexagon_buffer_cpy_tensor,
+     /* .clear           = */ ggml_backend_hexagon_buffer_clear,
+-    /* .reset           = */ NULL,
++    /* .reset           = */ ggml_backend_hexagon_buffer_reset,
+ };
+ 
+ // ** backend buffer type
+@@ -8713,6 +8742,101 @@ static bool ggml_hexagon_precompute_hmx_mm_params(
+     GGML_UNUSED(src0);
+ }
+ 
++static bool ggml_hexagon_precompute_smallk_mm_params(
++    const struct ggml_hexagon_session * sess,
++    const struct ggml_tensor * src0,
++    const struct ggml_tensor * src1,
++    const struct ggml_tensor * dst,
++    size_t vtcm_budget,
++    struct htp_mm_kernel_params * kparams
++) {
++    // Batched F16 x F32 small-K matvec (K < 64, contiguous rows, unit-batch act rows).
++    // Structural match only; non-batched and bias-fused shapes keep the generic path.
++    if (opt_arch < 79 || dst->op != GGML_OP_MUL_MAT) {
++        return false;
++    }
++    if (!src0 || !src1 || src0->view_src || src1->view_src || dst->view_src) {
++        return false;
++    }
++    if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
++        return false;
++    }
++    if (!sess || sess->n_threads == 0 || sess->n_threads > 255 || sess->mdev.count > 1) {
++        return false;
++    }
++    const int64_t ne00 = src0->ne[0];
++    const int64_t ne01 = src0->ne[1];
++    const int64_t ne02 = src0->ne[2];
++    if (ne00 < 1 || ne00 >= 64 || ne01 < 1 || ne02 < 2) {
++        return false;
++    }
++    if (src0->ne[3] != 1 || src1->ne[3] != 1 || dst->ne[3] != 1) {
++        return false;
++    }
++    if (src1->ne[0] != ne00 || src1->ne[1] != 1 || src1->ne[2] != ne02) {
++        return false;
++    }
++    if (dst->ne[0] != ne01 || dst->ne[1] != 1 || dst->ne[2] != ne02) {
++        return false;
++    }
++    if (src0->nb[0] != 2 || src0->nb[1] != (size_t) ne00 * 2) {
++        return false;
++    }
++    if (src0->nb[2] != src0->nb[1] * (size_t) ne01) {
++        return false;
++    }
++    if (src1->nb[0] != sizeof(float) || src1->nb[1] != (size_t) ne00 * sizeof(float)) {
++        return false;
++    }
++    if (src1->nb[2] != src1->nb[1]) {
++        return false;
++    }
++    if (dst->nb[0] != sizeof(float) || dst->nb[2] < (size_t) ne01 * sizeof(float)) {
++        return false;
++    }
++
++    const uint32_t n_threads = sess->n_threads;
++    uint32_t rows_per_thread = (uint32_t) ((ne01 + n_threads - 1) / n_threads);
++    rows_per_thread = (rows_per_thread + 1u) & ~1u;
++    if (rows_per_thread == 0) {
++        rows_per_thread = 2;
++    }
++    uint32_t chunk_rows = rows_per_thread < 2048u ? rows_per_thread : 2048u;
++    chunk_rows &= ~1u;
++    if (chunk_rows < 2) {
++        chunk_rows = 2;
++    }
++    const uint32_t row_bytes = (uint32_t) ne00 * 2u;
++    for (;;) {
++        const uint64_t in_bytes  = hex_align_up((size_t) chunk_rows * row_bytes + 128u, 256u);
++        const uint64_t out_bytes = hex_align_up((size_t) chunk_rows * sizeof(float) + 128u, 256u);
++        const uint64_t act_bytes = 512u;
++        const uint64_t per_thread = 2u * in_bytes + 2u * out_bytes + act_bytes;
++        const uint64_t total = per_thread * (uint64_t) n_threads;
++        if (in_bytes <= UINT32_MAX && out_bytes <= UINT32_MAX && total <= (uint64_t) vtcm_budget &&
++            total <= (uint64_t) INT32_MAX) {
++            kparams->kernel_type     = HTP_MM_KERNEL_HVX_F16_SMALLK;
++            kparams->n_hmx           = 0;
++            kparams->n_threads       = (uint8_t) n_threads;
++            kparams->m_chunk         = (int32_t) chunk_rows;
++            kparams->act_row_size    = (int32_t) row_bytes;
++            kparams->vtcm_src0_size  = (int32_t) in_bytes;
++            kparams->vtcm_dst_size   = (int32_t) out_bytes;
++            kparams->vtcm_act_size   = (int32_t) act_bytes;
++            kparams->vtcm_bias_size  = 0;
++            kparams->vtcm_size       = (int32_t) total;
++            return true;
++        }
++        if (chunk_rows <= 2) {
++            return false;
++        }
++        chunk_rows = (chunk_rows >> 1) & ~1u;
++        if (chunk_rows < 2) {
++            chunk_rows = 2;
++        }
++    }
++}
++
+ static void ggml_hexagon_precompute_hvx_mm_params(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * src0,
+@@ -8832,6 +8956,10 @@ static void ggml_hexagon_precompute_hvx_mm_params(
+ 
+     done_quant:;
+     } else if (wtype == GGML_TYPE_F16) {
++        if (opt_mm_select >= 1 && !is_matmul_id && src2_row_size == 0 && vtcm_budget > 0 &&
++            ggml_hexagon_precompute_smallk_mm_params(sess, src0, src1, dst, vtcm_budget, kparams)) {
++            return;
++        }
+         // F16 HVX
+         struct htp_mm_hvx_vtcm_layout L;
+         uint32_t m_chunk = 0;
+@@ -11905,6 +12033,176 @@ static bool im2col_3d_calc_output_size(uint32_t input, uint32_t kernel, int32_t
+     return true;
+ }
+ 
++static bool ggml_hexagon_precompute_im2col_conv1d_params(
++    const struct ggml_tensor * op,
++    const struct ggml_tensor * src1,
++    bool is_2D,
++    int32_t s0, int32_t p0, int32_t d0,
++    uint32_t N, uint32_t IC, uint32_t KH, uint32_t KW, uint32_t IW, uint32_t OW,
++    uint32_t patch_stride, uint32_t total_rows, uint32_t dst_elem,
++    uint32_t max_threads, size_t vtcm_size,
++    struct htp_im2col_kernel_params * kparams
++) {
++    if (is_2D || KH != 1 || IC < 2 || op->type != GGML_TYPE_F16) {
++        return false;
++    }
++    if (d0 < 1 || KW < 1 || KW > 32) {
++        return false;
++    }
++    if (ggml_is_contiguous(src1) && s0 == (int32_t) KW && p0 == 0 && d0 == 1) {
++        return false;
++    }
++    const uint32_t P = patch_stride;
++    const uint32_t mode = (P % 64u == 0u) ? 1u : 2u;
++    const uint32_t period = P / hex_gcd_u32(P, 64u);
++    if (mode == 2 && (period == 0 || period > 64)) {
++        return false;
++    }
++    const uint32_t phases = (mode == 1) ? KW : period;
++
++    uint32_t nt_max = max_threads;
++    const uint64_t max_tasks = (uint64_t) total_rows * (uint64_t) OW;
++    if (max_tasks < (uint64_t) nt_max) {
++        nt_max = (uint32_t) max_tasks;
++    }
++    if (nt_max == 0) {
++        nt_max = 1;
++    }
++
++    for (uint32_t nt = nt_max; nt >= 1; nt--) {
++        // Cap owb so the (row, column-block) task grid has at least nt tasks
++        // whenever OW allows, so block-parallel workers can all participate.
++        uint32_t owb_cap = (OW < 4096 ? OW : 4096);
++        if (nt > 1) {
++            const uint32_t nbpr_min   = (nt + total_rows - 1) / total_rows;
++            const uint32_t per_worker = (OW + nbpr_min - 1) / nbpr_min;
++            if (per_worker < owb_cap) {
++                owb_cap = per_worker;
++            }
++        }
++        for (uint32_t owb = owb_cap; owb >= 1; owb--) {
++            const uint64_t Wb64 = (uint64_t) (owb - 1u) * (uint64_t) s0 +
++                                  (uint64_t) (KW - 1u) * (uint64_t) d0 + 1u;
++            if (Wb64 > UINT32_MAX) {
++                if (owb == 1) break;
++                continue;
++            }
++            const uint32_t Wb = (uint32_t) Wb64;
++            uint64_t max_off;
++            if (mode == 1) {
++                max_off = (uint64_t) ((KW - 1u + 63u) / KW) * (uint64_t) Wb +
++                          (uint64_t) (KW - 1u) * (uint64_t) d0;
++            } else {
++                max_off = (uint64_t) (IC - 1u) * (uint64_t) Wb +
++                          (uint64_t) ((P + 62u) / P) * (uint64_t) s0 +
++                          (uint64_t) (KW - 1u) * (uint64_t) d0;
++            }
++            if (max_off * 2u > 30000u) {
++                if (owb == 1) break;
++                continue;
++            }
++            const uint64_t src_row_bytes_raw = (uint64_t) IC * Wb * sizeof(float);
++            const uint64_t dst_row_bytes_raw = (uint64_t) owb * (uint64_t) P * dst_elem;
++            if (src_row_bytes_raw > UINT32_MAX - 256u || dst_row_bytes_raw > UINT32_MAX - 256u) {
++                if (owb == 1) break;
++                continue;
++            }
++            const uint32_t src_row_bytes = hex_round_up((uint32_t) src_row_bytes_raw, 256);
++            const uint32_t dst_row_bytes = hex_round_up((uint32_t) dst_row_bytes_raw, 256);
++            const uint64_t nconv_elems = (((uint64_t) IC * Wb + 63u) / 64u) * 64u;
++            if (nconv_elems > (UINT64_C(1) << 29)) {
++                if (owb == 1) break;
++                continue;
++            }
++            const uint64_t c16_bytes64 = (uint64_t) hex_align_up((size_t) (nconv_elems * 2u), 128u);
++            const uint64_t table_bytes = (uint64_t) phases * 128u;
++            const uint64_t step_bytes  = (mode == 2)
++                ? (uint64_t) hex_align_up((size_t) (period * 4u), 128u) : 0u;
++            const uint64_t scratch_bytes64 =
++                (uint64_t) hex_align_up((size_t) (c16_bytes64 + table_bytes + step_bytes), 256u);
++            const uint64_t src_per_thread64 = 2u * (uint64_t) src_row_bytes + scratch_bytes64;
++            const uint64_t dst_per_thread64 = 2u * (uint64_t) dst_row_bytes;
++            const uint64_t total64 = (src_per_thread64 + dst_per_thread64) * (uint64_t) nt;
++            // The HVX halfword gather region length is limited to 16 bits.
++            if (c16_bytes64 > UINT16_MAX || src_per_thread64 > UINT32_MAX ||
++                dst_per_thread64 > UINT32_MAX || total64 > UINT32_MAX) {
++                if (owb == 1) break;
++                continue;
++            }
++            if (vtcm_size == 0 || total64 <= vtcm_size) {
++                const uint32_t nbpr = (OW + owb - 1) / owb;
++                if (nt > 1) {
++                    // Avoid shrinking owb so far that per-block window overlap
++                    // duplicates a large fraction of the source DMA traffic.
++                    const uint64_t dst_total64 = (uint64_t) total_rows * (uint64_t) OW *
++                                                 (uint64_t) patch_stride * dst_elem;
++                    const uint64_t min_bytes64 = dst_total64 + (uint64_t) total_rows * (uint64_t) IC * (uint64_t) IW * 4u;
++                    const uint64_t full_blocks = OW / owb;
++                    const uint64_t rem_cols    = OW - full_blocks * owb;
++                    const uint64_t wb_last     = rem_cols > 0
++                        ? (uint64_t) (rem_cols - 1u) * (uint64_t) s0 + (uint64_t) (KW - 1u) * (uint64_t) d0 + 1u
++                        : 0u;
++                    const uint64_t sum_cpw     = full_blocks * (uint64_t) (Wb < IW ? Wb : IW) +
++                                                 (wb_last > 0 ? (uint64_t) (wb_last < (uint64_t) IW ? wb_last : (uint64_t) IW) : 0u);
++                    const uint64_t est_total64 = dst_total64 +
++                                                 (uint64_t) total_rows * sum_cpw * (uint64_t) IC * 4u;
++                    if (est_total64 > min_bytes64 + (min_bytes64 >> 3)) {
++                        break;
++                    }
++                }
++                const uint64_t tasks64 = (uint64_t) total_rows * (uint64_t) nbpr;
++                uint32_t nt_final = nt;
++                if (tasks64 < (uint64_t) nt_final) {
++                    nt_final = (uint32_t) tasks64;
++                }
++                if (nt_final == 0) {
++                    nt_final = 1;
++                }
++                const uint64_t total_final = (src_per_thread64 + dst_per_thread64) * (uint64_t) nt_final;
++                kparams->kernel_type          = HTP_IM2COL_KERNEL_1D_CONV_DMA;
++                kparams->is_2d                = 0;
++                kparams->is_3d                = 0;
++                kparams->n_threads            = (uint8_t) nt_final;
++                kparams->vtcm_size            = (uint32_t) total_final;
++                kparams->off_src              = 0;
++                kparams->off_dst              = (uint32_t) (src_per_thread64 * (uint64_t) nt_final);
++                kparams->src_bytes_per_thread = (uint32_t) src_per_thread64;
++                kparams->dst_bytes_per_thread = (uint32_t) dst_per_thread64;
++                kparams->src_row_bytes        = src_row_bytes;
++                kparams->dst_row_bytes        = dst_row_bytes;
++                kparams->owb                  = owb;
++                kparams->wb                   = Wb;
++                kparams->nbpr                 = nbpr;
++                kparams->N                    = N;
++                kparams->IC                   = IC;
++                kparams->ID                   = 1;
++                kparams->IH                   = 1;
++                kparams->IW                   = IW;
++                kparams->KD                   = 1;
++                kparams->KH                   = KH;
++                kparams->KW                   = KW;
++                kparams->OD                   = 1;
++                kparams->OH                   = 1;
++                kparams->OW                   = OW;
++                kparams->patch_stride         = patch_stride;
++                kparams->total_rows           = total_rows;
++                kparams->conv_c16_bytes       = (uint32_t) c16_bytes64;
++                kparams->conv_table_phases    = phases;
++                kparams->conv_mode            = mode;
++                if (opt_im2col_debug) {
++                    GGML_LOG_INFO("[im2col] 1D-conv IC=%u KW=%u IW=%u OW=%u s0=%d p0=%d d0=%d mode=%u -> nt=%u/%u owb=%u nbpr=%u phases=%u c16=%u vtcm=%zu\n",
++                        IC, KW, IW, OW, s0, p0, d0, mode, nt_final, nt, owb, kparams->nbpr, phases,
++                        (uint32_t) c16_bytes64, (size_t) total_final);
++                }
++                return true;
++            }
++            if (owb == 1) break;
++        }
++        if (nt == 1) break;
++    }
++    return false;
++}
++
+ static bool ggml_hexagon_precompute_im2col_params(
+     const struct ggml_hexagon_session * sess,
+     const struct ggml_tensor * op,
+@@ -11984,6 +12282,12 @@ static bool ggml_hexagon_precompute_im2col_params(
+     const uint32_t n_threads   = (total_rows < max_threads) ? total_rows : max_threads;
+     const uint32_t vtcm_size   = (sess && sess->vtcm_size > 0) ? sess->vtcm_size : 0;
+ 
++    if (ggml_hexagon_precompute_im2col_conv1d_params(
++            op, src1, is_2D, s0, p0, d0, N, IC, KH, KW, IW, OW,
++            patch_stride, total_rows, dst_elem, max_threads, (size_t) vtcm_size, kparams)) {
++        return true;
++    }
++
+     if (is_patchembed) {
+         const uint64_t src_row_bytes_raw = (uint64_t) IC * KH * IW * sizeof(float);
+         const uint64_t dst_row_bytes_raw = (uint64_t) OW * patch_stride * dst_elem;
+@@ -12027,6 +12331,140 @@ static bool ggml_hexagon_precompute_im2col_params(
+         }
+     }
+ 
++    // Single-channel 1D unit-dilation fast path: convert the staged FP32 row
++    // span to FP16 once per block and gather packed KW-tap windows with vgather.
++    if (!is_2D && IC == 1 && KH == 1 && d0 == 1 && dst->type == GGML_TYPE_F16 && KW <= 64) {
++        const uint32_t period = KW / hex_gcd_u32(KW, 64u);
++        const uint64_t max_rel_elems =
++            (uint64_t) ((KW - 1u + 63u) / KW) * (uint64_t) s0 + (uint64_t) (KW - 1u);
++        const uint64_t extra_elems =
++            (uint64_t) (64u / KW + 2u) * (uint64_t) s0 + (uint64_t) KW + 4u;
++        if (period >= 1 && period <= 16 && max_rel_elems * 2u <= 30000u) {
++            uint32_t nt_max = max_threads;
++            const uint64_t max_tasks = (uint64_t) total_rows * (uint64_t) OW;
++            if (max_tasks < (uint64_t) nt_max) {
++                nt_max = (uint32_t) max_tasks;
++            }
++            if (nt_max == 0) {
++                nt_max = 1;
++            }
++            for (uint32_t nt = nt_max; nt >= 1; nt--) {
++                // Larger output-col blocks amortize DMA descriptors / block loop
++                // overhead; cap owb only when more block tasks are needed to feed
++                // the workers (total_rows < nt).
++                uint32_t owb_cap = (OW < 4096 ? OW : 4096);
++                if (nt > total_rows) {
++                    const uint32_t nbpr_min   = (nt + total_rows - 1) / total_rows;
++                    const uint32_t per_worker = (OW + nbpr_min - 1) / nbpr_min;
++                    if (per_worker < owb_cap) {
++                        owb_cap = per_worker;
++                    }
++                }
++                for (uint32_t owb = owb_cap; owb >= 1; owb--) {
++                    const uint64_t Wb64 = (uint64_t) (owb - 1u) * (uint64_t) s0 + (uint64_t) KW;
++                    if (Wb64 > UINT32_MAX) {
++                        if (owb == 1) break;
++                        continue;
++                    }
++                    const uint32_t Wb = (uint32_t) Wb64;
++                    const uint64_t src_row_bytes_raw = (uint64_t) Wb * sizeof(float);
++                    const uint64_t dst_row_bytes_raw = (uint64_t) owb * (uint64_t) patch_stride * dst_elem;
++                    if (src_row_bytes_raw > UINT32_MAX - 256u || dst_row_bytes_raw > UINT32_MAX - 256u) {
++                        if (owb == 1) break;
++                        continue;
++                    }
++                    const uint32_t src_row_bytes = hex_round_up((uint32_t) src_row_bytes_raw, 256);
++                    const uint32_t dst_row_bytes = hex_round_up((uint32_t) dst_row_bytes_raw, 256);
++
++                    const uint64_t c16_cap_elems = (((uint64_t) Wb + 63u) / 64u) * 64u + extra_elems;
++                    if (c16_cap_elems > (UINT32_MAX - 512u) / 2u) {
++                        if (owb == 1) break;
++                        continue;
++                    }
++                    const uint64_t c16_bytes64 =
++                        (uint64_t) hex_align_up((size_t) (c16_cap_elems * 2u), 128u) + 128u;
++                    const uint64_t table_bytes = (uint64_t) period * 128u;
++                    const uint64_t scratch_bytes64 = (uint64_t) hex_align_up((size_t) (c16_bytes64 + table_bytes), 256u);
++                    const uint64_t src_per_thread64 = 2u * (uint64_t) src_row_bytes + scratch_bytes64;
++                    const uint64_t dst_per_thread64 = 2u * (uint64_t) dst_row_bytes;
++                    const uint64_t total64 = (src_per_thread64 + dst_per_thread64) * (uint64_t) nt;
++                    // The HVX halfword gather region length is limited to 16 bits.
++                    if (c16_bytes64 > UINT16_MAX || src_per_thread64 > UINT32_MAX ||
++                        dst_per_thread64 > UINT32_MAX || total64 > UINT32_MAX) {
++                        if (owb == 1) break;
++                        continue;
++                    }
++                    if (vtcm_size == 0 || total64 <= vtcm_size) {
++                        const uint32_t nbpr = (OW + owb - 1) / owb;
++                        if (nt > 1) {
++                            const uint64_t dst_total64 = (uint64_t) total_rows * (uint64_t) OW *
++                                                         (uint64_t) patch_stride * dst_elem;
++                            const uint64_t min_bytes64 = dst_total64 + (uint64_t) total_rows * (uint64_t) IW * 4u;
++                            const uint64_t full_blocks = OW / owb;
++                            const uint64_t rem_cols    = OW - full_blocks * owb;
++                            const uint64_t wb_last     = rem_cols > 0
++                                ? (uint64_t) (rem_cols - 1u) * (uint64_t) s0 + (uint64_t) KW
++                                : 0u;
++                            const uint64_t sum_cpw     = full_blocks * (uint64_t) (Wb < IW ? Wb : IW) +
++                                                         (wb_last > 0 ? (uint64_t) (wb_last < (uint64_t) IW ? wb_last : (uint64_t) IW) : 0u);
++                            const uint64_t est_total64 = dst_total64 +
++                                                         (uint64_t) total_rows * sum_cpw * 4u;
++                            if (est_total64 > min_bytes64 + (min_bytes64 >> 3)) {
++                                break;
++                            }
++                        }
++                        const uint64_t tasks64 = (uint64_t) total_rows * (uint64_t) nbpr;
++                        uint32_t nt_final = nt;
++                        if (tasks64 < (uint64_t) nt_final) {
++                            nt_final = (uint32_t) tasks64;
++                        }
++                        if (nt_final == 0) {
++                            nt_final = 1;
++                        }
++                        const uint64_t total_final = (src_per_thread64 + dst_per_thread64) * (uint64_t) nt_final;
++                        kparams->kernel_type          = HTP_IM2COL_KERNEL_1D_SINGLE_DMA;
++                        kparams->is_2d                = 0;
++                        kparams->is_3d                = 0;
++                        kparams->n_threads            = (uint8_t) nt_final;
++                        kparams->vtcm_size            = (uint32_t) total_final;
++                        kparams->off_src              = 0;
++                        kparams->off_dst              = (uint32_t) (src_per_thread64 * (uint64_t) nt_final);
++                        kparams->src_bytes_per_thread = (uint32_t) src_per_thread64;
++                        kparams->dst_bytes_per_thread = (uint32_t) dst_per_thread64;
++                        kparams->src_row_bytes        = src_row_bytes;
++                        kparams->dst_row_bytes        = dst_row_bytes;
++                        kparams->owb                  = owb;
++                        kparams->wb                   = Wb;
++                        kparams->nbpr                 = nbpr;
++                        kparams->N                    = N;
++                        kparams->IC                   = IC;
++                        kparams->ID                   = 1;
++                        kparams->IH                   = IH;
++                        kparams->IW                   = IW;
++                        kparams->KD                   = 1;
++                        kparams->KH                   = KH;
++                        kparams->KW                   = KW;
++                        kparams->OD                   = 1;
++                        kparams->OH                   = OH;
++                        kparams->OW                   = OW;
++                        kparams->patch_stride         = patch_stride;
++                        kparams->total_rows           = total_rows;
++                        kparams->single_c16_bytes     = (uint32_t) c16_bytes64;
++                        kparams->single_table_period  = period;
++                        if (opt_im2col_debug) {
++                            GGML_LOG_INFO("[im2col] 1D-single IC=%u KW=%u IW=%u OW=%u s0=%d p0=%d -> nt=%u/%u owb=%u nbpr=%u period=%u c16=%u vtcm=%zu\n",
++                                IC, KW, IW, OW, s0, p0, nt_final, nt, owb, kparams->nbpr, period,
++                                (uint32_t) c16_bytes64, (size_t) total_final);
++                        }
++                        return true;
++                    }
++                    if (owb == 1) break;
++                }
++                if (nt == 1) break;
++            }
++        }
++    }
++
+     for (uint32_t owb = (OW < 256 ? OW : 256); owb >= 1; owb--) {
+         const uint64_t Wb = (uint64_t) (owb - 1) * s0 + (uint64_t) (KW - 1) * d0 + 1;
+         if (Wb > UINT32_MAX) {
+@@ -12283,6 +12721,473 @@ static bool ggml_hexagon_supported_im2col_3d(const struct ggml_hexagon_session *
+     return ggml_hexagon_precompute_im2col_3d_params(sess, op, &kparams);
+ }
+ 
++// Fused single-channel depthwise 1D convolution planner.
++//
++// Matches the graph pair emitted by LTXV depthwise_conv1d / the single-channel
++// conv1d path:
++//   batched:  MUL_MAT(IM2COL(f, x), f)                         (f per channel)
++//   2D:       MUL_MAT(RESHAPE(IM2COL(f, x)), RESHAPE(f))       (shared f)
++// where the baseline executes IM2COL on HTP (FP32 -> FP16 rounding) and the
++// MUL_MAT on the HTP HVX F16 path (small-K batched or generic 2D).  The fused
++// op reproduces those exact bits while skipping the im2col materialization.
++//
++// Optionally absorbs the LTXV Activation1D graph helpers on the
++// batched path: the replicate_pad_1d pad chain (CONT/REPEAT/CONCAT) is folded
++// into the kernel edge clamp and the tiled depthwise filter REPEAT is replaced
++// by the untiled F32 filter row; the dead helper nodes are skipped.
++static bool ggml_hexagon_dwconv1d_fusion_enabled() {
++    // Older HVX revisions round these reductions differently from the unfused kernels.
++    return opt_arch >= 79 && opt_opfusion && opt_dwconv1d_fused;
++}
++
++// Default on; SD_HEXAGON_DWCONV1D_PADFUSE=0 (or SD_H3_DWCONV1D_PADFUSE=0)
++// keeps depthwise 1D conv fusion while leaving pad/filter-tile helpers unfused.
++static bool ggml_hexagon_dwconv1d_padfuse_enabled() {
++    return opt_dwconv1d_padfuse;
++}
++
++static const ggml_tensor * ggml_hexagon_dwconv_view_root(const ggml_tensor * t) {
++    while (t && t->view_src) {
++        t = t->view_src;
++    }
++    return t;
++}
++
++struct ggml_hexagon_dwconv1d_plan {
++    struct htp_dwconv1d_kernel_params kp;
++    int                 im_idx    = -1;
++    const ggml_tensor * x_src     = nullptr;
++    const ggml_tensor * f_src     = nullptr;
++    std::vector<int>    skip_idx;
++    int                 first_idx = -1;
++};
++
++static bool ggml_hexagon_dwconv1d_params(
++    const struct ggml_hexagon_session * sess,
++    const ggml_cgraph * graph,
++    int mm_idx,
++    struct ggml_hexagon_dwconv1d_plan * plan
++) {
++    if (!sess || !graph || !plan) return false;
++    *plan = ggml_hexagon_dwconv1d_plan{};
++    struct htp_dwconv1d_kernel_params * kp = &plan->kp;
++    if (sess->mdev.count > 1 || sess->n_threads == 0) return false;
++    if (mm_idx <= 0 || mm_idx >= graph->n_nodes) return false;
++    const ggml_tensor * mm = graph->nodes[mm_idx];
++    if (!mm || mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32) return false;
++    if (mm->src[2] || mm->src[3] || mm->view_src) return false;
++    if (htp_session_tensor_is_extended(sess, mm)) return false;
++    const ggml_tensor * a = mm->src[0];
++    const ggml_tensor * b = mm->src[1];
++    if (!a || !b) return false;
++
++    const ggml_tensor * im = nullptr;
++    bool batched = false;
++    if (a->op == GGML_OP_IM2COL) {
++        im = a;
++        batched = true;
++    } else if (a->op == GGML_OP_RESHAPE && a->src[0] && a->src[0]->op == GGML_OP_IM2COL &&
++               a->view_src == a->src[0]) {
++        im = a->src[0];
++        batched = false;
++    } else {
++        return false;
++    }
++    if (im->type != GGML_TYPE_F16) return false;
++    if (im->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++    if (a->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++
++    int im_idx = -1;
++    for (int i = 0; i < mm_idx; i++) {
++        if (graph->nodes[i] == im) { im_idx = i; break; }
++    }
++    if (im_idx < 0) return false;
++
++    const ggml_tensor * x = im->src[1];
++    const ggml_tensor * f = im->src[0];
++    if (!x || !f || x->type != GGML_TYPE_F32 || f->type != GGML_TYPE_F32) return false;
++
++    const int32_t * op = (const int32_t *) im->op_params;
++    const int32_t s0 = op[0], p0 = op[2], d0 = op[4];
++    const bool is_2D = (op[6] == 1);
++    if (is_2D || d0 != 1 || p0 < 0 || (s0 != 1 && s0 != 2)) return false;
++
++    if (x->ne[1] != 1 || x->ne[3] != 1) return false;
++    const int64_t IW64 = x->ne[0], C64 = x->ne[2];
++    const int64_t K64 = im->ne[0], OW64 = im->ne[1];
++    if (IW64 <= 0 || C64 <= 0 || OW64 <= 0 || K64 <= 0 || K64 > HTP_DWCONV1D_MAX_KERNEL) return false;
++    if (IW64 > 0x3FFFFFFF || C64 > 0x3FFFFFFF || OW64 > 0x3FFFFFFF) return false;
++    if (im->ne[2] != C64 || im->ne[3] != 1) return false;
++    if (f->ne[0] != K64 || f->ne[1] != 1 || f->ne[3] != 1) return false;
++    if (f->ne[2] != 1 && f->ne[2] != C64) return false;
++    if (f->nb[0] != sizeof(float)) return false;
++    if (x->nb[0] != sizeof(float) || (x->nb[2] % sizeof(float)) != 0) return false;
++    if (x->nb[2] < (size_t) IW64 * sizeof(float) || x->nb[2] > UINT32_MAX) return false;
++
++    // Only this MUL_MAT may consume im2col or any view derived from it.
++    for (int i = 0; i < graph->n_nodes; i++) {
++        const ggml_tensor * nd = graph->nodes[i];
++        if (!nd || nd == im || nd == a) continue;
++        for (int s = 0; s < GGML_MAX_SRC; s++) {
++            const ggml_tensor * src = nd->src[s];
++            if (!src) continue;
++            if (src == im || ggml_hexagon_dwconv_view_root(src) == im) {
++                if (nd != mm || s != 0) return false;
++            }
++        }
++    }
++
++    uint32_t filter_ch_stride = 0;
++    uint32_t out_ch_stride = 0;
++    uint32_t x1_mode = 0;
++    uint32_t mm_kernel_gate = 0; // 1 = smallk batched, 2 = generic F16 2D
++    if (batched) {
++        if (f->ne[2] != C64) return false;
++        if (b != f) return false;
++        if (mm->ne[0] != OW64 || mm->ne[1] != 1 || mm->ne[2] != C64 || mm->ne[3] != 1) return false;
++        if (mm->nb[0] != sizeof(float) || (mm->nb[2] % sizeof(float)) != 0) return false;
++        if (mm->nb[2] < (size_t) OW64 * sizeof(float) || mm->nb[2] > UINT32_MAX) return false;
++        if (f->nb[2] < (size_t) K64 * sizeof(float) || f->nb[2] > UINT32_MAX || (f->nb[2] % sizeof(float)) != 0) return false;
++        if (ggml_node_get_use_count(graph, im_idx) != 1) return false;
++        filter_ch_stride = (uint32_t) f->nb[2];
++        out_ch_stride = (uint32_t) mm->nb[2];
++        x1_mode = (OW64 & 1) ? 1u : 0u;
++        mm_kernel_gate = 1;
++    } else {
++        if (f->ne[2] != 1) return false;
++        if (b->op != GGML_OP_RESHAPE || b->view_src != f || b->src[0] != f) return false;
++        const int64_t M64 = OW64 * C64;
++        if (M64 <= 0 || M64 > 0x3FFFFFFF) return false;
++        if (a->ne[0] != K64 || a->ne[1] != M64 || a->ne[2] != 1 || a->ne[3] != 1) return false;
++        if (a->nb[0] != 2 || a->nb[1] != (size_t) K64 * 2) return false;
++        if (b->ne[0] != K64 || b->ne[1] != 1 || b->ne[2] != 1 || b->ne[3] != 1) return false;
++        if (b->nb[0] != sizeof(float) || b->nb[1] != (size_t) K64 * sizeof(float)) return false;
++        if (mm->ne[0] != M64 || mm->ne[1] != 1 || mm->ne[2] != 1 || mm->ne[3] != 1) return false;
++        if (mm->nb[0] != sizeof(float) || mm->nb[1] < (size_t) M64 * sizeof(float)) return false;
++        int a_idx = -1;
++        for (int k = 0; k < mm_idx; k++) {
++            if (graph->nodes[k] == a) { a_idx = k; break; }
++        }
++        if (a_idx < 0) return false;
++        if (ggml_node_get_use_count(graph, im_idx) != 1 ||
++            ggml_node_get_use_count(graph, a_idx) != 1) return false;
++        filter_ch_stride = 0;
++        out_ch_stride = (uint32_t) (OW64 * sizeof(float));
++        x1_mode = (M64 & 1) ? 2u : 0u;
++        mm_kernel_gate = 2;
++    }
++
++    // Absorb replicate_pad_1d and tile_depthwise_filter_1d helper chains
++    // (batched path only; the 2D shared-filter path has no tiling helper).
++    struct htp_dwconv1d_pad_match    padm;
++    struct htp_dwconv1d_filter_match fltm;
++    bool pad_abs = false;
++    bool filter_abs = false;
++    if (batched && ggml_hexagon_dwconv1d_padfuse_enabled()) {
++        pad_abs = ggml_hexagon_match_dwconv1d_replicate_pad(graph, mm_idx, im, x,
++                                                            (uint32_t) C64, (uint32_t) K64,
++                                                            (uint32_t) s0, (uint32_t) OW64,
++                                                            p0, padm);
++        filter_abs = ggml_hexagon_match_dwconv1d_filter_tile(graph, mm_idx, im, f,
++                                                             (uint32_t) K64, (uint32_t) C64,
++                                                             fltm);
++    }
++
++    std::vector<int> skip;
++    skip.push_back(im_idx);
++    if (pad_abs) {
++        for (int idx : padm.skip_idx) {
++            if (idx < 0 || idx >= mm_idx || idx == im_idx) return false;
++            if (std::find(skip.begin(), skip.end(), idx) == skip.end()) skip.push_back(idx);
++        }
++    }
++    if (filter_abs) {
++        const int idx = fltm.rep_idx;
++        if (idx < 0 || idx >= mm_idx || idx == im_idx) return false;
++        if (std::find(skip.begin(), skip.end(), idx) == skip.end()) skip.push_back(idx);
++    }
++
++    const uint32_t C  = (uint32_t) C64;
++    const uint32_t K  = (uint32_t) K64;
++    const uint32_t OW = (uint32_t) OW64;
++    const ggml_tensor * x_src = x;
++    uint32_t iw = (uint32_t) IW64;
++    uint32_t pad_val = (uint32_t) p0;
++    uint32_t pad_mode = 0u;
++    if (pad_abs) {
++        x_src = padm.x_src;
++        iw = padm.iw;
++        pad_val = padm.pad_left;
++        pad_mode = 1u;
++    }
++    const ggml_tensor * f_src = filter_abs ? fltm.f_src : f;
++    if (filter_abs) {
++        filter_ch_stride = 0;
++    }
++
++    const uint64_t xcs64 = (pad_abs ? (uint64_t) x_src->nb[1] : (uint64_t) x->nb[2]);
++    if (xcs64 > UINT32_MAX) return false;
++    if ((uint64_t) (C64 - 1) * xcs64 + (uint64_t) iw * sizeof(float) > UINT32_MAX) return false;
++    if ((uint64_t) (C64 - 1) * (uint64_t) out_ch_stride + (uint64_t) OW64 * sizeof(float) > UINT32_MAX) return false;
++    if (batched && (uint64_t) (C64 - 1) * (uint64_t) filter_ch_stride + (uint64_t) K64 * sizeof(float) > UINT32_MAX) return false;
++
++    // Baseline dispatch gates: both ops must run on HTP with the exact FP16
++    // rounding + HVX F16 matvec arithmetic this kernel reproduces.
++    struct htp_im2col_kernel_params ikp;
++    if (!ggml_hexagon_precompute_im2col_params(sess, im, &ikp)) return false;
++    struct htp_mm_kernel_params mkp;
++    ggml_hexagon_precompute_matmul_params(sess, a, b, mm, &mkp);
++    if (mm_kernel_gate == 1) {
++        if (mkp.kernel_type != HTP_MM_KERNEL_HVX_F16_SMALLK) return false;
++    } else {
++        if (mkp.kernel_type != HTP_MM_KERNEL_HVX_F16_F16_VTCM) return false;
++    }
++    if ((size_t) mkp.vtcm_size > sess->vtcm_size) return false;
++
++    memset(kp, 0, sizeof(*kp));
++    kp->n_threads = (uint32_t) sess->n_threads;
++    kp->kernel = K;
++    kp->iw = iw;
++    kp->ow = OW;
++    kp->channels = C;
++    kp->stride = (uint32_t) s0;
++    kp->pad = pad_val;
++    kp->pad_mode = pad_mode;
++    kp->filter_ch_stride = filter_ch_stride;
++    kp->x_ch_stride = (uint32_t) xcs64;
++    kp->out_ch_stride = out_ch_stride;
++    kp->x1_mode = x1_mode;
++
++    const uint64_t fb_full = batched
++        ? (filter_ch_stride ? (uint64_t) C * K * sizeof(float) : (uint64_t) K * sizeof(float))
++        : (uint64_t) K * sizeof(float);
++    const bool can_preload = fb_full <= HTP_DWCONV1D_DMA_MAX_24B &&
++                             (!batched || filter_ch_stride == 0 || f->nb[2] == (size_t) K * sizeof(float));
++    const uint32_t max_tile = std::min<uint32_t>(4096u, (OW + 31u) & ~31u);
++    for (int preload_try = 0; preload_try < 2; preload_try++) {
++        const bool preload = (preload_try == 0);
++        if (preload && !can_preload) continue;
++        kp->filter_preload = preload ? 1u : 0u;
++        kp->filter_bytes = preload ? (uint32_t) fb_full : 0u;
++        for (uint32_t tile = max_tile; tile >= 32u; tile -= 32u) {
++            kp->tile_out = tile;
++            struct htp_dwconv1d_vtcm_layout L;
++            htp_dwconv1d_vtcm_layout_build(kp, &L);
++            const uint64_t total = (uint64_t) L.total * kp->n_threads;
++            if (L.total <= sess->vtcm_size && total <= sess->vtcm_size &&
++                L.total <= UINT32_MAX && total <= UINT32_MAX) {
++                kp->vtcm_per_thread = (uint32_t) L.total;
++                kp->vtcm_bytes = (uint32_t) total;
++                plan->im_idx = im_idx;
++                plan->x_src = x_src;
++                plan->f_src = f_src;
++                plan->skip_idx = skip;
++                plan->first_idx = mm_idx;
++                for (int idx : skip) {
++                    if (idx < plan->first_idx) plan->first_idx = idx;
++                }
++                return true;
++            }
++            if (tile == 32u) break;
++        }
++    }
++    return false;
++}
++
++// Fused ordinary 1D convolution planner.
++//
++// Matches the graph emitted by ggml_conv_1d for N == 1:
++//   im2col(weight, x) [F16] -> RESHAPE -> MUL_MAT(., RESHAPE(weight)) [F32]
++// when the baseline HTP graph runs the 1D-conv IM2COL fast path
++// (HTP_IM2COL_KERNEL_1D_CONV_DMA) and the generic HTP HVX F16 MUL_MAT kernel
++// (HTP_MM_KERNEL_HVX_F16_F16_VTCM).  The fused op reproduces those exact bits
++// while skipping the F16 im2col materialization in DDR.  Any other shape,
++// kernel choice or im2col consumer keeps the unchanged baseline graph.
++static bool ggml_hexagon_conv1d_fusion_enabled() {
++    return opt_opfusion && opt_conv1d_fused;
++}
++
++static const ggml_tensor * ggml_hexagon_conv1d_view_root(const ggml_tensor * t) {
++    return ggml_hexagon_dwconv_view_root(t);
++}
++
++// Resolve the direct FP32 operands of the fused CONV1D op.  The matched
++// graph is MUL_MAT(RESHAPE(im2col), RESHAPE(weight)); the IM2COL node keeps
++// the weight in src[0] and the activation x in src[1] (reshape views only
++// have src[0]).  Emitting a NULL input would marshal as the 0xffff sentinel
++// and op_conv1d would reject it with HTP_STATUS_INVAL_PARAMS.
++static bool ggml_hexagon_conv1d_fused_inputs(
++    const ggml_tensor * im,
++    const ggml_tensor * weight_view,
++    const ggml_tensor ** x_out,
++    const ggml_tensor ** w_out) {
++    if (x_out) *x_out = nullptr;
++    if (w_out) *w_out = nullptr;
++    if (!im || !x_out || !w_out) return false;
++    if (im->op != GGML_OP_IM2COL || im->src[2] || im->src[3]) return false;
++    const ggml_tensor * w = im->src[0];
++    const ggml_tensor * x = im->src[1];
++    if (!w || !x || w->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return false;
++    if (!weight_view || weight_view->op != GGML_OP_RESHAPE) return false;
++    if (weight_view->src[0] != w || weight_view->view_src != w || weight_view->view_offs != 0) {
++        return false;
++    }
++    *x_out = x;
++    *w_out = w;
++    return true;
++}
++
++// Build the fused CONV1D opnode emitted at the MUL_MAT node; the matcher
++// validates the same operand relation before a plan is accepted.
++static bool ggml_hexagon_conv1d_make_opnode(
++    const ggml_cgraph * graph,
++    int mm_idx,
++    int im_idx,
++    const struct htp_conv1d_kernel_params * kp,
++    htp_opnode * out_node) {
++    if (!out_node) return false;
++    const ggml_tensor * mm = (graph && mm_idx >= 0 && mm_idx < graph->n_nodes) ? graph->nodes[mm_idx] : nullptr;
++    const ggml_tensor * im = (graph && im_idx >= 0 && im_idx < graph->n_nodes) ? graph->nodes[im_idx] : nullptr;
++    const ggml_tensor * weight_view = mm ? mm->src[1] : nullptr;
++    const ggml_tensor * x = nullptr;
++    const ggml_tensor * w = nullptr;
++    const bool ok = ggml_hexagon_conv1d_fused_inputs(im, weight_view, &x, &w);
++    if (!ok || !x || !w || !mm || !kp) {
++        return false;
++    }
++    htp_opnode conv_node(HTP_OP_CONV1D, const_cast<ggml_tensor *>(mm));
++    conv_node.name = "CONV1D";
++    conv_node.inputs.clear();
++    conv_node.inputs.push_back(x); // activation x (FP32) [IW, IC]
++    conv_node.inputs.push_back(w); // weight (FP32) [KW, IC, OC] == reshape src[0]
++    conv_node.outputs.clear();
++    conv_node.outputs.push_back(const_cast<ggml_tensor *>(mm));
++    conv_node.pre_fused = true;
++    memcpy(conv_node.kernel_params, kp, sizeof(struct htp_conv1d_kernel_params));
++    *out_node = std::move(conv_node);
++    return true;
++}
++
++static bool ggml_hexagon_conv1d_params(
++    const struct ggml_hexagon_session * sess,
++    const ggml_cgraph * graph,
++    int mm_idx,
++    struct htp_conv1d_kernel_params * kp,
++    int * im_idx_out,
++    int * a_idx_out
++) {
++    if (!sess || !graph || !kp || !im_idx_out || !a_idx_out) return false;
++    if (sess->mdev.count > 1 || sess->n_threads == 0 || sess->n_threads > HTP_MAX_NTHREADS) return false;
++    if (mm_idx <= 0 || mm_idx >= graph->n_nodes) return false;
++    const ggml_tensor * mm = graph->nodes[mm_idx];
++    if (!mm || mm->op != GGML_OP_MUL_MAT || mm->type != GGML_TYPE_F32) return false;
++    if (mm->src[2] || mm->src[3] || mm->view_src) return false;
++    const ggml_tensor * a = mm->src[0];
++    const ggml_tensor * b = mm->src[1];
++    if (!a || !b) return false;
++
++    if (a->op != GGML_OP_RESHAPE || !a->src[0] || a->src[0]->op != GGML_OP_IM2COL ||
++        a->view_src != a->src[0] || a->view_offs != 0) return false;
++    const ggml_tensor * im = a->src[0];
++    if (im->type != GGML_TYPE_F16) return false;
++    if (im->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++    if (a->flags & GGML_TENSOR_FLAG_OUTPUT) return false;
++    if (b->op != GGML_OP_RESHAPE || !b->src[0] || b->view_src != b->src[0] ||
++        b->view_offs != 0) return false;
++    const ggml_tensor * weight = b->src[0];
++    const ggml_tensor * x = im->src[1];
++    if (!weight || !x || im->src[0] != weight) return false;
++    if (weight->type != GGML_TYPE_F32 || x->type != GGML_TYPE_F32) return false;
++    const ggml_tensor * emit_x = nullptr;
++    const ggml_tensor * emit_w = nullptr;
++    if (!ggml_hexagon_conv1d_fused_inputs(im, b, &emit_x, &emit_w) ||
++        emit_x != x || emit_w != weight) return false;
++
++    const int32_t * op = (const int32_t *) im->op_params;
++    const int32_t s0 = op[0], s1 = op[1], p0 = op[2], p1 = op[3], d0 = op[4], d1 = op[5];
++    const bool is_2D = (op[6] == 1);
++    if (is_2D || s1 != 0 || p1 != 0 || d1 != 0 || s0 < 1 || p0 < 0 || d0 < 1) return false;
++
++    const int64_t KW64 = weight->ne[0], IC64 = weight->ne[1], OC64 = weight->ne[2];
++    if (KW64 < 1 || KW64 > 32 || IC64 < 2 || OC64 < 1 || weight->ne[3] != 1) return false;
++    if (x->ne[0] <= 0 || x->ne[1] != IC64 || x->ne[2] != 1 || x->ne[3] != 1) return false;
++    const int64_t IW64 = x->ne[0], OW64 = im->ne[1];
++    if (OW64 <= 0) return false;
++    const int64_t K64 = KW64 * IC64;
++    if (K64 <= 0 || K64 > 0x0FFFFFFF) return false;
++    if (im->ne[0] != K64 || im->ne[2] != 1 || im->ne[3] != 1) return false;
++    if (a->ne[0] != K64 || a->ne[1] != OW64 || a->ne[2] != 1 || a->ne[3] != 1) return false;
++    if (b->ne[0] != K64 || b->ne[1] != OC64 || b->ne[2] != 1 || b->ne[3] != 1) return false;
++    if (mm->ne[0] != OW64 || mm->ne[1] != OC64 || mm->ne[2] != 1 || mm->ne[3] != 1) return false;
++
++    if (im->nb[0] != 2 || im->nb[1] != (size_t) K64 * 2) return false;
++    if (a->nb[0] != 2 || a->nb[1] != (size_t) K64 * 2) return false;
++    if (b->nb[0] != sizeof(float) || b->nb[1] != (size_t) K64 * sizeof(float)) return false;
++    if (weight->nb[0] != sizeof(float) || weight->nb[1] != (size_t) KW64 * sizeof(float) ||
++        weight->nb[2] != (size_t) K64 * sizeof(float)) return false;
++    if (x->nb[0] != sizeof(float) || (x->nb[1] % sizeof(float)) != 0 ||
++        x->nb[1] < (size_t) IW64 * sizeof(float) || x->nb[1] > UINT32_MAX) return false;
++    if (mm->nb[0] != sizeof(float) || (mm->nb[1] % sizeof(float)) != 0 ||
++        mm->nb[1] < (size_t) OW64 * sizeof(float) || mm->nb[1] > UINT32_MAX) return false;
++    if (IW64 > 0x3FFFFFFF || OW64 > 0x3FFFFFFF || OC64 > 0x3FFFFFFF || IC64 > 0xFFFF) return false;
++    if ((uint64_t) (IC64 - 1) * (uint64_t) x->nb[1] + (uint64_t) IW64 * sizeof(float) > UINT32_MAX) return false;
++    if ((uint64_t) (OC64 - 1) * (uint64_t) b->nb[1] + (uint64_t) K64 * sizeof(float) > UINT32_MAX) return false;
++    if ((uint64_t) (OC64 - 1) * (uint64_t) mm->nb[1] + (uint64_t) OW64 * sizeof(float) > UINT32_MAX) return false;
++
++    int im_idx = -1, a_idx = -1;
++    for (int i = 0; i < mm_idx; i++) {
++        if (graph->nodes[i] == im) { im_idx = i; break; }
++    }
++    if (im_idx < 0) return false;
++    for (int i = 0; i < mm_idx; i++) {
++        if (graph->nodes[i] == a) { a_idx = i; break; }
++    }
++    if (a_idx < 0) return false;
++    if (ggml_node_get_use_count(graph, im_idx) != 1 ||
++        ggml_node_get_use_count(graph, a_idx) != 1) return false;
++    // Only this MUL_MAT may consume the im2col tensor or any view of it.
++    for (int i = 0; i < graph->n_nodes; i++) {
++        const ggml_tensor * nd = graph->nodes[i];
++        if (!nd || nd == im || nd == a) continue;
++        for (int s = 0; s < GGML_MAX_SRC; s++) {
++            const ggml_tensor * src = nd->src[s];
++            if (!src) continue;
++            if (src == im || ggml_hexagon_conv1d_view_root(src) == im) {
++                if (nd != mm || s != 0) return false;
++            }
++        }
++    }
++
++    // Baseline dispatch gates: the IM2COL must run the 1D-conv fast path whose
++    // FP32->FP16 rounding and zero padding are reproduced by the fused op, and
++    // the MUL_MAT the generic HVX F16 kernel whose vec_dot arithmetic is reused.
++    struct htp_im2col_kernel_params ikp;
++    if (!ggml_hexagon_precompute_im2col_params(sess, im, &ikp)) return false;
++    if (ikp.kernel_type != HTP_IM2COL_KERNEL_1D_CONV_DMA) return false;
++    if (ikp.IC != (uint32_t) IC64 || ikp.KW != (uint32_t) KW64 || ikp.IW != (uint32_t) IW64 ||
++        ikp.OW != (uint32_t) OW64 || ikp.patch_stride != (uint32_t) K64) return false;
++    struct htp_mm_kernel_params mkp;
++    ggml_hexagon_precompute_matmul_params(sess, a, b, mm, &mkp);
++    if (mkp.kernel_type != HTP_MM_KERNEL_HVX_F16_F16_VTCM || mkp.n_hmx != 0 || mkp.collapse != 0) return false;
++    if ((size_t) mkp.vtcm_size > sess->vtcm_size) return false;
++
++    uint64_t vtcm_budget = (uint64_t) sess->vtcm_size;
++    const uint64_t vtcm_cap = 2ull * 1024ull * 1024ull;
++    if (vtcm_budget > vtcm_cap) vtcm_budget = vtcm_cap;
++    if (vtcm_budget == 0) return false;
++
++    if (!htp_conv1d_plan_build(
++            (uint32_t) IW64, (uint32_t) OW64, (uint32_t) IC64, (uint32_t) OC64, (uint32_t) KW64,
++            (uint32_t) s0, (uint32_t) p0, (uint32_t) d0,
++            (uint32_t) x->nb[1], (uint32_t) b->nb[1], (uint32_t) mm->nb[1],
++            (uint32_t) sess->n_threads, vtcm_budget, kp)) {
++        return false;
++    }
++    *im_idx_out = im_idx;
++    *a_idx_out = a_idx;
++    return true;
++}
++
+ static bool ggml_hexagon_supported_pad(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+     const struct ggml_tensor * src0 = op->src[0];
+     const struct ggml_tensor * dst  = op;
+@@ -15557,6 +16462,94 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+             ggml_hexagon_plan_fa_post_scale(sess, graph, &fa_scale_plans);
+         }
+ 
++        // Exclude nodes already claimed by ABR/upscale or NX_SWIGLU dead-alloc.
++        std::vector<char> conv_claimed((size_t) graph->n_nodes, 0);
++        for (const auto & plan : au_plans) {
++            const int idxs[3] = { plan.i_bias_add, plan.i_resid_add, plan.i_upscale };
++            for (int idx : idxs) {
++                if (idx >= 0 && idx < graph->n_nodes) conv_claimed[(size_t) idx] = 1;
++            }
++        }
++        for (int i = 0; i < graph->n_nodes; i++) {
++            if (ggml_hexagon_tensor_is_nx_swiglu_dead_alloc(graph->nodes[i])) {
++                conv_claimed[(size_t) i] = 1;
++            }
++        }
++        // Fused depthwise 1D conv (IM2COL + MUL_MAT, with optional pad/filter-tile fold).
++        std::vector<char> dw_plan_valid((size_t) graph->n_nodes, 0);
++        std::vector<htp_dwconv1d_kernel_params> dw_plan_kp((size_t) graph->n_nodes);
++        std::vector<const ggml_tensor *> dw_plan_x((size_t) graph->n_nodes, nullptr);
++        std::vector<const ggml_tensor *> dw_plan_f((size_t) graph->n_nodes, nullptr);
++        if (ggml_hexagon_dwconv1d_fusion_enabled()) {
++            for (int i = 0; i < graph->n_nodes; i++) {
++                ggml_tensor * cand = graph->nodes[i];
++                if (!cand || cand->op != GGML_OP_MUL_MAT) continue;
++                if (conv_claimed[(size_t) i]) continue;
++                struct ggml_hexagon_dwconv1d_plan plan;
++                if (ggml_hexagon_dwconv1d_params(sess, graph, i, &plan)) {
++                    bool blocked = false;
++                    for (int idx : plan.skip_idx) {
++                        if (idx < 0 || idx >= graph->n_nodes || idx >= i || conv_claimed[(size_t) idx]) {
++                            blocked = true;
++                            break;
++                        }
++                    }
++                    if (blocked) continue;
++                    dw_plan_valid[(size_t) i] = 1;
++                    dw_plan_kp[(size_t) i] = plan.kp;
++                    dw_plan_x[(size_t) i] = plan.x_src;
++                    dw_plan_f[(size_t) i] = plan.f_src;
++                    for (int idx : plan.skip_idx) {
++                        conv_claimed[(size_t) idx] = 1;
++                        ggml_tensor * st = graph->nodes[idx];
++                        if (std::find(skipped_nodes.begin(), skipped_nodes.end(), st) == skipped_nodes.end()) {
++                            skipped_nodes.push_back(st);
++                        }
++                    }
++                    conv_claimed[(size_t) i] = 1;
++                    HEX_VERBOSE("ggml-hex: %s fuse DWCONV1D s%u k%u iw %u ow %u c %u pad %u m%u fch %u tile %u nth %u preload %u x1 %u vtcm %u skip %zu\n",
++                                sess->c_name(), plan.kp.stride, plan.kp.kernel, plan.kp.iw, plan.kp.ow,
++                                plan.kp.channels, plan.kp.pad, plan.kp.pad_mode, plan.kp.filter_ch_stride,
++                                plan.kp.tile_out, plan.kp.n_threads, plan.kp.filter_preload, plan.kp.x1_mode,
++                                plan.kp.vtcm_bytes, plan.skip_idx.size());
++                }
++            }
++        }
++        // Fused ordinary 1D conv (IM2COL + HVX F16 MUL_MAT, disjoint: IC >= 2).
++        std::vector<char> conv_plan_valid((size_t) graph->n_nodes, 0);
++        std::vector<htp_conv1d_kernel_params> conv_plan_kp((size_t) graph->n_nodes);
++        std::vector<int> conv_plan_im_idx((size_t) graph->n_nodes, -1);
++        std::vector<int> conv_plan_a_idx((size_t) graph->n_nodes, -1);
++        if (ggml_hexagon_conv1d_fusion_enabled()) {
++            for (int i = 0; i < graph->n_nodes; i++) {
++                ggml_tensor * cand = graph->nodes[i];
++                if (!cand || cand->op != GGML_OP_MUL_MAT) continue;
++                if (conv_claimed[(size_t) i]) continue;
++                struct htp_conv1d_kernel_params kp;
++                int im_idx = -1, a_idx = -1;
++                if (ggml_hexagon_conv1d_params(sess, graph, i, &kp, &im_idx, &a_idx)) {
++                    if (im_idx < 0 || im_idx >= graph->n_nodes || a_idx < 0 || a_idx >= graph->n_nodes ||
++                        conv_claimed[(size_t) im_idx] || conv_claimed[(size_t) a_idx]) {
++                        continue;
++                    }
++                    conv_plan_valid[(size_t) i] = 1;
++                    conv_plan_kp[(size_t) i] = kp;
++                    conv_plan_im_idx[(size_t) i] = im_idx;
++                    conv_plan_a_idx[(size_t) i] = a_idx;
++                    conv_claimed[(size_t) im_idx] = 1;
++                    conv_claimed[(size_t) a_idx] = 1;
++                    conv_claimed[(size_t) i] = 1;
++                    ggml_tensor * im_t = graph->nodes[im_idx];
++                    if (std::find(skipped_nodes.begin(), skipped_nodes.end(), im_t) == skipped_nodes.end()) {
++                        skipped_nodes.push_back(im_t);
++                    }
++                    HEX_VERBOSE("ggml-hex: %s fuse CONV1D s%u kw%u ic%u oc%u iw%u ow%u tile%u nth%u vtcm%u\n",
++                                sess->c_name(), kp.stride, kp.kw, kp.ic, kp.oc, kp.iw, kp.ow,
++                                kp.tile_out, kp.n_threads, kp.vtcm_total);
++                }
++            }
++        }
++
+         // Fail closed before planning/caching if any leaf or non-MUL_MAT node
+         // carries a 128 B NX_SWIGLU dead-alloc placeholder (cannot be consumed
+         // by HTP_MM_EPI_NX_SWIGLU).
+@@ -15617,6 +16610,32 @@ static ggml_status ggml_backend_hexagon_graph_compute(ggml_backend_t backend, gg
+                 continue;
+             }
+ 
++            if (!dw_plan_valid.empty() && dw_plan_valid[(size_t) i]) {
++                htp_opnode dw_node(HTP_OP_DWCONV1D, n);
++                dw_node.name = "DWCONV1D";
++                dw_node.inputs.clear();
++                dw_node.inputs.push_back(dw_plan_x[(size_t) i]);
++                dw_node.inputs.push_back(dw_plan_f[(size_t) i]);
++                dw_node.outputs.clear();
++                dw_node.outputs.push_back(n);
++                dw_node.pre_fused = true;
++                memcpy(dw_node.kernel_params, &dw_plan_kp[(size_t) i], sizeof(struct htp_dwconv1d_kernel_params));
++                computed_nodes.push_back(std::move(dw_node));
++                continue;
++            }
++
++            if (!conv_plan_valid.empty() && conv_plan_valid[(size_t) i]) {
++                const int im_idx = conv_plan_im_idx[(size_t) i];
++                htp_opnode conv_node;
++                if (!ggml_hexagon_conv1d_make_opnode(graph, i, im_idx, &conv_plan_kp[(size_t) i], &conv_node)) {
++                    GGML_LOG_ERROR("ggml-hex: %s CONV1D emit failed input validation (mm %d im %d)\n",
++                                   sess->c_name(), i, im_idx);
++                    return GGML_STATUS_FAILED;
++                }
++                computed_nodes.push_back(std::move(conv_node));
++                continue;
++            }
++
+             bool au_handled = false;
+             for (const auto & plan : au_plans) {
+                 if (i == plan.i_bias_add || i == plan.i_resid_add) {
+@@ -16188,6 +17207,100 @@ static std::vector<int> ggml_hexagon_graph_optimize_reorder(const std::vector<ht
+     return res;
+ }
+ 
++// DWCONV1D fusion liveness: the fused DWCONV1D op sits at the MUL_MAT node and
++// reads plan.x_src directly, while the IM2COL node (and, with A17, the
++// replicate-pad / filter-tile helper nodes) is skipped at execution.  Extend
++// x_src (and its view-root storage) through the MUL_MAT node so ggml-alloc
++// cannot reuse its buffer for the MUL_MAT output, and protect the skipped span
++// from graph reordering.  Mirrors the exact matcher gates used by the
++// graph-compute prescan.
++static void ggml_hexagon_graph_collect_dwconv1d_alloc_deps(
++        const ggml_hexagon_session * sess,
++        ggml_cgraph * gf,
++        ggml_backend_graph_optimize_params * params,
++        std::vector<bool> * protected_gf) {
++    if (protected_gf) {
++        if (!gf || (int) protected_gf->size() != gf->n_nodes) {
++            protected_gf->assign(gf ? gf->n_nodes : 0, false);
++        }
++    }
++    if (!gf || !ggml_hexagon_dwconv1d_fusion_enabled()) {
++        return;
++    }
++    const bool add_deps = params && params->add_alloc_dep;
++    const int n = gf->n_nodes;
++    for (int i = 0; i < n; i++) {
++        const ggml_tensor * cand = gf->nodes[i];
++        if (!cand || cand->op != GGML_OP_MUL_MAT) continue;
++        struct ggml_hexagon_dwconv1d_plan plan;
++        if (!ggml_hexagon_dwconv1d_params(sess, gf, i, &plan)) continue;
++        const ggml_tensor * x = plan.x_src;
++        if (!x) continue;
++        if (protected_gf) {
++            const int first = (plan.first_idx >= 0 && plan.first_idx < i) ? plan.first_idx : plan.im_idx;
++            for (int k = first; k <= i; ++k) {
++                (*protected_gf)[(size_t) k] = true;
++            }
++        }
++        if (add_deps) {
++            ggml_tensor * until = gf->nodes[i];
++            ggml_tensor * xt = const_cast<ggml_tensor *>(x);
++            params->add_alloc_dep(params->user_data, xt, until);
++            const ggml_tensor * xr = ggml_hexagon_dwconv_view_root(x);
++            if (xr && xr != x) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(xr), until);
++            }
++        }
++    }
++}
++
++// CONV1D fusion liveness: the fused CONV1D op sits at the MUL_MAT node and
++// reads x = im2col->src[1] directly, while the IM2COL node (x's original last
++// consumer) is skipped at execution.  Extend x (and its view-root storage)
++// through the MUL_MAT node so ggml-alloc cannot reuse x's buffer for the
++// MUL_MAT output, and protect the consumed range from graph reordering.
++static void ggml_hexagon_graph_collect_conv1d_alloc_deps(
++        const ggml_hexagon_session * sess,
++        ggml_cgraph * gf,
++        ggml_backend_graph_optimize_params * params,
++        std::vector<bool> * protected_gf) {
++    if (protected_gf) {
++        if (!gf || (int) protected_gf->size() != gf->n_nodes) {
++            protected_gf->assign(gf ? gf->n_nodes : 0, false);
++        }
++    }
++    if (!gf || !ggml_hexagon_conv1d_fusion_enabled()) {
++        return;
++    }
++    const bool add_deps = params && params->add_alloc_dep;
++    const int n = gf->n_nodes;
++    for (int i = 0; i < n; i++) {
++        const ggml_tensor * cand = gf->nodes[i];
++        if (!cand || cand->op != GGML_OP_MUL_MAT) continue;
++        struct htp_conv1d_kernel_params kp;
++        memset(&kp, 0, sizeof(kp));
++        int im_idx = -1, a_idx = -1;
++        if (!ggml_hexagon_conv1d_params(sess, gf, i, &kp, &im_idx, &a_idx)) continue;
++        const ggml_tensor * im = gf->nodes[im_idx];
++        const ggml_tensor * x  = im ? im->src[1] : nullptr;
++        if (!x) continue;
++        if (protected_gf) {
++            for (int k = im_idx; k <= i; ++k) {
++                (*protected_gf)[(size_t) k] = true;
++            }
++        }
++        if (add_deps) {
++            ggml_tensor * until = gf->nodes[i];
++            ggml_tensor * xt = const_cast<ggml_tensor *>(x);
++            params->add_alloc_dep(params->user_data, xt, until);
++            const ggml_tensor * xr = ggml_hexagon_conv1d_view_root(x);
++            if (xr && xr != x) {
++                params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(xr), until);
++            }
++        }
++    }
++}
++
+ static void ggml_hexagon_graph_collect_qk_norm_alloc_deps(
+         const ggml_hexagon_session * sess,
+         ggml_cgraph * gf,
+@@ -16466,6 +17579,8 @@ static void ggml_backend_hexagon_graph_alloc_deps(ggml_backend_t backend, ggml_c
+     if (!params || !params->add_alloc_dep) {
+         return;
+     }
++    ggml_hexagon_graph_collect_dwconv1d_alloc_deps(sess, gf, params, nullptr);
++    ggml_hexagon_graph_collect_conv1d_alloc_deps(sess, gf, params, nullptr);
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, nullptr);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, nullptr);
+     ggml_hexagon_graph_collect_dit_fusion_alloc_deps(sess, gf, params, nullptr);
+@@ -16491,6 +17606,8 @@ static void ggml_backend_hexagon_graph_optimize(ggml_backend_t backend, ggml_cgr
+     }
+ 
+     std::vector<bool> protected_gf;
++    ggml_hexagon_graph_collect_dwconv1d_alloc_deps(sess, gf, params, &protected_gf);
++    ggml_hexagon_graph_collect_conv1d_alloc_deps(sess, gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_qk_norm_alloc_deps(sess, gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_abr_upscale_alloc_deps(gf, params, &protected_gf);
+     ggml_hexagon_graph_collect_dit_fusion_alloc_deps(sess, gf, params, &protected_gf);
+@@ -17187,6 +18304,14 @@ static ggml_backend_buffer_type_t ggml_backend_hexagon_device_get_host_buffer_ty
+     return &dev_ctx->host_buffer_type;
+ }
+ 
++ggml_backend_buffer_type_t ggml_backend_hexagon_host_buffer_type(ggml_backend_dev_t dev) {
++    if (dev == nullptr || dev->iface.get_buffer_type != ggml_backend_hexagon_device_get_buffer_type) {
++        return nullptr;
++    }
++    auto dev_ctx = static_cast<ggml_backend_hexagon_device_context *>(dev->context);
++    return dev_ctx != nullptr ? &dev_ctx->host_buffer_type : nullptr;
++}
++
+ static bool ggml_hexagon_supported_cpy(const struct ggml_hexagon_session * sess, const struct ggml_tensor * op) {
+     struct htp_copy_kernel_params kparams;
+     return ggml_hexagon_precompute_cpy_params(sess, op, &kparams);
+@@ -18220,6 +19345,9 @@ static void ggml_hexagon_init(ggml_backend_reg * reg) {
+     opt_norm_mod_hoist_fuse  = sd_cfg.norm_mod_hoist_fuse;
+     opt_fa_exp2_fast         = sd_cfg.fa_exp2_fast;
+     opt_fa_post_scale_fused  = sd_cfg.fa_post_scale_fused;
++    opt_dwconv1d_fused       = sd_cfg.dwconv1d_fused;
++    opt_dwconv1d_padfuse     = sd_cfg.dwconv1d_padfuse;
++    opt_conv1d_fused         = sd_cfg.conv1d_fused;
+     opt_opfusion             = sd_cfg.opfusion;
+     opt_etm               = sd_cfg.etm;
+     if (!sd_cfg.power_mode.empty()) {
+diff --git a/ggml/src/ggml-hexagon/htp-opnode.h b/ggml/src/ggml-hexagon/htp-opnode.h
+--- a/ggml/src/ggml-hexagon/htp-opnode.h
++++ b/ggml/src/ggml-hexagon/htp-opnode.h
+@@ -18,6 +18,8 @@
+ #include "htp/allreduce-ops.h"
+ #include "htp/ssm-conv.h"
+ #include "htp/causal-conv1d-ops.h"
++#include "htp/dwconv1d-ops.h"
++#include "htp/conv1d-ops.h"
+ #include "htp/gated-delta-net-ops.h"
+ #include "htp/softmax-ops.h"
+ #include "htp/argsort-ops.h"
+@@ -363,6 +365,16 @@ struct htp_opformat {
+             const auto * kparams = (const struct htp_causal_conv1d_kernel_params *) node.kernel_params;
+             snprintf(str, max_size, "tile %u nth %u vtcm %u",
+                      kparams->tok_tile, kparams->n_threads, kparams->vtcm_bytes);
++        } else if (node.opcode == HTP_OP_DWCONV1D) {
++            const auto * kparams = (const struct htp_dwconv1d_kernel_params *) node.kernel_params;
++            snprintf(str, max_size, "s%u k%u tile %u nth %u vtcm %u",
++                     kparams->stride, kparams->kernel, kparams->tile_out,
++                     kparams->n_threads, kparams->vtcm_bytes);
++        } else if (node.opcode == HTP_OP_CONV1D) {
++            const auto * kparams = (const struct htp_conv1d_kernel_params *) node.kernel_params;
++            snprintf(str, max_size, "s%u k%u c%u/%u tile %u nth %u vtcm %u",
++                     kparams->stride, kparams->kw, kparams->ic, kparams->oc,
++                     kparams->tile_out, kparams->n_threads, kparams->vtcm_total);
+         } else if (node.opcode == HTP_OP_SOFTMAX) {
+             const auto * kparams = (const struct htp_softmax_kernel_params *) node.kernel_params;
+             snprintf(str, max_size, "k%d nth %d vtcm %d", (int) kparams->kernel_id, (int) kparams->n_threads, (int) kparams->vtcm_size);
+diff --git a/ggml/src/ggml-hexagon/htp/CMakeLists.txt b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+--- a/ggml/src/ggml-hexagon/htp/CMakeLists.txt
++++ b/ggml/src/ggml-hexagon/htp/CMakeLists.txt
+@@ -51,6 +51,8 @@ add_library(${HTP_LIB} SHARED
+     group-norm-ops.c
+     rope-apply-ops.c
+     causal-conv1d-ops.c
++    dwconv1d-ops.c
++    conv1d-ops.c
+     conv2dhmx-ops.c
+ )
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/htp-ops.h b/ggml/src/ggml-hexagon/htp/htp-ops.h
+--- a/ggml/src/ggml-hexagon/htp/htp-ops.h
++++ b/ggml/src/ggml-hexagon/htp/htp-ops.h
+@@ -131,6 +131,8 @@ enum htp_op_code {
+     HTP_OP_MOSS_GATE_RMS_MODULATE,  // gate-residual + rms/modulate, gate plane handed off in VTCM
+     HTP_OP_CAUSAL_CONV1D,
+     HTP_OP_MUL_MAT_QK_NORM,         // HMX matmul with per-head q/k RMS_NORM+MUL epilogue
++    HTP_OP_DWCONV1D,                // fused depthwise 1D conv (im2col + small-K matvec)
++    HTP_OP_CONV1D,                  // fused ordinary 1D conv (im2col + HVX F16 matvec)
+ 
+     HTP_OP_INVALID
+ };
+@@ -297,6 +299,6 @@ struct htp_opbatch_rsp {
+ 
+ // Wire ABI version for host/skel pairing of the vendored imagegen HTP skeleton.
+ // Bump whenever IDL methods, custom opcodes, or descriptor layouts change.
+-#define HTP_IMG_IFACE_ABI_VERSION 5u
++#define HTP_IMG_IFACE_ABI_VERSION 6u
+ 
+ #endif /* HTP_OPS_H */
+diff --git a/ggml/src/ggml-hexagon/htp/im2col-ops.c b/ggml/src/ggml-hexagon/htp/im2col-ops.c
+--- a/ggml/src/ggml-hexagon/htp/im2col-ops.c
++++ b/ggml/src/ggml-hexagon/htp/im2col-ops.c
+@@ -54,6 +54,16 @@ struct htp_im2col_context {
+ 
+     void * compute;
+     uint32_t dst_elem;
++
++    // Single-channel 1D fast path (HTP_IM2COL_KERNEL_1D_SINGLE_DMA).
++    uint32_t single_c16_bytes;
++    uint32_t single_table_period;
++    uint8_t  single_mode;
++
++    // Ordinary 1D conv fast path (HTP_IM2COL_KERNEL_1D_CONV_DMA).
++    uint32_t conv_c16_bytes;
++    uint32_t conv_table_phases;
++    uint32_t conv_mode;
+ };
+ 
+ typedef void (*im2col_blocked_compute_fn_t)(
+@@ -215,6 +225,278 @@ static void FNAME(
+ IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f16, uint16_t, hvx_copy_f16_f32_uu, hvx_splat_u16_u)
+ IM2COL_BLOCKED_COMPUTE_BODY(im2col_blocked_compute_f32, float,    hvx_copy_f32_uu,     hvx_splat_f32_u)
+ 
++// Single-channel 1D im2col fast path (IC=1, KH=1, d0=1, dst F16).
++// Converts the staged FP32 row span to FP16 once per block and emits packed
++// KW-tap windows with vgather using per-phase relative offset tables. Uses the
++// same f32->f16 conversion primitive as the generic blocked gather, so results
++// are bit-identical.
++static void im2col_single_prepare_tables(const struct htp_im2col_context * ictx, uint8_t * tables) {
++    const struct htp_ops_context * octx = ictx->octx;
++    const uint32_t s0     = (uint32_t) octx->op_params[0];
++    const uint32_t KW     = ictx->KW;
++    const uint32_t period = ictx->single_table_period;
++    union {
++        int16_t    h[64];
++        HVX_Vector v;
++    } __attribute__((aligned(128))) buf;
++    for (uint32_t p = 0; p < period; p++) {
++        const uint32_t r0 = (64u * p) % KW;
++        for (uint32_t l = 0; l < 64; l++) {
++            const uint32_t v = ((r0 + l) / KW) * s0 + ((r0 + l) % KW);
++            buf.h[l] = (int16_t) (v * 2u);
++        }
++        *(HVX_Vector *) (tables + 128u * p) = buf.v;
++    }
++}
++
++static void im2col_single_compute_f16(
++    const struct htp_im2col_context * ictx,
++    void * restrict dstb_raw, const float * restrict srcb,
++    float * restrict scratch, uint32_t nb, uint32_t c0, uint32_t ioh) {
++    (void) ioh;
++    const struct htp_ops_context * octx = ictx->octx;
++    const uint32_t s0 = (uint32_t) octx->op_params[0];
++    const int32_t  p0 = octx->op_params[2];
++    const uint32_t KW = ictx->KW;
++    const uint32_t IW = ictx->IW;
++    const uint32_t span = (nb - 1u) * s0 + KW;
++    const int64_t  win0 = (int64_t) c0 * (int64_t) s0 - (int64_t) p0;
++
++    uint8_t * const  scr    = (uint8_t *) scratch;
++    uint16_t * const c16    = (uint16_t *) scr;
++    const uint8_t *  tables = scr + ictx->single_c16_bytes;
++    uint8_t * const  dst    = (uint8_t *) dstb_raw;
++
++    // Convert the staged FP32 span to FP16 once with a single runtime-length
++    // unaligned-source call. Preconditions (host VTCM layout): c16 is 128B
++    // aligned and holds align_up(span,64) FP16 elements; srcb holds
++    // align_up(span,64) FP32 elements (the conversion reads full 64-element
++    // chunks). Keep the single-call form: on v79 the chunked aligned loop is
++    // software-pipelined into same-packet `vN.cur = vmem` loads consumed as
++    // `.sf` by `.qf32` conversion ops, which mis-rounds on pre-v81 silicon.
++    // This form emits the generic path's conversion codegen shape and yields
++    // identical FP16 bits.
++    hvx_copy_f16_f32_au((uint8_t *) c16, (const uint8_t *) srcb, span);
++
++    // Zero positions outside the input range [0, IW) (padding).
++    int64_t lo_v = win0 < 0 ? -win0 : 0;
++    int64_t hi_v = (int64_t) IW - win0;
++    if (lo_v > (int64_t) span) lo_v = span;
++    if (hi_v < 0) hi_v = 0;
++    if (hi_v > (int64_t) span) hi_v = span;
++    if (lo_v >= hi_v) {
++        hvx_splat_u16_u(c16, 0, span);
++    } else {
++        if (lo_v > 0) {
++            hvx_splat_u16_u(c16, 0, (uint32_t) lo_v);
++        }
++        if (hi_v < (int64_t) span) {
++            hvx_splat_u16_u(c16 + hi_v, 0, (uint32_t) ((int64_t) span - hi_v));
++        }
++    }
++
++    // Gather packed KW-tap windows (64 FP16 per vgather, 128B aligned stores).
++    const uint32_t total  = nb * KW;
++    const uint32_t nvec   = (total + 63u) / 64u;
++    const uint32_t period = ictx->single_table_period;
++    const uint32_t mu     = ictx->single_c16_bytes;
++    const uint32_t step_q2 = (64u / KW) * s0 * 2u;
++    const uint32_t step_r  = 64u % KW;
++    const uint32_t carry2  = s0 * 2u;
++    uint32_t phase = 0, r0 = 0, src_off = 0;
++    for (uint32_t m = 0; m < nvec; m++) {
++        const HVX_Vector offv = *(const HVX_Vector *) (tables + 128u * phase);
++        Q6_vgather_ARMVh((HVX_Vector *) (dst + 128u * m),
++                         (size_t) (scr + src_off), mu, offv);
++        r0 += step_r;
++        src_off += step_q2;
++        if (r0 >= KW) {
++            r0 -= KW;
++            src_off += carry2;
++        }
++        if (++phase == period) {
++            phase = 0;
++        }
++    }
++    hvx_gather_sync(dst);
++}
++
++// Ordinary 1D conv im2col fast path (KH=1, dst F16, IC>=2).
++// Converts the staged FP32 block [IC][Wb] to FP16 once (single unaligned-source
++// call, see the single-channel path for why the chunked aligned loop must not
++// be used), zeroes the padded input positions per channel row, then gathers
++// packed [IC*KW] output columns with vgather using per-phase 16-bit byte
++// offsets. Every output is a plain copy of a converted or zeroed FP16 element,
++// so results are bit-exact.
++static __attribute__((noinline)) void im2col_conv1d_prepare_tables(const struct htp_im2col_context * ictx, uint8_t * tables) {
++    const struct htp_ops_context * octx = ictx->octx;
++    const uint32_t s0 = (uint32_t) octx->op_params[0];
++    const uint32_t d0 = (uint32_t) octx->op_params[4];
++    const uint32_t IC = ictx->IC, KW = ictx->KW, Wb = ictx->pe_wb;
++    const uint32_t P = ictx->patch_stride;
++    union {
++        int16_t    h[64];
++        HVX_Vector v;
++    } __attribute__((aligned(128))) buf;
++    if (ictx->conv_mode == 1) {
++#pragma clang loop unroll(disable)
++        for (uint32_t ph = 0; ph < KW; ph++) {
++#pragma clang loop unroll(disable)
++            for (uint32_t l = 0; l < 64; l++) {
++                const uint32_t v = ((ph + l) / KW) * Wb + ((ph + l) % KW) * d0;
++                buf.h[l] = (int16_t) (v * 2u);
++            }
++            *(HVX_Vector *) (tables + 128u * ph) = buf.v;
++        }
++        return;
++    }
++    const uint32_t period = ictx->conv_table_phases;
++    uint32_t * steps = (uint32_t *) (tables + 128u * period);
++#pragma clang loop unroll(disable)
++    for (uint32_t p = 0; p < period; p++) {
++        const uint32_t r0 = (64u * p) % P;
++#pragma clang loop unroll(disable)
++        for (uint32_t l = 0; l < 64; l++) {
++            uint32_t q         = r0 + l;
++            const uint32_t ci  = q / P;
++            q                 -= ci * P;
++            const uint32_t ic  = q / KW;
++            const uint32_t t   = q - ic * KW;
++            const uint32_t v   = ic * Wb + ci * s0 + t * d0;
++            buf.h[l] = (int16_t) (v * 2u);
++        }
++        *(HVX_Vector *) (tables + 128u * p) = buf.v;
++        steps[p] = ((r0 + 64u) / P) * s0 * 2u;
++    }
++    (void) IC;
++}
++
++static void im2col_conv1d_compute_f16(
++    const struct htp_im2col_context * ictx,
++    void * restrict dstb_raw, const float * restrict srcb,
++    float * restrict scratch, uint32_t nb, uint32_t c0, uint32_t ioh) {
++    (void) ioh;
++    const struct htp_ops_context * octx = ictx->octx;
++    const uint32_t s0 = (uint32_t) octx->op_params[0];
++    const int32_t  p0 = octx->op_params[2];
++    const uint32_t d0 = (uint32_t) octx->op_params[4];
++    const uint32_t IC = ictx->IC, KW = ictx->KW, Wb = ictx->pe_wb;
++    const uint32_t IW = ictx->IW;
++    const uint32_t P  = ictx->patch_stride;
++
++    uint8_t * const  scr    = (uint8_t *) scratch;
++    uint16_t * const c16    = (uint16_t *) scr;
++    const uint8_t *  tables = scr + ictx->conv_c16_bytes;
++    const uint32_t   mu     = ictx->conv_c16_bytes;
++    uint8_t * const  dst    = (uint8_t *) dstb_raw;
++
++    // Convert the staged FP32 block [IC][Wb] to FP16 once with a single
++    // runtime-length unaligned-source call. Preconditions (host VTCM layout):
++    // c16 is 128B aligned and holds align_up(IC*Wb,64) FP16 elements; srcb
++    // holds align_up(IC*Wb,64) FP32 elements (the conversion reads full
++    // 64-element chunks). Same v79 codegen requirement as the single-channel
++    // conversion above: do not use a chunked aligned loop.
++    hvx_copy_f16_f32_au((uint8_t *) c16, (const uint8_t *) srcb, IC * Wb);
++
++    // Zero padding positions (input coordinate outside [0, IW)) per channel row.
++    const int64_t win0 = (int64_t) c0 * (int64_t) s0 - (int64_t) p0;
++    int64_t lo_v = win0 < 0 ? -win0 : 0;
++    int64_t hi_v = (int64_t) IW - win0;
++    if (lo_v > (int64_t) Wb) lo_v = Wb;
++    if (hi_v < 0) hi_v = 0;
++    if (hi_v > (int64_t) Wb) hi_v = Wb;
++    if (lo_v >= hi_v) {
++        for (uint32_t ic = 0; ic < IC; ic++) {
++            hvx_splat_u16_u(c16 + (size_t) ic * Wb, 0, Wb);
++        }
++    } else if (lo_v > 0 || hi_v < (int64_t) Wb) {
++        for (uint32_t ic = 0; ic < IC; ic++) {
++            uint16_t * row = c16 + (size_t) ic * Wb;
++            if (lo_v > 0) {
++                hvx_splat_u16_u(row, 0, (uint32_t) lo_v);
++            }
++            if (hi_v < (int64_t) Wb) {
++                hvx_splat_u16_u(row + hi_v, 0, (uint32_t) ((int64_t) Wb - hi_v));
++            }
++        }
++    }
++
++    if (ictx->conv_mode == 1) {
++        // P % 64 == 0: every 64-lane gather stays inside one output column.
++        const uint32_t npc     = P >> 6;
++        const uint32_t q2      = 64u / KW;
++        const uint32_t dr      = 64u % KW;
++        const uint32_t step_q2 = q2 * Wb * 2u;
++        const uint32_t carry2  = Wb * 2u;
++        uint32_t m = 0;
++        for (uint32_t j = 0; j < nb; j++) {
++            uint32_t src_off = j * s0 * 2u;
++            uint32_t phase   = 0;
++            for (uint32_t v = 0; v < npc; v++) {
++                const HVX_Vector offv = *(const HVX_Vector *) (tables + 128u * phase);
++                Q6_vgather_ARMVh((HVX_Vector *) (dst + 128u * m), (size_t) (scr + src_off), mu, offv);
++                m++;
++                src_off += step_q2;
++                phase += dr;
++                if (phase >= KW) {
++                    phase -= KW;
++                    src_off += carry2;
++                }
++            }
++        }
++        hvx_gather_sync(dst);
++        return;
++    }
++
++    // Mode 2: flat output over nb output columns; tables account for column wrap.
++    const uint32_t period = ictx->conv_table_phases;
++    const uint32_t * const steps = (const uint32_t *) (tables + 128u * period);
++    const uint32_t total = nb * P;
++    const uint32_t nfull = total >> 6;
++    uint32_t src_off = 0, phase = 0;
++    for (uint32_t m = 0; m < nfull; m++) {
++        const HVX_Vector offv = *(const HVX_Vector *) (tables + 128u * phase);
++        Q6_vgather_ARMVh((HVX_Vector *) (dst + 128u * m), (size_t) (scr + src_off), mu, offv);
++        src_off += steps[phase];
++        if (++phase == period) {
++            phase = 0;
++        }
++    }
++    if (nfull * 64u < total) {
++        // Tail of rem = total - 64*nfull FP16 elements: emit one masked gather
++        // vector. Lane offsets past the block end are clamped to element 0 so
++        // the over-gather only reads inside c16 (mu = conv_c16_bytes); the full
++        // 128B store stays inside this block's 256B-rounded dst buffer and the
++        // DMA writeback copies only nb*P elements, so extra lanes are never
++        // stored to DDR. Keeping all c16 reads on the HVX gather path avoids
++        // scalar VTCM loads after vector stores.
++        static const int16_t im2col_lane_idx[64] __attribute__((aligned(128))) = {
++            0,  1,  2,  3,  4,  5,  6,  7,  8,  9, 10, 11, 12, 13, 14, 15,
++            16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31,
++            32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
++            48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63,
++        };
++        const uint32_t rem       = total - nfull * 64u;
++        const HVX_Vector offv    = *(const HVX_Vector *) (tables + 128u * phase);
++        const HVX_VectorPred keep =
++            Q6_Q_vcmp_gt_VhVh(Q6_Vh_vsplat_R((uint32_t) rem),
++                              *(const HVX_Vector *) im2col_lane_idx);
++        const HVX_Vector offv_masked = Q6_V_vmux_QVV(keep, offv, Q6_V_vzero());
++        Q6_vgather_ARMVh((HVX_Vector *) (dst + 128u * nfull),
++                         (size_t) (scr + src_off), mu, offv_masked);
++    }
++    hvx_gather_sync(dst);
++}
++
++static inline void im2col_blocked_prepare_tables(
++    const struct htp_im2col_context * ictx, uint8_t * scratch) {
++    if (ictx->single_mode) {
++        im2col_single_prepare_tables(ictx, scratch + ictx->single_c16_bytes);
++    } else if (ictx->conv_mode) {
++        im2col_conv1d_prepare_tables(ictx, scratch + ictx->conv_c16_bytes);
++    }
++}
++
+ static void im2col_blocked_dma_thread(unsigned int nth, unsigned int ith, void * data) {
+     (void) nth;
+     struct htp_im2col_context * ictx      = (struct htp_im2col_context *) data;
+@@ -234,24 +516,55 @@ static void im2col_blocked_dma_thread(unsigned int nth, unsigned int ith, void *
+     float *        srcb2[2]               = { (float *) srcb_base, (float *) (srcb_base + ictx->pe_src_row_bytes) };
+     void *         dstb2[2]               = { dstb_base, dstb_base + ictx->pe_dst_row_bytes };
+     float *        scratch                = (float *) (srcb_base + 2 * ictx->pe_src_row_bytes);
+-    const uint32_t row_end_max            = ictx->pe_row_base + ictx->pe_nrows;
+-    const uint32_t row_start              = ictx->pe_row_base + ictx->pe_rows_per_thread * ith;
+-    const uint32_t row_end                = MIN(row_start + ictx->pe_rows_per_thread, row_end_max);
+-    if (row_start >= row_end) {
+-        return;
+-    }
+-    const uint32_t nrows_local  = row_end - row_start;
+-    const uint32_t total_blocks = nrows_local * nbpr;
+-    if (total_blocks == 0) {
+-        return;
++
++    uint32_t total_blocks = 0;
++    struct im2col_cursor cur = { 0 };
++    if (ictx->single_mode || ictx->conv_mode) {
++        // Flattened (row, block) task split balances all workers for single-row
++        // 1D graphs (N == 1) and for row counts not divisible by the worker count.
++        const uint64_t tasks64 = (uint64_t) ictx->pe_nrows * (uint64_t) nbpr;
++        if (tasks64 == 0) {
++            return;
++        }
++        const uint32_t nw = nth;
++        if (nw == 0 || ith >= nw) {
++            return;
++        }
++        const uint32_t nw_eff = (tasks64 < (uint64_t) nw) ? (uint32_t) tasks64 : nw;
++        if (ith >= nw_eff) {
++            return;
++        }
++        const uint64_t base    = tasks64 / (uint64_t) nw_eff;
++        const uint64_t rem     = tasks64 - base * (uint64_t) nw_eff;
++        const uint64_t t0      = (uint64_t) ith * base + (uint64_t) (ith < (uint32_t) rem ? ith : (uint32_t) rem);
++        total_blocks           = (uint32_t) (base + ((uint64_t) ith < rem ? 1u : 0u));
++        const uint32_t row_off = (uint32_t) (t0 / (uint64_t) nbpr);
++        const uint32_t blk0    = (uint32_t) (t0 - (uint64_t) row_off * (uint64_t) nbpr);
++        const uint32_t r       = ictx->pe_row_base + row_off;
++        cur.r                  = r;
++        cur.in                 = r / ictx->OH;
++        cur.iod                = 0;
++        cur.ioh                = r % ictx->OH;
++        cur.c0                 = blk0 * owb;
++    } else {
++        const uint32_t row_end_max = ictx->pe_row_base + ictx->pe_nrows;
++        const uint32_t row_start   = ictx->pe_row_base + ictx->pe_rows_per_thread * ith;
++        const uint32_t row_end     = MIN(row_start + ictx->pe_rows_per_thread, row_end_max);
++        if (row_start >= row_end) {
++            return;
++        }
++        const uint32_t nrows_local = row_end - row_start;
++        total_blocks               = nrows_local * nbpr;
++        if (total_blocks == 0) {
++            return;
++        }
++        cur.r   = row_start;
++        cur.in  = ictx->thread_in[ith];
++        cur.iod = 0;
++        cur.ioh = ictx->thread_ioh[ith];
++        cur.c0  = 0;
+     }
+-    struct im2col_cursor cur = {
+-        .r   = row_start,
+-        .in  = ictx->thread_in[ith],
+-        .iod = 0,
+-        .ioh = ictx->thread_ioh[ith],
+-        .c0  = 0,
+-    };
++    im2col_blocked_prepare_tables(ictx, (uint8_t *) scratch);
+     struct im2col_cursor stage = cur;
+     for (uint32_t i = 0; i < total_blocks && i < 2; i++) {
+         dma_queue_push(dma_q, dma_make_data(dst_data, dstb2[i]), 0, 0, 0, 0);
+@@ -794,6 +1107,14 @@ int op_im2col(struct htp_ops_context * octx) {
+     uint8_t * const base = octx->ctx->vtcm_base;
+ 
+     const uint32_t pth = MIN(octx->n_threads, nrows);
++    uint32_t       pth_fast = pth;
++    if (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_SINGLE_DMA ||
++        kparams->kernel_type == HTP_IM2COL_KERNEL_1D_CONV_DMA) {
++        const uint64_t tasks = (uint64_t) nrows * (uint64_t) kparams->nbpr;
++        if (tasks > 0) {
++            pth_fast = (uint32_t) ((uint64_t) octx->n_threads < tasks ? (uint64_t) octx->n_threads : tasks);
++        }
++    }
+     ictx.octx                   = octx;
+     ictx.pe_row_base            = row_base;
+     ictx.pe_nrows               = nrows;
+@@ -827,12 +1148,32 @@ int op_im2col(struct htp_ops_context * octx) {
+     }
+ 
+     ictx.dst_elem = dst->type == HTP_TYPE_F16 ? sizeof(__fp16) : sizeof(float);
++    if ((kparams->kernel_type == HTP_IM2COL_KERNEL_1D_SINGLE_DMA &&
++         (kparams->single_c16_bytes == 0 || kparams->single_c16_bytes > UINT16_MAX)) ||
++        (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_CONV_DMA &&
++         (kparams->conv_c16_bytes == 0 || kparams->conv_c16_bytes > UINT16_MAX))) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    ictx.single_c16_bytes    = kparams->single_c16_bytes;
++    ictx.single_table_period = kparams->single_table_period;
++    ictx.single_mode         = (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_SINGLE_DMA) ? 1 : 0;
++    ictx.conv_c16_bytes      = kparams->conv_c16_bytes;
++    ictx.conv_table_phases   = kparams->conv_table_phases;
++    ictx.conv_mode           = (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_CONV_DMA) ? kparams->conv_mode : 0;
+ 
+     if (kparams->kernel_type == HTP_IM2COL_KERNEL_PATCHEMBED_DMA) {
+         ictx.compute = dst->type == HTP_TYPE_F16 ? (void *) im2col_patchembed_compute_f16
+                                                  : (void *) im2col_patchembed_compute_f32;
+         work_queue_run(octx->ctx->work_queue, im2col_patchembed_dma_thread, &ictx, pth);
+         return HTP_STATUS_OK;
++    } else if (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_SINGLE_DMA) {
++        ictx.compute = (void *) im2col_single_compute_f16;
++        work_queue_run(octx->ctx->work_queue, im2col_blocked_dma_thread, &ictx, pth_fast);
++        return HTP_STATUS_OK;
++    } else if (kparams->kernel_type == HTP_IM2COL_KERNEL_1D_CONV_DMA) {
++        ictx.compute = (void *) im2col_conv1d_compute_f16;
++        work_queue_run(octx->ctx->work_queue, im2col_blocked_dma_thread, &ictx, pth_fast);
++        return HTP_STATUS_OK;
+     } else if (kparams->kernel_type == HTP_IM2COL_KERNEL_BLOCKED_DMA) {
+         ictx.compute = dst->type == HTP_TYPE_F16 ? (void *) im2col_blocked_compute_f16
+                                                  : (void *) im2col_blocked_compute_f32;
+diff --git a/ggml/src/ggml-hexagon/htp/im2col-ops.h b/ggml/src/ggml-hexagon/htp/im2col-ops.h
+--- a/ggml/src/ggml-hexagon/htp/im2col-ops.h
++++ b/ggml/src/ggml-hexagon/htp/im2col-ops.h
+@@ -8,6 +8,8 @@ enum htp_im2col_kernel_type {
+     HTP_IM2COL_KERNEL_UNSUPPORTED    = 0,
+     HTP_IM2COL_KERNEL_PATCHEMBED_DMA = 1,
+     HTP_IM2COL_KERNEL_BLOCKED_DMA    = 2,
++    HTP_IM2COL_KERNEL_1D_SINGLE_DMA  = 3,
++    HTP_IM2COL_KERNEL_1D_CONV_DMA    = 4,
+ };
+ 
+ struct htp_im2col_vtcm_layout {
+@@ -57,6 +59,11 @@ struct htp_im2col_kernel_params {
+     uint32_t OD, OH, OW;
+     uint32_t patch_stride;
+     uint32_t total_rows;
++    uint32_t single_c16_bytes;      // byte offset from per-thread scratch to gather offset tables
++    uint32_t single_table_period;   // number of 64-lane gather offset table phases
++    uint32_t conv_c16_bytes;        // byte size of per-thread FP16 staging region (scratch)
++    uint32_t conv_table_phases;     // number of 128B gather offset tables (mode 1: KW, mode 2: period)
++    uint32_t conv_mode;             // 1: flat columns (P % 64 == 0), 2: flat output with wrap columns
+ };
+ 
+ #if defined(__cplusplus)
+diff --git a/ggml/src/ggml-hexagon/htp/main.c b/ggml/src/ggml-hexagon/htp/main.c
+--- a/ggml/src/ggml-hexagon/htp/main.c
++++ b/ggml/src/ggml-hexagon/htp/main.c
+@@ -36,6 +36,8 @@
+ #include "allreduce-ops.h"
+ #include "rope-apply-ops.h"
+ #include "causal-conv1d-ops.h"
++#include "dwconv1d-ops.h"
++#include "conv1d-ops.h"
+ #include "conv2dhmx-ops.h"
+ #include "htp-fence.h"
+ 
+@@ -1061,6 +1063,11 @@ static int execute_op(struct htp_ops_context * octx) {
+             return op_rope_apply(octx);
+         case HTP_OP_CAUSAL_CONV1D:
+             return op_causal_conv1d(octx);
++
++        case HTP_OP_DWCONV1D:
++            return op_dwconv1d(octx);
++        case HTP_OP_CONV1D:
++            return op_conv1d(octx);
+         case HTP_OP_CONV_2D:
+             return op_conv_2d_hmx(octx);
+ 
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.c b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.c
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.c
+@@ -1670,7 +1670,202 @@ static int hvx_mm_init_vec_dot(struct htp_mm_context * mmctx, enum htp_data_type
+     }
+ }
+ 
++// ---------------------------------------------------------------------------
++// Small-K (ne00 < 64) batched F16 x (F32 -> F16) matvec fast path.
++// Bit-exact with the generic HTP_MM_KERNEL_HVX_F16_F16_VTCM 4D path: identical
++// f32->f16 filter conversion, lane mask, f16 multiply-accumulate and
++// reduction order. Rows are streamed through large contiguous VTCM chunks
++// instead of per-row 24B DMA descriptors, and the converted filter row stays
++// in a register for all row pairs of a batch.
++// ---------------------------------------------------------------------------
++struct htp_smallk_task {
++    struct htp_ops_context * octx;
++};
++
++static inline HVX_Vector smallk_row_rsum(HVX_Vector xv, HVX_VectorPred bmask, HVX_Vector y_masked) {
++    HVX_Vector x_hf = Q6_V_vand_QV(bmask, xv);
++    HVX_VectorPair rp = hvx_vec_mpyacc_f32_f16(Q6_W_vzero(), x_hf, y_masked);
++    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(rp), Q6_V_hi_W(rp)));
++}
++
++static inline void smallk_dot_2x1(float * restrict s0,
++                                  HVX_Vector x0v, HVX_Vector x1v,
++                                  HVX_Vector y_masked, HVX_VectorPred bmask) {
++    HVX_Vector r0 = smallk_row_rsum(x0v, bmask, y_masked);
++    HVX_Vector r1 = smallk_row_rsum(x1v, bmask, y_masked);
++    HVX_Vector rsum = hvx_vec_reduce_sum_f32x2(r0, r1);
++    hvx_vec_store_u(s0, 8, rsum);
++}
++
++static inline void smallk_dot_1x1(float * restrict s0,
++                                  HVX_Vector x0v,
++                                  HVX_Vector y_masked, HVX_VectorPred bmask) {
++    HVX_Vector r0 = smallk_row_rsum(x0v, bmask, y_masked);
++    hvx_vec_store_u(s0, 4, hvx_vec_reduce_sum_f32(r0));
++}
++
++static void hvx_smallk_batched_thread(unsigned int nth, unsigned int ith, void * data) {
++    (void) nth;
++    struct htp_smallk_task * task = (struct htp_smallk_task *) data;
++    struct htp_ops_context * octx = task->octx;
++    const struct htp_mm_kernel_params * kparams = (const struct htp_mm_kernel_params *) octx->kernel_params;
++    const struct htp_tensor * restrict src0 = octx->src[0];
++    const struct htp_tensor * restrict act  = octx->src[1];
++    const struct htp_tensor * restrict dst  = octx->dst;
++    struct htp_thread_trace * restrict tr   = &octx->ctx->trace[ith];
++
++    const uint32_t ne00      = src0->ne[0];
++    const uint32_t M         = src0->ne[1];
++    const uint32_t C         = src0->ne[2];
++    const uint32_t row_bytes = ne00 * 2u;
++    const uint32_t act_row_bytes = ne00 * 4u;
++    const size_t nb02 = src0->nb[2];
++    const size_t nb12 = act->nb[2];
++    const size_t nb2  = dst->nb[2];
++    const uint32_t chunk_rows = (uint32_t) kparams->m_chunk;
++    const size_t in_bytes  = (size_t) kparams->vtcm_src0_size;
++    const size_t out_bytes = (size_t) kparams->vtcm_dst_size;
++    const size_t per_thread = 2u * in_bytes + 2u * out_bytes + (size_t) kparams->vtcm_act_size;
++    uint8_t * const tb = (uint8_t *) octx->ctx->vtcm_base + (size_t) ith * per_thread;
++    uint8_t * in_buf[2]  = { tb, tb + in_bytes };
++    uint8_t * out_buf[2] = { tb + 2u * in_bytes, tb + 2u * in_bytes + out_bytes };
++    uint8_t * act_raw = tb + 2u * in_bytes + 2u * out_bytes;
++    uint8_t * y_buf   = act_raw + 256;
++
++    const uint32_t n_threads = octx->n_threads;
++    uint32_t rows_per_thread = (M + n_threads - 1u) / n_threads;
++    rows_per_thread = (rows_per_thread + 1u) & ~1u;
++    const uint32_t row_start = ith * rows_per_thread;
++    if (row_start >= M) {
++        return;
++    }
++    const uint32_t row_end = MIN(M, row_start + rows_per_thread);
++
++    dma_queue * const q = octx->ctx->dma[ith];
++    const HVX_VectorPred bmask = Q6_Q_vsetq_R(ne00 * 2u);
++    const dma_addr_t src_data = src0->data;
++    const dma_addr_t act_data = act->data;
++    const dma_addr_t dst_data = dst->data;
++
++    for (uint32_t b = 0; b < C; b++) {
++        const dma_addr_t act_row = act_data + (size_t) b * nb12;
++        dma_queue_push(q, dma_make_data(act_raw, act_row),
++                       act_row_bytes, act_row_bytes, act_row_bytes, 1);
++        dma_queue_pop(q);
++        hvx_copy_f16_f32_au(y_buf, act_raw, ne00);
++        const HVX_Vector yv = *(const HVX_Vector *) y_buf;
++        const HVX_Vector y_masked = Q6_V_vand_QV(bmask, yv);
++
++        const dma_addr_t src_batch = src_data + (size_t) b * nb02;
++        const dma_addr_t dst_batch = dst_data + (size_t) b * nb2;
++        const uint32_t nchunks = (row_end - row_start + chunk_rows - 1u) / chunk_rows;
++        const uint32_t pre = MIN(2u, nchunks);
++        for (uint32_t i = 0; i < pre; i++) {
++            dma_queue_push(q, dma_make_data(dst_data, out_buf[i]), 0, 0, 0, 0);
++            const uint32_t cs = row_start + i * chunk_rows;
++            const uint32_t nr = MIN(chunk_rows, row_end - cs);
++            const size_t bytes = (size_t) nr * row_bytes;
++            dma_queue_push(q, dma_make_data(in_buf[i], src_batch + (size_t) cs * row_bytes),
++                           bytes, bytes, bytes, 1);
++        }
++        for (uint32_t c = 0; c < nchunks; c++) {
++            const uint32_t buf = c & 1u;
++            const uint32_t cs  = row_start + c * chunk_rows;
++            const uint32_t nr  = MIN(chunk_rows, row_end - cs);
++            dma_queue_pop(q); // out_buf[buf] free (dummy or previous out DMA done)
++            dma_queue_pop(q); // in_buf[buf] ready
++            htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
++            const uint8_t * restrict rp = in_buf[buf];
++            float * restrict op = (float *) out_buf[buf];
++            uint32_t r = 0;
++            for (; r + 1u < nr; r += 2u) {
++                HVX_Vector x0 = *(const HVX_UVector *) (rp + (size_t) (r + 0u) * row_bytes);
++                HVX_Vector x1 = *(const HVX_UVector *) (rp + (size_t) (r + 1u) * row_bytes);
++                smallk_dot_2x1(&op[r], x0, x1, y_masked, bmask);
++            }
++            if (r < nr) {
++                HVX_Vector x0 = *(const HVX_UVector *) (rp + (size_t) r * row_bytes);
++                smallk_dot_1x1(&op[r], x0, y_masked, bmask);
++            }
++            htp_trace_event_stop(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c);
++            const size_t obytes = (size_t) nr * sizeof(float);
++            dma_queue_push(q, dma_make_data(dst_batch + (size_t) cs * sizeof(float), out_buf[buf]),
++                           obytes, obytes, obytes, 1);
++            if (c + 2u < nchunks) {
++                const uint32_t ns  = row_start + (c + 2u) * chunk_rows;
++                const uint32_t nnr = MIN(chunk_rows, row_end - ns);
++                const size_t nbytes = (size_t) nnr * row_bytes;
++                dma_queue_push(q, dma_make_data(in_buf[buf], src_batch + (size_t) ns * row_bytes),
++                               nbytes, nbytes, nbytes, 1);
++            }
++        }
++        dma_queue_flush(q);
++    }
++}
++
++static int hvx_mm_smallk_batched(struct htp_ops_context * octx, const struct htp_mm_kernel_params * kparams) {
++    if (__HVX_ARCH__ < 79) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    const struct htp_tensor * src0 = octx->src[0];
++    const struct htp_tensor * act  = octx->src[1];
++    const struct htp_tensor * dst  = octx->dst;
++    if (!src0 || !act || !dst || octx->src[2]) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->type != HTP_TYPE_F16 || act->type != HTP_TYPE_F32 || dst->type != HTP_TYPE_F32) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->data == 0 || act->data == 0 || dst->data == 0) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (src0->ne[0] < 1 || src0->ne[0] >= 64 || src0->ne[1] < 1 || src0->ne[2] < 2) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (act->ne[0] != src0->ne[0] || act->ne[1] != 1 || act->ne[2] != src0->ne[2] ||
++        dst->ne[0] != src0->ne[1] || dst->ne[1] != 1 || dst->ne[2] != src0->ne[2]) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->ne[3] != 1 || act->ne[3] != 1 || dst->ne[3] != 1) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (src0->nb[0] != 2 || src0->nb[1] != (size_t) src0->ne[0] * 2 ||
++        act->nb[0] != 4 || dst->nb[0] != 4 ||
++        dst->nb[2] < (size_t) dst->ne[0] * sizeof(float)) {
++        return HTP_STATUS_NO_SUPPORT;
++    }
++    if (kparams->n_threads == 0 || !htp_ops_context_set_n_threads(octx, kparams->n_threads)) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    if (kparams->m_chunk < 2 || (kparams->m_chunk & 1) != 0 ||
++        kparams->vtcm_src0_size <= 0 || kparams->vtcm_dst_size <= 0 ||
++        kparams->vtcm_act_size < 512) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint64_t need_in  = (uint64_t) kparams->m_chunk * (uint64_t) src0->ne[0] * 2u + 128u;
++    const uint64_t need_out = (uint64_t) kparams->m_chunk * sizeof(float) + 128u;
++    if ((uint64_t) kparams->vtcm_src0_size < need_in || (uint64_t) kparams->vtcm_dst_size < need_out) {
++        return HTP_STATUS_INVAL_PARAMS;
++    }
++    const uint64_t per_thread = 2ull * (uint64_t) kparams->vtcm_src0_size +
++                                2ull * (uint64_t) kparams->vtcm_dst_size +
++                                (uint64_t) kparams->vtcm_act_size;
++    const uint64_t vtcm_avail = (uint64_t) octx->ctx->vtcm_size;
++    if (per_thread > vtcm_avail || per_thread * (uint64_t) octx->n_threads > vtcm_avail ||
++        (kparams->vtcm_size > 0 && (uint64_t) kparams->vtcm_size > vtcm_avail)) {
++        return HTP_STATUS_VTCM_TOO_SMALL;
++    }
++    struct htp_smallk_task task = { .octx = octx };
++    work_queue_run(octx->ctx->work_queue, hvx_smallk_batched_thread, &task, octx->n_threads);
++    return HTP_STATUS_OK;
++}
++
+ static int hvx_mm_matmul(struct htp_ops_context * octx) {
++    const struct htp_mm_kernel_params * kparams_smallk =
++        (const struct htp_mm_kernel_params *) octx->kernel_params;
++    if (kparams_smallk->kernel_type == HTP_MM_KERNEL_HVX_F16_SMALLK) {
++        return hvx_mm_smallk_batched(octx, kparams_smallk);
++    }
+     htp_matmul_tensors_preamble;
+ 
+     struct htp_thread_trace * tr = &octx->ctx->trace[0];
+diff --git a/ggml/src/ggml-hexagon/htp/matmul-ops.h b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+--- a/ggml/src/ggml-hexagon/htp/matmul-ops.h
++++ b/ggml/src/ggml-hexagon/htp/matmul-ops.h
+@@ -156,6 +156,7 @@ enum htp_mm_kernel_type {
+     // HVX quantized paths
+     HTP_MM_KERNEL_HVX_QUANT_ROW,      // standard row-wise parallel quantization
+     HTP_MM_KERNEL_HVX_QUANT_BLOCK,    // parallel block-wise quantization
++    HTP_MM_KERNEL_HVX_F16_SMALLK,     // batched small-K (ne00 < 64) F16 x F32 matvec
+ };
+ 
+ // Fused epilogue modes for the 2D HMX matmul path.

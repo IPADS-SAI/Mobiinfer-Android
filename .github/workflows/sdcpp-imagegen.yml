@@ -111,6 +111,9 @@ jobs:
       - name: Run Hexagon image 64B dcache range & dirty-overlap test
         run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-htp-dcache-test.sh
 
+      - name: Run Hexagon image Audio VAE 1D-conv planner & config test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-audio-vae-conv1d-test.sh
+
       - name: Run physical core detection test against patched sdcpp
         run: bash tools/imagegen/run-physical-cores-test.sh
 
@@ -136,8 +139,8 @@ jobs:
       - name: Build and run Krea 2 fusion & MiniMax-H3 CPU regressions
         run: |
           set -euo pipefail
-          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression
-          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression)$' \
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression test-audio-vae-ops
+          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression|test-audio-vae-ops)$' \
             --output-on-failure --no-tests=error
 
       - name: Show ccache statistics

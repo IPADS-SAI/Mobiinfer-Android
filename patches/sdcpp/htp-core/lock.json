@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "c8586b9df2566d846be8d0c3391f4426323b2421324813218076269f8c2aa98d",
+  "series_sha256": "3d78193753a07b1495bef14f527fbe0196a918d65483f3943b6caf1c8a3e6b1c",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -43,6 +43,10 @@
     {
       "name": "hexagon-htp-fa-exp2-oscale-vk-pipeline.patch",
       "sha256": "24ecf66ab9470903d72fdb3a7a628a68fdd310fe54a2c2476b14024476ad63cc"
+    },
+    {
+      "name": "hexagon-htp-conv1d-dwconv1d-im2col-smallk-and-host-buft.patch",
+      "sha256": "bbe14ba6f6cc8c0582d78cbb087e5a968877ccbfc036a6827a27d5487e52dff5"
     }
   ],
   "overlays": [
@@ -50,6 +54,11 @@
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-dit-matchers.h",
       "mode": "100644",
       "sha256": "b341943cc2cab864181f25f1f0b5bdb30631c7620675315aa5c79c94ec6a4d6d"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-dwconv1d-match.h",
+      "mode": "100644",
+      "sha256": "e214b3cbd53eb06c2b8872c97a8ff565c08482c04f72284fec004c5704b52732"
     },
     {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h",
@@ -87,6 +96,16 @@
       "sha256": "1b25d950e45295010f0292580327983615271ce06eb521b9f6ef7999352ca08a"
     },
     {
+      "path": "ggml/src/ggml-hexagon/htp/conv1d-ops.c",
+      "mode": "100644",
+      "sha256": "ae75e892de5cd94d4df77680e35c248600c2a313a2d8831595620924b2f092a5"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/conv1d-ops.h",
+      "mode": "100644",
+      "sha256": "19fca9e6b5e958f508b18c176cadf44eb59e37b40832a848c0d8e38c5adf9f2a"
+    },
+    {
       "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.c",
       "mode": "100644",
       "sha256": "622aa9fce45c8d29dbbeb0d95d95d853693192eea29b81f9a762f9b244f402e4"
@@ -95,6 +114,16 @@
       "path": "ggml/src/ggml-hexagon/htp/conv2dhmx-ops.h",
       "mode": "100644",
       "sha256": "05af7bbf645aaa2c3a2705dcbe5b68a2372c343f946ed73517d3926c42e0bab9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/dwconv1d-ops.c",
+      "mode": "100644",
+      "sha256": "3a987063e72edf07e468be0db090bb034f4bf23a51b49866628726147b993e99"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/dwconv1d-ops.h",
+      "mode": "100644",
+      "sha256": "e5499aeb9981d7005f9e4cbf7af0a5829a8dd2c1808c1d649d352713a8d7f2d0"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/group-norm-ops.c",
