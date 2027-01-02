@@ -861,17 +861,24 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     draft_max = profile.draft_max;
                     enable_dspark = draft_max > 0;
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
+                    const char * default_layer_windows = omni_fixed_window_layer_windows(
+                        profile.window, draft_max, probe.n_active_layers, probe.n_expert, probe.n_expert_used);
+                    const bool apply_layer_windows =
+                        default_layer_windows != nullptr &&
+                        !mobiinfer::android_env_is_set("LLAMA_MOE_LAYER_WINDOWS");
                     if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
                         !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||
+                        (apply_layer_windows && !set_moe_env("LLAMA_MOE_LAYER_WINDOWS", default_layer_windows)) ||
                         !set_moe_env("LLAMA_MOE_WINDOW_MAX_ROWS", std::to_string(std::max(1, draft_max + 1))) ||
                         !set_moe_env("LLAMA_MOE_PREFETCH_MAX_ROWS", std::to_string(std::max(1, draft_max + 1)))) {
                         return 0L;
                     }
-                    LOG_I("nativeInit: using fixed-window Hexagon LES (phys_ram_mb=%lld avail_mb=%lld reserve_mib=%lld slot_mib=%lld draft_mib=%lld is_video=%d W=%d DSpark K=%d)",
+                    LOG_I("nativeInit: using fixed-window Hexagon LES (phys_ram_mb=%lld avail_mb=%lld reserve_mib=%lld slot_mib=%lld draft_mib=%lld is_video=%d W=%d DSpark K=%d layer_windows=%s)",
                           static_cast<long long>(phys_ram_log_mb),
                           static_cast<long long>(avail_mb), static_cast<long long>(reserve_mib),
                           static_cast<long long>(expert_slot_mib), static_cast<long long>(draft_mib),
-                          is_video ? 1 : 0, profile.window, draft_max);
+                          is_video ? 1 : 0, profile.window, draft_max,
+                          apply_layer_windows ? "nonuniform" : "default");
                 } else {
                     standalone_paging = true;
 

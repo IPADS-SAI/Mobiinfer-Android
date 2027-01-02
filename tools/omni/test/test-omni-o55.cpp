@@ -5717,6 +5717,51 @@ static int test_fixed_window_moe_profile() {
     CHECK(q4_24g.window == 48 && q4_24g.draft_max == 4);
     // Invalid/zero expert_slot_mib stays conservative W=16, K=0.
     CHECK(omni_fixed_window_moe_profile(17600, reserve_iq3_8k, draft_1g, 0, phone_24gb, true).window == 16);
+
+    // Zero-extra-RAM non-uniform per-layer decode window profiles for 40-layer W=48 fixed-window LES.
+    auto check_layer_windows = [](const char * spec, int base_w, int draft_k) {
+        CHECK(spec != nullptr && *spec != '\0');
+        std::vector<int> widths(40, base_w);
+        std::vector<bool> seen(40, false);
+        const char * p = spec;
+        while (*p) {
+            char * end = nullptr;
+            const long layer = std::strtol(p, &end, 10);
+            CHECK(end != p && *end == ':' && layer >= 0 && layer < 40 && !seen[(size_t) layer]);
+            p = end + 1;
+            const long w = std::strtol(p, &end, 10);
+            CHECK(end != p && (*end == ',' || *end == '\0'));
+            widths[(size_t) layer] = (int) w;
+            seen[(size_t) layer] = true;
+            p = (*end == ',') ? (end + 1) : end;
+        }
+        int total = 0;
+        int min_w = widths[0];
+        for (int i = 0; i < 40; ++i) {
+            total += widths[(size_t) i];
+            min_w = std::min(min_w, widths[(size_t) i]);
+            CHECK(widths[(size_t) i] <= 248);
+        }
+        CHECK(total == 40 * base_w);
+        CHECK(min_w >= std::max(16, (draft_k + 1) * 8));
+        for (int i = 0; i < 4; ++i) {
+            CHECK(widths[(size_t) i] > base_w);
+        }
+        return 0;
+    };
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 0, 40, 256, 8), 48, 0) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 2, 40, 256, 8), 48, 2) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 3, 40, 256, 8), 48, 3) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 4, 40, 256, 8), 48, 4) == 0);
+    // Out-of-scope windows, draft depths, or model geometries stay uniform (nullptr).
+    CHECK(omni_fixed_window_layer_windows(16, 0, 40, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(32, 0, 40, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(64, 2, 40, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(48, 5, 40, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(48, -1, 40, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(48, 2, 28, 256, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 128, 8) == nullptr);
+    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 256, 4) == nullptr);
     return 0;
 }
 
