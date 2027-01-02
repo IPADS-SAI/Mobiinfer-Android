@@ -19,6 +19,8 @@
 
 #include "android_env_guard.h"
 #include "ggml-cpp.h"
+#include "llama-context.h"
+#include "llama-cpp.h"
 #include "llama-graph.h"
 #include "llama-model-loader.h"
 #include "llama-model.h"
@@ -27,9 +29,8 @@
 #include "llama-moe-slot.h"
 #include "moe-fixture-common.h"
 #include "omni.h"
-#define OMNI_LLM_POLICY_ONLY
 #include "omni-impl.h"
-#undef OMNI_LLM_POLICY_ONLY
+#include "token2wav/token2wav-impl.h"
 
 #include <nlohmann/json.hpp>
 
@@ -115,7 +116,7 @@ struct ScopedReadOnlyDir {
 // 1. Non-uniform fixed-window layer planner: multi-tier, exhaustive, negative
 // ----------------------------------------------------------------------------
 void test_nonuniform_layer_windows_exhaustive_and_parser_roundtrip() {
-    // Verify exact SM8750 W=48 K<=3 parity with PR #963.
+    // Verify exact SM8750 W=48 K<=3 (kW48Min32) AND K=4 (kW48Min40) parity with PR #963.
     const std::array<int, 40> expected_w48_k2 = {
         104, 104, 104,  88,  64,  64,  56,  48,  48,  48,
          64,  64,  48,  32,  32,  32,  32,  32,  32,  32,
@@ -127,6 +128,19 @@ void test_nonuniform_layer_windows_exhaustive_and_parser_roundtrip() {
         CHECK(ws.size() == 40);
         for (size_t i = 0; i < 40; ++i) {
             CHECK(ws[i] == expected_w48_k2[i]);
+        }
+    }
+    const std::array<int, 40> expected_w48_k4 = {
+        80, 80, 80, 72, 64, 64, 56, 48, 40, 40,
+        64, 64, 48, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 56, 40, 40, 40, 40, 40, 40, 40,
+        40, 40, 40, 48, 48, 40, 40, 40, 40, 48,
+    };
+    {
+        const auto ws = omni_fixed_window_layer_widths(48, 4, 40, 256, 8);
+        CHECK(ws.size() == 40);
+        for (size_t i = 0; i < 40; ++i) {
+            CHECK(ws[i] == expected_w48_k4[i]);
         }
     }
 
@@ -300,8 +314,117 @@ void test_hot_cache_path_resolution_and_env_guard_rollback() {
         CHECK(ro_cache_dir.locked);
         CHECK(omni_resolve_hot_cache_path(
                   ro_llm, ro_omni_dir.dir.string(), ro_cache_dir.dir.string(), is_writable_dir_posix).empty());
+
+        // Scenario 1B: Read-only model + Android shared sidecar view (<cacheDir>/omni-sidecars-<UUID>).
+        // Even though the ephemeral view is writable, hot-expert history MUST skip the view and
+        // land in persistent cache_dir root with a cross-UUID stable filename that survives view deletion.
+        const auto view1 = rw_cache_dir / "omni-sidecars-11111111-2222-3333-4444-555555555555";
+        const auto view2 = rw_cache_dir / "omni-sidecars-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+        std::filesystem::create_directories(view1 / "models", ec);
+        std::filesystem::create_directories(view2 / "models", ec);
+        CHECK(!ec);
+        const std::string ro_experts = (ro_omni_dir.dir / "experts-htp-tiled").string();
+        const std::string res_1b_u1 = omni_resolve_hot_cache_path(
+            ro_llm, view1.string(), rw_cache_dir.string(), ro_experts, ro_llm, is_writable_dir_posix);
+        const std::string res_1b_u2 = omni_resolve_hot_cache_path(
+            ro_llm, view2.string(), rw_cache_dir.string(), ro_experts, ro_llm, is_writable_dir_posix);
+        CHECK(!res_1b_u1.empty() && res_1b_u1 == res_1b_u2);
+        CHECK(res_1b_u1.find("omni-sidecars-") == std::string::npos);
+        CHECK(std::filesystem::path(res_1b_u1).parent_path() == rw_cache_dir);
+        CHECK(write_text(res_1b_u1, "persist-1b\n"));
+        std::filesystem::remove_all(view1, ec);
+        CHECK(!ec && std::filesystem::exists(res_1b_u1));
+
+        // Scenario 1A (symlink isolateLlm=true, writable real model): canonical symlink target
+        // resolves back to the real writable model directory so chat & duplex share history.
+        std::filesystem::create_directories(view1 / "models", ec);
+        const auto real_rw_root = tmp.path / "real_rw_model";
+        const auto real_rw_models = real_rw_root / "models";
+        const auto real_rw_experts = real_rw_root / "experts-htp-tiled";
+        std::filesystem::create_directories(real_rw_models, ec);
+        std::filesystem::create_directories(real_rw_experts, ec);
+        const auto real_rw_gguf = real_rw_models / "minicpm-o55-les-hexagon.gguf";
+        CHECK(write_text(real_rw_gguf.string(), "gguf"));
+        const auto sym_in_view = view1 / "models" / "minicpm-o55-les-hexagon.gguf";
+        std::filesystem::create_symlink(real_rw_gguf, sym_in_view, ec);
+        CHECK(!ec);
+        const std::string canon_sym = std::filesystem::canonical(sym_in_view, ec).string();
+        CHECK(!ec);
+        const std::string res_1a_sym = omni_resolve_hot_cache_path(
+            sym_in_view.string(), view1.string(), rw_cache_dir.string(),
+            real_rw_experts.string(), canon_sym, is_writable_dir_posix);
+        CHECK(res_1a_sym == (real_rw_models / "minicpm-o55-les-hexagon.moe_hot_experts.v1.prewarm").string());
+        CHECK(res_1a_sym.find("omni-sidecars-") == std::string::npos);
+
+        // Scenario 1A (hard link isolateLlm=true, writable real model): even when canonical()
+        // cannot look past a hard link inside the ephemeral view, experts_dir recovers the real
+        // persistent model directory (`<real_root>/models`) and skips the ephemeral view.
+        const auto hard_in_view = view2 / "models" / "minicpm-o55-les-hexagon.gguf";
+        std::filesystem::create_hard_link(real_rw_gguf, hard_in_view, ec);
+        CHECK(!ec);
+        const std::string res_1a_hard_rw = omni_resolve_hot_cache_path(
+            hard_in_view.string(), view2.string(), rw_cache_dir.string(),
+            real_rw_experts.string(), hard_in_view.string(), is_writable_dir_posix);
+        CHECK(res_1a_hard_rw == (real_rw_models / "minicpm-o55-les-hexagon.moe_hot_experts.v1.prewarm").string());
+        CHECK(res_1a_hard_rw.find("omni-sidecars-") == std::string::npos);
+
+        // Scenario 1A (hard link isolateLlm=true, read-only real model): falls back to persistent
+        // cache_dir root using stable experts_dir hash (identical across view1 & view2 UUIDs!).
+        const auto real_ro_root = tmp.path / "real_ro_model";
+        const auto real_ro_models = real_ro_root / "models";
+        const auto real_ro_experts = real_ro_root / "experts-htp-tiled";
+        std::filesystem::create_directories(real_ro_models, ec);
+        std::filesystem::create_directories(real_ro_experts, ec);
+        const auto real_ro_gguf = real_ro_models / "minicpm-o55-les-hexagon.gguf";
+        CHECK(write_text(real_ro_gguf.string(), "gguf"));
+        const auto hard_ro_v1 = view1 / "models" / "minicpm-o55-ro.gguf";
+        const auto hard_ro_v2 = view2 / "models" / "minicpm-o55-ro.gguf";
+        std::filesystem::create_hard_link(real_ro_gguf, hard_ro_v1, ec);
+        std::filesystem::create_hard_link(real_ro_gguf, hard_ro_v2, ec);
+        CHECK(!ec);
+        ScopedReadOnlyDir lock_ro_models(real_ro_models);
+        ScopedReadOnlyDir lock_ro_root(real_ro_root);
+        CHECK(lock_ro_models.locked && lock_ro_root.locked);
+        const std::string res_1a_hard_ro_u1 = omni_resolve_hot_cache_path(
+            hard_ro_v1.string(), view1.string(), rw_cache_dir.string(),
+            real_ro_experts.string(), hard_ro_v1.string(), is_writable_dir_posix);
+        const std::string res_1a_hard_ro_u2 = omni_resolve_hot_cache_path(
+            hard_ro_v2.string(), view2.string(), rw_cache_dir.string(),
+            real_ro_experts.string(), hard_ro_v2.string(), is_writable_dir_posix);
+        CHECK(!res_1a_hard_ro_u1.empty() && res_1a_hard_ro_u1 == res_1a_hard_ro_u2);
+        CHECK(res_1a_hard_ro_u1.find("omni-sidecars-") == std::string::npos);
+        CHECK(std::filesystem::path(res_1a_hard_ro_u1).parent_path() == rw_cache_dir);
+        CHECK(write_text(res_1a_hard_ro_u1, "persist-1a-ro\n"));
+        std::filesystem::remove_all(view1, ec);
+        std::filesystem::remove_all(view2, ec);
+        CHECK(std::filesystem::exists(res_1a_hard_ro_u1));
+
+        // Symlinked Android cache_dir alias (/data/data/... vs /data/user/0/...) still excludes
+        // omni-sidecars-<UUID> views via path component check.
+        const std::string alias_res = omni_resolve_hot_cache_path(
+            "/data/user/0/com.mobiinfer.demo/cache/omni-sidecars-99999999-aaaa/minicpm-o55.gguf",
+            "/data/user/0/com.mobiinfer.demo/cache/omni-sidecars-99999999-aaaa",
+            "/data/data/com.mobiinfer.demo/cache",
+            "/ro/storage/minicpm-o55/experts-htp-tiled",
+            "",
+            [](const std::string & d) { return d.find("/data/") == 0; });
+        CHECK(alias_res.find("omni-sidecars-") == std::string::npos);
+        CHECK(alias_res.rfind("/data/data/com.mobiinfer.demo/cache/minicpm-o55.", 0) == 0);
     }
 #endif
+
+    // Verify empty-string env handling matches MoeRuntime (Nit #1):
+    // PIN="" and FILL_EMPTY="" are treated as unset (!android_env_is_nonempty -> defaults apply),
+    // while HOT_CACHE_PATH="" stays explicitly set (android_env_is_set -> user opt-out preserved).
+    {
+        mobiinfer::ScopedEnvGuard guard;
+        CHECK(guard.set("LLAMA_MOE_PREWARM_PIN", ""));
+        CHECK(guard.set("LLAMA_MOE_PREWARM_FILL_EMPTY", ""));
+        CHECK(guard.set("LLAMA_MOE_HOT_CACHE_PATH", ""));
+        CHECK(!mobiinfer::android_env_is_nonempty("LLAMA_MOE_PREWARM_PIN"));
+        CHECK(!mobiinfer::android_env_is_nonempty("LLAMA_MOE_PREWARM_FILL_EMPTY"));
+        CHECK(mobiinfer::android_env_is_set("LLAMA_MOE_HOT_CACHE_PATH"));
+    }
 
     // Verify ScopedEnvGuard leaves zero sticky env residue on transactional failure unwind.
     const std::string prev_fill = mobiinfer::android_env_get_string("LLAMA_MOE_PREWARM_FILL_EMPTY");
@@ -362,8 +485,33 @@ struct synthetic_moe : llama_model_base {
         mtp.ffn_down_exps = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS, "weight", TRUNK), { F, D, hparams.n_expert }, 0);
     }
 
-    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override {
-        return nullptr;
+    struct graph : llm_graph_context {
+        graph(const synthetic_moe & m, const llm_graph_params & p) : llm_graph_context(p) {
+            auto * x = build_inp_embd(m.tok_embd);
+            for (int i = 0; i < TRUNK; ++i) {
+                const auto & l = m.layers[i];
+                auto * logits = build_expert_lookahead(m, x, i, TRUNK, l.ffn_gate_inp);
+                const bool use_dec_window = use_moe_decode_window(x);
+                const auto w = moe_routed_views(m, i, use_dec_window);
+                auto * out = build_moe_ffn(
+                    x, l.ffn_gate_inp, w.up, w.gate, w.down, nullptr,
+                    n_expert, n_expert_used, LLM_FFN_SILU, true, 1.0f,
+                    LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX, i, logits, w.gate_up);
+                auto * gate   = ggml_sigmoid(ctx0, build_lora_mm(l.ffn_gate_inp_shexp, x));
+                auto * shared = ggml_mul(ctx0, build_lora_mm(l.ffn_up_shexp, x), gate);
+                x = ggml_add(ctx0, x, ggml_add(ctx0, out, shared));
+            }
+            if (auto * ids = build_inp_out_ids()) {
+                x = ggml_get_rows(ctx0, x, ids);
+            }
+            res->t_embd = x;
+            res->t_logits = build_lora_mm(m.output, x);
+            ggml_build_forward_expand(gf, res->t_logits);
+        }
+    };
+
+    std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & p) const override {
+        return std::make_unique<graph>(*this, p);
     }
 };
 
@@ -526,15 +674,22 @@ void test_runtime_corrupted_readonly_and_nonuniform_windows() {
         CHECK(rt.layer_cached_experts(2) == 8);
     }
 
-    // B. Corrupted & truncated prewarm file -> fail-closed fallback to sequential fill,
-    //    then atomic recovery overwrite on save -> warm restart hits learned experts with 0 misses!
+    // B. Corrupted, truncated, and partially corrupted prewarm files -> atomic whole-file rejection
+    //    (layer 0 valid high IDs 30/31 MUST NOT leak in when layer 1 is invalid!), then atomic
+    //    recovery overwrite on save -> warm restart hits learned experts with 0 misses!
     const std::string hc_path = tmp.file("minicpm-o55-fixture.moe_hot_experts.v1.prewarm");
     for (const std::string & bad_payload : {
              std::string("CORRUPT_HEADER\n0 1 2\n"),
              std::string("# mobiinfer-moe-hot v1 n_layer=4 n_expert=32\n0 1\n2 3\n"), // truncated
-             std::string("# mobiinfer-moe-hot v1 n_layer=4 n_expert=32\n0 999\n-\n-\n-\n"), // OOB id
+             std::string("# mobiinfer-moe-hot v1 n_layer=4 n_expert=32\n30 31\n0 999\n-\n-\n"), // partial corrupt: L0 valid, L1 OOB
          }) {
         CHECK(write_text(hc_path, bad_payload));
+        {
+            std::vector<std::vector<int32_t>> probe_loaded;
+            std::string probe_err;
+            CHECK(!llama_moe::load_hot_cache_file(hc_path, TRUNK + 1, E, probe_loaded, probe_err));
+            CHECK(!probe_err.empty());
+        }
         mobiinfer::ScopedEnvGuard env;
         env.set("LLAMA_MOE_DECODE_WINDOW", "12");
         env.unset("LLAMA_MOE_LAYER_WINDOWS");
@@ -551,10 +706,14 @@ void test_runtime_corrupted_readonly_and_nonuniform_windows() {
         auto model = load_fixture_model(gguf_path, tmp.path.string());
         {
             llama_moe_slot_runtime rt(*model);
-            // Corrupted file ignored -> sequential fill loaded 0..11 cleanly.
+            // Corrupted file atomically rejected -> sequential fill loaded 0..11 cleanly,
+            // so high expert IDs {28,29,30,31} MUST NOT be resident (miss increases on L0!).
             for (int il = 0; il < TRUNK; ++il) {
                 CHECK(rt.layer_cached_experts(il) == 12);
             }
+            const int64_t miss_before_probe = rt.counters_snapshot().miss;
+            run_decode_step(rt, 0, { { 28, 29, 30, 31 }, { 28, 29, 30, 31 }, { 28, 29, 30, 31 } });
+            CHECK(rt.counters_snapshot().miss >= miss_before_probe + 3 * K);
             for (int step = 0; step < 20; ++step) {
                 const std::vector<int32_t> batch = (step & 1)
                     ? std::vector<int32_t>{ 28, 29, 30, 31 }
@@ -624,6 +783,146 @@ void test_runtime_corrupted_readonly_and_nonuniform_windows() {
 #endif
 }
 
+// ----------------------------------------------------------------------------
+// 4. Real omni_context lifecycle hooks (omni_prepare_for_reuse & borrowed omni_free)
+//    end-to-end with real llama_context + moe_slots + llama_decode().
+//    Removing either llama_moe_save_hot_cache() hook in tools/omni/omni.cpp MUST fail!
+// ----------------------------------------------------------------------------
+void decode_single_tokens(llama_context * ctx, int n_tokens, int32_t & pos) {
+    for (int i = 0; i < n_tokens; ++i) {
+        llama_batch batch = llama_batch_init(1, 0, 1);
+        batch.n_tokens = 1;
+        batch.token[0] = (pos + i) % V;
+        batch.pos[0] = pos++;
+        batch.n_seq_id[0] = 1;
+        batch.seq_id[0][0] = 0;
+        batch.logits[0] = 1;
+        const int rc = llama_decode(ctx, batch);
+        llama_batch_free(batch);
+        CHECK(rc == 0);
+    }
+}
+
+void test_omni_lifecycle_hooks_persist_hot_cache() {
+    TempDir tmp("omni-lifecycle-hc");
+    const std::string gguf_path = build_external_moe_fixture(tmp);
+
+    auto make_llama_ctx = [&](const std::string & hc_path) {
+        mobiinfer::ScopedEnvGuard env;
+        env.set("LLAMA_MOE_DECODE_WINDOW", "12");
+        env.unset("LLAMA_MOE_LAYER_WINDOWS");
+        env.set("LLAMA_MOE_DYNAMIC_WINDOW", "1");
+        env.set("LLAMA_MOE_PHASE_REUSE", "0");
+        env.set("LLAMA_MOE_CHUNK_PAGING", "0");
+        env.set("LLAMA_MOE_O_DIRECT", "0");
+        env.set("LLAMA_MOE_EXPERT_READY", "1");
+        env.set("LLAMA_MOE_LOOKAHEAD_PREFETCH", "0");
+        env.set("LLAMA_MOE_PREWARM_PIN", "0");
+        env.set("LLAMA_MOE_PREWARM_FILL_EMPTY", "1");
+        env.set("LLAMA_MOE_HOT_CACHE_PATH", hc_path);
+
+        auto model = load_fixture_model(gguf_path, tmp.path.string());
+        auto cp = llama_context_default_params();
+        cp.n_ctx = 64;
+        cp.n_batch = 16;
+        cp.n_ubatch = 16;
+        cp.n_threads = 1;
+        cp.n_threads_batch = 1;
+        cp.offload_kqv = false;
+        cp.op_offload = false;
+        llama_context_ptr ctx(llama_init_from_model(model.get(), cp));
+        require(ctx != nullptr, "llama_init_from_model failed in lifecycle hook test");
+        return std::make_pair(std::move(model), std::move(ctx));
+    };
+
+    // 4A. Short session (< 16 tokens) via omni_prepare_for_reuse MUST NOT clobber an
+    //     existing valid persisted hot-expert file.
+    {
+        const std::string hc_seed = tmp.file("reuse_short_seed.v1.prewarm");
+        const std::string seed_body =
+            "# mobiinfer-moe-hot v1 n_layer=4 n_expert=32\n"
+            "30 31\n"
+            "30 31\n"
+            "30 31\n"
+            "-\n";
+        CHECK(write_text(hc_seed, seed_body));
+        auto [model, ctx_llama] = make_llama_ctx(hc_seed);
+        int32_t pos = 0;
+        decode_single_tokens(ctx_llama.get(), 5, pos); // < 16 tokens
+
+        omni_context ctx_omni{};
+        ctx_omni.ctx_llama = ctx_llama.get();
+        ctx_omni.owns_model = false;
+        omni_prepare_for_reuse(&ctx_omni);
+
+        std::ifstream ifs(hc_seed);
+        const std::string after((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        CHECK(after == seed_body);
+    }
+
+    // 4B. Full session (>= 16 tokens) via omni_prepare_for_reuse MUST flush newly learned
+    //     hot experts to disk immediately (bypassing the 256-token periodic cadence) while
+    //     ctx_llama remains alive for reuse!
+    {
+        const std::string hc_reuse = tmp.file("reuse_flush.v1.prewarm");
+        auto [model, ctx_llama] = make_llama_ctx(hc_reuse);
+        int32_t pos = 0;
+        decode_single_tokens(ctx_llama.get(), 20, pos);
+        // Remove any initial auto-save and advance a few more tokens (< 256 periodic cadence)
+        // so the file is guaranteed absent until omni_prepare_for_reuse forces a flush.
+        std::error_code rm_ec;
+        std::filesystem::remove(hc_reuse, rm_ec);
+        decode_single_tokens(ctx_llama.get(), 4, pos);
+        CHECK(!std::filesystem::exists(hc_reuse));
+
+        omni_context ctx_omni{};
+        ctx_omni.ctx_llama = ctx_llama.get();
+        ctx_omni.owns_model = false;
+        omni_prepare_for_reuse(&ctx_omni);
+
+        CHECK(std::filesystem::exists(hc_reuse));
+        std::vector<std::vector<int32_t>> loaded;
+        std::string err;
+        CHECK(llama_moe::load_hot_cache_file(hc_reuse, TRUNK + 1, E, loaded, err));
+        CHECK(loaded.size() == TRUNK + 1);
+        for (int il = 0; il < TRUNK; ++il) {
+            CHECK(!loaded[(size_t) il].empty());
+        }
+    }
+
+    // 4C. Borrowed teardown via omni_free(owns_model=false) MUST flush newly learned hot
+    //     experts to disk AND MUST NOT free the borrowed ctx_llama!
+    {
+        const std::string hc_borrowed = tmp.file("borrowed_free_flush.v1.prewarm");
+        auto [model, ctx_llama] = make_llama_ctx(hc_borrowed);
+        const uint32_t expected_n_ctx = llama_n_ctx(ctx_llama.get());
+        CHECK(expected_n_ctx >= 64);
+        int32_t pos = 0;
+        decode_single_tokens(ctx_llama.get(), 20, pos);
+        std::error_code rm_ec;
+        std::filesystem::remove(hc_borrowed, rm_ec);
+        decode_single_tokens(ctx_llama.get(), 4, pos);
+        CHECK(!std::filesystem::exists(hc_borrowed));
+
+        auto * ctx_omni = new omni_context{};
+        ctx_omni->ctx_llama = ctx_llama.get();
+        ctx_omni->owns_model = false;
+        omni_free(ctx_omni); // deletes ctx_omni only; flushes hot cache; preserves ctx_llama
+
+        CHECK(std::filesystem::exists(hc_borrowed));
+        std::vector<std::vector<int32_t>> loaded;
+        std::string err;
+        CHECK(llama_moe::load_hot_cache_file(hc_borrowed, TRUNK + 1, E, loaded, err));
+        CHECK(loaded.size() == TRUNK + 1);
+        for (int il = 0; il < TRUNK; ++il) {
+            CHECK(!loaded[(size_t) il].empty());
+        }
+        // Borrowed ctx_llama must remain valid and decodable after omni_free().
+        CHECK(llama_n_ctx(ctx_llama.get()) == expected_n_ctx);
+        decode_single_tokens(ctx_llama.get(), 1, pos);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -631,6 +930,7 @@ int main() {
     test_nonuniform_layer_windows_exhaustive_and_parser_roundtrip();
     test_hot_cache_path_resolution_and_env_guard_rollback();
     test_runtime_corrupted_readonly_and_nonuniform_windows();
+    test_omni_lifecycle_hooks_persist_hot_cache();
     llama_backend_free();
 
     if (g_failures == 0) {

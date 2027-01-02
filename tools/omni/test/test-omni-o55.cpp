@@ -6586,6 +6586,31 @@ static int test_fixed_window_moe_profile() {
                   "/ro/models/minicpm-o55-les-hexagon.gguf", "/data/omni/", "/data/cache/",
                   only_dir("/data/omni")) ==
               "/data/omni/minicpm-o55-les-hexagon.moe_hot_experts.v1.prewarm");
+        // Ephemeral omni-sidecars-<UUID> view must never receive persisted hot history.
+        auto writable_view_and_cache = [](const std::string & dir) {
+            return dir == "/data/cache" || dir.find("/data/cache/omni-sidecars-") == 0;
+        };
+        const std::string ephem_u1 = omni_resolve_hot_cache_path(
+            "/ro/models/minicpm-o55-les-hexagon.gguf",
+            "/data/cache/omni-sidecars-11111111-2222-3333-4444-555555555555",
+            "/data/cache",
+            "/ro/experts-htp-tiled",
+            "/ro/models/minicpm-o55-les-hexagon.gguf",
+            writable_view_and_cache);
+        const std::string ephem_u2 = omni_resolve_hot_cache_path(
+            "/ro/models/minicpm-o55-les-hexagon.gguf",
+            "/data/cache/omni-sidecars-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+            "/data/cache",
+            "/ro/experts-htp-tiled",
+            "/ro/models/minicpm-o55-les-hexagon.gguf",
+            writable_view_and_cache);
+        CHECK(!ephem_u1.empty() && ephem_u1 == ephem_u2);
+        CHECK(ephem_u1.find("omni-sidecars-") == std::string::npos);
+        CHECK(ephem_u1.rfind("/data/cache/minicpm-o55-les-hexagon.", 0) == 0);
+        // W=48, K=4 preserves exact #963 kW48Min40 (+200 slots across L0-L6/L10-L11/L22).
+        const auto w48_k4 = omni_fixed_window_layer_widths(48, 4, 40, 256, 8);
+        CHECK(w48_k4.size() == 40 && w48_k4[0] == 80 && w48_k4[3] == 72 &&
+              w48_k4[4] == 64 && w48_k4[6] == 56 && w48_k4[8] == 40 && w48_k4[22] == 56);
         const std::string c1 = omni_resolve_hot_cache_path(
             "/ro/v1/minicpm-o55-les-hexagon.gguf", "/ro/omni", "/data/cache/",
             only_dir("/data/cache"));

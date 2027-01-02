@@ -207,6 +207,17 @@ inline std::vector<int> omni_fixed_window_layer_widths(
         return {};
     }
 
+    // Preserve the SM8750-verified W=48, K=4 profile (kW48Min40: +200 slots across
+    // L0-L6/L10-L11/L22 funded by trimming 25 concentrated layers by -8 to 40).
+    if (window == 48 && draft_max == 4) {
+        return {
+            80, 80, 80, 72, 64, 64, 56, 48, 40, 40,
+            64, 64, 48, 40, 40, 40, 40, 40, 40, 40,
+            40, 40, 56, 40, 40, 40, 40, 40, 40, 40,
+            40, 40, 40, 48, 48, 40, 40, 40, 40, 48,
+        };
+    }
+
     // Calibrated zero-sum per-layer reference deltas (at W=48, K<=3):
     //   L0-L2: +56, L3: +40, L4/L5/L10/L11: +16, L6/L22: +8 (+288 total);
     //   12 neutral layers: 0; 18 concentrated cold layers: -16 (-288 total).
@@ -391,20 +402,36 @@ inline std::string omni_fixed_window_layer_windows(
 // Resolve persistent per-layer hot-expert history file path for standalone Omni
 // MoE sessions, matching MoeRuntime's `<stem>.moe_hot_experts.v1.prewarm`
 // naming in the model's directory so chat and duplex share warm history when
-// writable, and falling back to model_dir then cache_dir (disambiguated by a
-// parent-path FNV-1a tag) when llm_path resides in a read-only directory.
-// Returns empty string when no writable directory is available.
+// writable, and falling back to persistent model_dir / experts parent then
+// persistent cache_dir (disambiguated by a cross-session stable FNV-1a tag)
+// when llm_path resides in a read-only directory.
+//
+// Ephemeral session sidecar views (Android `<cacheDir>/omni-sidecars-<UUID>`
+// or any strict subdirectory under `cache_dir`) are strictly excluded so hot
+// history is never written into a view deleted on session close, and random
+// UUID view paths are never hashed into the cache filename.
+// Returns empty string when no persistent writable directory is available.
 template <typename IsWritableDirFn>
 inline std::string omni_resolve_hot_cache_path(
         const std::string & llm_path,
         const std::string & model_dir,
         const std::string & cache_dir,
+        const std::string & experts_dir,
+        const std::string & canonical_llm_path,
         IsWritableDirFn is_writable_dir) {
     auto trim_trailing_seps = [](std::string dir) {
         while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) {
             dir.pop_back();
         }
         return dir;
+    };
+    auto parent_of = [&](const std::string & path) {
+        const std::string norm = trim_trailing_seps(path);
+        const size_t slash = norm.find_last_of("/\\");
+        if (slash == std::string::npos) {
+            return std::string();
+        }
+        return slash == 0 ? std::string("/") : trim_trailing_seps(norm.substr(0, slash));
     };
     auto join_dir_file = [](const std::string & dir, const std::string & file) {
         if (dir.empty()) {
@@ -415,11 +442,53 @@ inline std::string omni_resolve_hot_cache_path(
         }
         return dir + "/" + file;
     };
+    auto has_ephemeral_sidecar_component = [](const std::string & path) {
+        constexpr const char * kViewPrefix = "omni-sidecars-";
+        constexpr size_t kViewPrefixLen = 14;
+        size_t pos = 0;
+        while (pos < path.size()) {
+            while (pos < path.size() && (path[pos] == '/' || path[pos] == '\\')) {
+                ++pos;
+            }
+            if (pos >= path.size()) {
+                break;
+            }
+            size_t end = path.find_first_of("/\\", pos);
+            if (end == std::string::npos) {
+                end = path.size();
+            }
+            if (end - pos >= kViewPrefixLen &&
+                path.compare(pos, kViewPrefixLen, kViewPrefix) == 0) {
+                return true;
+            }
+            pos = end;
+        }
+        return false;
+    };
 
-    std::string norm_llm = llm_path;
-    while (norm_llm.size() > 1 && (norm_llm.back() == '/' || norm_llm.back() == '\\')) {
-        norm_llm.pop_back();
-    }
+    const std::string norm_cache_dir = trim_trailing_seps(cache_dir);
+    auto is_ephemeral_view_dir = [&](const std::string & dir) {
+        if (dir.empty()) {
+            return false;
+        }
+        const std::string norm = trim_trailing_seps(dir);
+        if (has_ephemeral_sidecar_component(norm)) {
+            return true;
+        }
+        // Any strict subdirectory under cache_dir is treated as transient session storage;
+        // persistent cache fallback always lands directly in norm_cache_dir itself.
+        if (!norm_cache_dir.empty() && norm.size() > norm_cache_dir.size() &&
+            norm.compare(0, norm_cache_dir.size(), norm_cache_dir) == 0) {
+            const char sep = (norm_cache_dir.back() == '/' || norm_cache_dir.back() == '\\')
+                ? '/' : norm[norm_cache_dir.size()];
+            if (sep == '/' || sep == '\\') {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const std::string norm_llm = trim_trailing_seps(llm_path);
     const size_t slash = norm_llm.find_last_of("/\\");
     const std::string llm_parent = (slash == std::string::npos)
         ? std::string()
@@ -439,21 +508,76 @@ inline std::string omni_resolve_hot_cache_path(
         ? (stem + ".moe_hot_experts.v1.prewarm")
         : std::string("moe_hot_experts.v1.prewarm");
 
-    if (!llm_parent.empty() && is_writable_dir(llm_parent)) {
-        return join_dir_file(llm_parent, hc_filename);
-    }
-
     const std::string norm_model_dir = trim_trailing_seps(model_dir);
-    if (!norm_model_dir.empty() && norm_model_dir != llm_parent && is_writable_dir(norm_model_dir)) {
-        return join_dir_file(norm_model_dir, hc_filename);
+    const std::string norm_experts_dir = trim_trailing_seps(experts_dir);
+    const std::string canon_llm_parent = parent_of(canonical_llm_path);
+
+    // Prefer the canonical (symlink-resolved) LLM parent when available and persistent,
+    // otherwise the literal LLM parent if it is not inside an ephemeral sidecar view.
+    std::string persistent_llm_parent;
+    if (!canon_llm_parent.empty() && !is_ephemeral_view_dir(canon_llm_parent)) {
+        persistent_llm_parent = canon_llm_parent;
+    } else if (!llm_parent.empty() && !is_ephemeral_view_dir(llm_parent)) {
+        persistent_llm_parent = llm_parent;
     }
 
-    const std::string norm_cache_dir = trim_trailing_seps(cache_dir);
-    if (!norm_cache_dir.empty() && norm_cache_dir != llm_parent &&
-        norm_cache_dir != norm_model_dir && is_writable_dir(norm_cache_dir)) {
-        if (!llm_parent.empty()) {
+    const std::string persistent_model_dir =
+        (!norm_model_dir.empty() && !is_ephemeral_view_dir(norm_model_dir))
+            ? norm_model_dir : std::string();
+    const std::string persistent_experts_dir =
+        (!norm_experts_dir.empty() && !is_ephemeral_view_dir(norm_experts_dir))
+            ? norm_experts_dir : std::string();
+    const std::string persistent_experts_parent = !persistent_experts_dir.empty()
+        ? parent_of(persistent_experts_dir) : std::string();
+
+    // Build ordered deduplicated persistent model-side candidates.
+    std::vector<std::string> candidates;
+    auto push_candidate = [&](const std::string & dir) {
+        if (dir.empty() || is_ephemeral_view_dir(dir)) {
+            return;
+        }
+        if (std::find(candidates.begin(), candidates.end(), dir) == candidates.end()) {
+            candidates.push_back(dir);
+        }
+    };
+
+    push_candidate(persistent_llm_parent);
+
+    // When isolateLlm hard-linked llm_path into an ephemeral view (so canonical resolution
+    // remains inside the view), recover the real model directory from persistent experts_dir
+    // (preserving any relative subdir such as `models/` inside the view).
+    if (persistent_llm_parent.empty() && !persistent_experts_parent.empty() &&
+        !is_ephemeral_view_dir(persistent_experts_parent)) {
+        if (!norm_model_dir.empty() && llm_parent.size() > norm_model_dir.size() &&
+            llm_parent.compare(0, norm_model_dir.size(), norm_model_dir) == 0 &&
+            (llm_parent[norm_model_dir.size()] == '/' || llm_parent[norm_model_dir.size()] == '\\')) {
+            const std::string rel_subdir = llm_parent.substr(norm_model_dir.size() + 1);
+            if (!rel_subdir.empty() && !has_ephemeral_sidecar_component(rel_subdir)) {
+                push_candidate(join_dir_file(persistent_experts_parent, rel_subdir));
+            }
+        }
+        push_candidate(persistent_experts_parent);
+    }
+
+    push_candidate(persistent_model_dir);
+    push_candidate(persistent_experts_parent);
+
+    for (const std::string & dir : candidates) {
+        if (is_writable_dir(dir)) {
+            return join_dir_file(dir, hc_filename);
+        }
+    }
+
+    // Persistent cache_dir root fallback (never an ephemeral sidecar view).
+    if (!norm_cache_dir.empty() && !has_ephemeral_sidecar_component(norm_cache_dir) &&
+        is_writable_dir(norm_cache_dir)) {
+        // Hash only cross-session stable non-ephemeral identity (never a UUID sidecar view).
+        const std::string & stable_identity = !persistent_llm_parent.empty()
+            ? persistent_llm_parent
+            : (!persistent_experts_dir.empty() ? persistent_experts_dir : persistent_model_dir);
+        if (!stable_identity.empty()) {
             uint32_t hash = 2166136261u;
-            for (unsigned char ch : llm_parent) {
+            for (unsigned char ch : stable_identity) {
                 hash ^= static_cast<uint32_t>(ch);
                 hash *= 16777619u;
             }
@@ -471,6 +595,16 @@ inline std::string omni_resolve_hot_cache_path(
         return join_dir_file(norm_cache_dir, hc_filename);
     }
     return {};
+}
+
+template <typename IsWritableDirFn>
+inline std::string omni_resolve_hot_cache_path(
+        const std::string & llm_path,
+        const std::string & model_dir,
+        const std::string & cache_dir,
+        IsWritableDirFn is_writable_dir) {
+    return omni_resolve_hot_cache_path(
+        llm_path, model_dir, cache_dir, std::string(), std::string(), is_writable_dir);
 }
 
 struct OmniPrefillBatchProfile {

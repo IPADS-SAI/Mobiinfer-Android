@@ -268,6 +268,34 @@ static bool isWritableDirectory(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
+static std::string resolveCanonicalFilePath(const std::string & path) {
+    if (path.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto canon = std::filesystem::canonical(path, ec);
+    if (!ec && !canon.empty()) {
+        return canon.string();
+    }
+    // Mirror appendResolvedParentDirs: follow symlink hops directly so restricted
+    // Android parent directories (e.g. mode 0771) never block target resolution.
+    std::filesystem::path cur(path);
+    bool followed = false;
+    for (int hop = 0; hop < 8; ++hop) {
+        std::error_code sym_ec;
+        if (!std::filesystem::is_symlink(cur, sym_ec) || sym_ec) {
+            break;
+        }
+        const auto target = std::filesystem::read_symlink(cur, sym_ec);
+        if (sym_ec || target.empty()) {
+            break;
+        }
+        cur = target.is_absolute() ? target : (cur.parent_path() / target).lexically_normal();
+        followed = true;
+    }
+    return followed ? cur.string() : std::string();
+}
+
 static std::string discoverOmniDraftGguf(
         const std::string & llm_path, const std::string & model_dir, bool isolate_search) {
     std::vector<std::string> search_dirs;
@@ -764,13 +792,13 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 // Align standalone Omni with chat MoeRuntime: synchronously pre-fill empty
                 // decode window slots at load (static -> persisted hot-expert history ->
                 // sequential, PIN=0 evictable) and persist per-layer hot-expert history.
-                if (!mobiinfer::android_env_is_set("LLAMA_MOE_PREWARM_PIN") &&
+                if (!mobiinfer::android_env_is_nonempty("LLAMA_MOE_PREWARM_PIN") &&
                     !set_moe_env("LLAMA_MOE_PREWARM_PIN", "0")) {
                     return 0L;
                 }
                 mobiinfer::android_apply_prop_override(
                     handle->env_guard, mobiinfer::prop_keys::kPrewarmPin, "LLAMA_MOE_PREWARM_PIN");
-                if (!mobiinfer::android_env_is_set("LLAMA_MOE_PREWARM_FILL_EMPTY") &&
+                if (!mobiinfer::android_env_is_nonempty("LLAMA_MOE_PREWARM_FILL_EMPTY") &&
                     !set_moe_env("LLAMA_MOE_PREWARM_FILL_EMPTY", "1")) {
                     return 0L;
                 }
@@ -778,7 +806,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     handle->env_guard, mobiinfer::prop_keys::kPrewarmFillEmpty, "LLAMA_MOE_PREWARM_FILL_EMPTY");
                 if (!mobiinfer::android_env_is_set("LLAMA_MOE_HOT_CACHE_PATH")) {
                     const std::string hot_cache_path = omni_resolve_hot_cache_path(
-                        llm_path, model_dir, cache_dir, isWritableDirectory);
+                        llm_path, model_dir, cache_dir, experts_dir,
+                        resolveCanonicalFilePath(llm_path), isWritableDirectory);
                     if (!hot_cache_path.empty() && !set_moe_env("LLAMA_MOE_HOT_CACHE_PATH", hot_cache_path)) {
                         return 0L;
                     }
