@@ -204,6 +204,7 @@ add_library(moss-tts-runtime STATIC
 set_target_properties     (moss-tts-runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_link_libraries     (moss-tts-runtime PUBLIC moss-audio-codec llama ggml)
 target_include_directories(moss-tts-runtime PUBLIC moss_tts)
+target_include_directories(moss-tts-runtime PRIVATE ../..)
 target_compile_features   (moss-tts-runtime PRIVATE cxx_std_17)
 
 set(TARGET_MOSS_TTS_CLI llama-moss-tts-cli)

@@ -1629,6 +1629,15 @@ bool test_qwen3_skip_lm_head_and_standard_parity() {
             CHECK(compute_metrics(ref_crop, got_crop).max_abs_diff < 1e-3,
                   "cropped masked embeddings mismatch after set_embeddings toggle");
 
+            // Backend sampler offload must be declined cleanly when Qwen3 has no output.weight (no t_logits abort).
+            llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+            llama_sampler_chain_add(chain, llama_sampler_init_greedy());
+            CHECK(!llama_set_sampler(ctx, 0, chain),
+                  "backend sampler must be rejected on skip-lm_head Qwen3 without output.weight");
+            llama_memory_clear(llama_get_memory(ctx), true);
+            CHECK(llama_decode(ctx, b_crop) == 0, "decode failed after declined llama_set_sampler");
+            llama_sampler_free(chain);
+
             llama_batch_free(b1);
             llama_batch_free(b1_next);
             llama_batch_free(b3);
@@ -2416,7 +2425,28 @@ bool test_adversarial_fail_closed_and_transactions() {
         CHECK(local.step_initial(hg.data(), tl, a0, nullptr, &err), err);
         CHECK(!local.step_channel(1, static_cast<int32_t>(m.audio_vocab), a1, nullptr, &err),
               "out-of-range prev_audio_code must fail closed");
+        // Huge n_tokens with non-zero kv_len must fail closed without signed integer overflow (UBSan).
+        CHECK(!local.forward_hidden(hg.data(), std::numeric_limits<int64_t>::max(), true, st_out, &err),
+              "INT64_MAX n_tokens with active KV must fail closed without signed overflow");
         CHECK(local.step_channel(1, 0, a1, nullptr, &err), "valid step_channel after rejected OOB code failed: " + err);
+
+        // Explicit external CPU backend should run cleanly without forcing ggml_backend_sched.
+        {
+            ggml_backend_t ext_cpu = ggml_backend_cpu_init();
+            CHECK(ext_cpu != nullptr, "ggml_backend_cpu_init failed");
+            ggml_backend_cpu_set_n_threads(ext_cpu, 2);
+            MossLocalDepth       cpu_ld;
+            MossLocalDepthParams cp{};
+            cp.n_threads = 2;
+            cp.backend   = ext_cpu;
+            cp.kv_type   = GGML_TYPE_F16;
+            const bool loaded_ok = cpu_ld.load(good, cp, &err);
+            const bool step_ok   = loaded_ok && cpu_ld.step_initial(hg.data(), tl, a0, nullptr, &err);
+            cpu_ld.unload();
+            ggml_backend_free(ext_cpu);
+            CHECK(loaded_ok, "load MossLocalDepth on explicit CPU backend failed: " + err);
+            CHECK(step_ok, "step_initial on explicit CPU backend failed: " + err);
+        }
 
         // Deep 12-layer Nano-style stack on MockAccelBackend (tests dynamic ggml_backend_sched sizing)
         SynMossTtsModel deep = build_syn_moss_model(509, /*d=*/64, /*g_h=*/4, /*g_kv=*/2, /*l_layers=*/12,

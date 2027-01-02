@@ -29,6 +29,10 @@ constexpr uint32_t kMaxContextTokens      = 1u << 20;
 constexpr uint32_t kMaxChannels           = 8;
 constexpr size_t   kFileReadChunkBytes    = 4u * 1024u * 1024u;
 
+size_t compute_block_graph_capacity(uint32_t num_layers) {
+    return std::max<size_t>(4096u, static_cast<size_t>(num_layers) * 96u + 256u);
+}
+
 bool set_err(std::string * err, const std::string & msg) {
     if (err != nullptr) {
         *err = msg;
@@ -1273,7 +1277,7 @@ struct MossAudioCodec::Impl {
         const float   attn_scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
 
         // Build per-stage ggml graph (bounded nodes: ~64 per layer).
-        const size_t max_nodes = std::max<size_t>(4096u, static_cast<size_t>(sc.num_layers) * 96u + 256u);
+        const size_t max_nodes = compute_block_graph_capacity(sc.num_layers);
         const size_t ctx_mem =
             ggml_tensor_overhead() * (max_nodes * 2u) + ggml_graph_overhead_custom(max_nodes, false);
 
@@ -2238,16 +2242,24 @@ struct MossAudioCodec::Impl {
             }
         }
 
-        // 5. Load Quantizer directly into CPU F32 host vectors (strictly CPU F32 path)
+        // 5. Load Quantizer directly into CPU F32 host vectors (strictly CPU F32 path).
+        // Always attempt optional projection reads even when dimensions match so
+        // checkpoints with learned square projections are loaded rather than skipped;
+        // mismatched dimensions remain strictly required.
         quantizer         = {};
         quantizer.cfg     = cfg.quantizer;
         quantizer.is_rlfq = (cfg.quantizer.type == "rlfq" || cfg.quantizer.type == "random_prefix_rlfq");
         quantizer.vqs.resize(cfg.quantizer.num_quantizers);
 
-        if (need_enc && cfg.quantizer.input_dim != cfg.quantizer.rvq_dim) {
+        if (need_enc) {
+            const bool req_in = (cfg.quantizer.input_dim != cfg.quantizer.rvq_dim);
             if (!read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                       "quantizer.in_proj.weight", 2, cfg.quantizer.input_dim, cfg.quantizer.rvq_dim,
-                                      true, quantizer.in_proj_w, err) ||
+                                      req_in, quantizer.in_proj_w, err)) {
+                clear();
+                return false;
+            }
+            if (!quantizer.in_proj_w.empty() &&
                 !read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                       "quantizer.in_proj.bias", 1, cfg.quantizer.rvq_dim, 1, false,
                                       quantizer.in_proj_b, err)) {
@@ -2255,10 +2267,15 @@ struct MossAudioCodec::Impl {
                 return false;
             }
         }
-        if (need_dec && cfg.quantizer.rvq_dim != cfg.quantizer.output_dim) {
+        if (need_dec) {
+            const bool req_out = (cfg.quantizer.rvq_dim != cfg.quantizer.output_dim);
             if (!read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                       "quantizer.out_proj.weight", 2, cfg.quantizer.rvq_dim, cfg.quantizer.output_dim,
-                                      true, quantizer.out_proj_w, err) ||
+                                      req_out, quantizer.out_proj_w, err)) {
+                clear();
+                return false;
+            }
+            if (!quantizer.out_proj_w.empty() &&
                 !read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                       "quantizer.out_proj.bias", 1, cfg.quantizer.output_dim, 1, false,
                                       quantizer.out_proj_b, err)) {
@@ -2267,7 +2284,7 @@ struct MossAudioCodec::Impl {
             }
         }
 
-        const bool need_vq_proj = (cfg.quantizer.rvq_dim != cfg.quantizer.codebook_dim);
+        const bool req_vq_proj = (cfg.quantizer.rvq_dim != cfg.quantizer.codebook_dim);
         for (uint32_t q = 0; q < cfg.quantizer.num_quantizers; ++q) {
             auto &            vq  = quantizer.vqs[q];
             const std::string qpx = "quantizer.vq." + std::to_string(q);
@@ -2278,10 +2295,14 @@ struct MossAudioCodec::Impl {
                 clear();
                 return false;
             }
-            if (need_enc && need_vq_proj) {
+            if (need_enc) {
                 if (!read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                           qpx + ".in_proj.weight", 2, cfg.quantizer.rvq_dim, cfg.quantizer.codebook_dim,
-                                          true, vq.in_proj_w, err) ||
+                                          req_vq_proj, vq.in_proj_w, err)) {
+                    clear();
+                    return false;
+                }
+                if (!vq.in_proj_w.empty() &&
                     !read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
                                           qpx + ".in_proj.bias", 1, cfg.quantizer.codebook_dim, 1, false, vq.in_proj_b,
                                           err)) {
@@ -2289,16 +2310,18 @@ struct MossAudioCodec::Impl {
                     return false;
                 }
             }
-            if (need_vq_proj) {
-                if (!read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
-                                          qpx + ".out_proj.weight", 2, cfg.quantizer.codebook_dim,
-                                          cfg.quantizer.rvq_dim, true, vq.out_proj_w, err) ||
-                    !read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
-                                          qpx + ".out_proj.bias", 1, cfg.quantizer.rvq_dim, 1, false, vq.out_proj_b,
-                                          err)) {
-                    clear();
-                    return false;
-                }
+            if (!read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
+                                      qpx + ".out_proj.weight", 2, cfg.quantizer.codebook_dim,
+                                      cfg.quantizer.rvq_dim, req_vq_proj, vq.out_proj_w, err)) {
+                clear();
+                return false;
+            }
+            if (!vq.out_proj_w.empty() &&
+                !read_host_f32_tensor(gctx.get(), meta_ctx.get(), fp.get(), data_offset, file_size,
+                                      qpx + ".out_proj.bias", 1, cfg.quantizer.rvq_dim, 1, false, vq.out_proj_b,
+                                      err)) {
+                clear();
+                return false;
             }
 
             // Precompute normalized codebook rows and squared norms once at load time.
@@ -2349,7 +2372,7 @@ struct MossAudioCodec::Impl {
         if (params.backend != nullptr && !ggml_backend_is_cpu(params.backend)) {
             primary_backend  = params.backend;
             use_sched        = true;
-            sched_graph_size = std::max<size_t>(2048u, static_cast<size_t>(max_block_layers) * 96u + 256u);
+            sched_graph_size = compute_block_graph_capacity(max_block_layers);
             ggml_backend_t             backends[2] = { primary_backend, cpu_backend };
             ggml_backend_buffer_type_t bufts[2]    = { ggml_backend_get_default_buffer_type(primary_backend),
                                                        ggml_backend_get_default_buffer_type(cpu_backend) };
