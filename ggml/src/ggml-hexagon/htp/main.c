@@ -2711,7 +2711,7 @@ static void process_opbatch(struct htp_context * ctx, const struct htp_opbatch_r
 #define DSPQUEUE_READ_TIMEOUT_USEC 5000
 #define DSPQUEUE_POLL_TIMEOUT_USEC 100
 #define DSPQUEUE_POLL_COUNT        100
-#if __HVX_ARCH__ >= 85
+#if __HVX_ARCH__ >= 79
 #define DSPQUEUE_HOT_SPIN_USEC     2500
 #else
 #define DSPQUEUE_HOT_SPIN_USEC     500

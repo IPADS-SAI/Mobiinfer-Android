@@ -1075,10 +1075,18 @@ int32_t llama_moe_slot_runtime::impl::resolve_ownership_group() const {
 
 
 
-size_t llama_moe_slot_runtime::impl::group_begin(int32_t g) const { return (size_t) g * (size_t) ownership_group; }
+size_t llama_moe_slot_runtime::impl::group_begin(int32_t g) const {
+    if ((size_t) g < arena_group_ranges.size()) {
+        return arena_group_ranges[(size_t) g].first;
+    }
+    return (size_t) g * (size_t) ownership_group;
+}
 
 
 size_t llama_moe_slot_runtime::impl::group_end(int32_t g) const {
+    if ((size_t) g < arena_group_ranges.size()) {
+        return arena_group_ranges[(size_t) g].second;
+    }
     return std::min(model.layers.size(), group_begin(g) + (size_t) ownership_group);
 }
 
@@ -1340,7 +1348,36 @@ void llama_moe_slot_runtime::impl::build_arenas() {
     window_arenas.clear();
     layer_arena.assign(model.layers.size(), -1);
     window_bytes = 0;
-    n_arena_groups = (int32_t) ((model.layers.size() + (size_t) ownership_group - 1) / (size_t) ownership_group);
+    arena_group_ranges.clear();
+    if (env.ownership_max_mib > 0 && !chunk_paging && fixedva_layers.empty() && !env.k8_view && !model.layers.empty()) {
+        // Greedy size-capped uniform-slab grouping: pack contiguous layers up to
+        // ownership_max_mib (capped by ownership_group if explicitly > 0) so every
+        // 32-bit VMEM arena stays below HTP_VMEM_HUGE_BYTES with zero fragmentation.
+        const size_t max_bytes = (size_t) env.ownership_max_mib * 1024ULL * 1024ULL;
+        const size_t max_layers = (env.ownership_group_present && env.ownership_group > 0)
+                                      ? (size_t) env.ownership_group
+                                      : model.layers.size();
+        size_t il = 0;
+        while (il < model.layers.size()) {
+            const size_t start = il;
+            size_t acc_bytes = 0;
+            while (il < model.layers.size() && (il - start) < max_layers) {
+                const int32_t w = (il < layer_width.size()) ? layer_width[il] : 0;
+                const size_t lbytes = (layers[il].enabled && w > 0)
+                                          ? ((size_t) w * layer_window_bytes_per_slot(il))
+                                          : 0u;
+                if (il > start && acc_bytes + lbytes > max_bytes) {
+                    break;
+                }
+                acc_bytes += lbytes;
+                ++il;
+            }
+            arena_group_ranges.emplace_back(start, il);
+        }
+        n_arena_groups = (int32_t) arena_group_ranges.size();
+    } else {
+        n_arena_groups = (int32_t) ((model.layers.size() + (size_t) ownership_group - 1) / (size_t) ownership_group);
+    }
     window_arenas.clear();
     window_arenas.resize((size_t) n_arena_groups);
     try {

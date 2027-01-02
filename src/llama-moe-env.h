@@ -139,6 +139,7 @@ struct llama_moe_env_config {
     int         matmul_split             = 0;     // LLAMA_MOE_MATMUL_SPLIT
     bool        ownership_group_present  = false; // LLAMA_MOE_OWNERSHIP_GROUP explicitly set
     int32_t     ownership_group          = 0;     // LLAMA_MOE_OWNERSHIP_GROUP (0 = all layers)
+    int32_t     ownership_max_mib        = 0;     // LLAMA_MOE_OWNERSHIP_MAX_MIB (0 = disabled; >0 caps per-arena group size)
     bool        park_window              = true;  // LLAMA_MOE_PARK_WINDOW
     std::string prewarm_path;                     // LLAMA_MOE_PREWARM
     bool        prewarm_pin              = true;  // LLAMA_MOE_PREWARM_PIN
