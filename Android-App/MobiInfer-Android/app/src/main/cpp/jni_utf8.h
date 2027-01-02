@@ -219,6 +219,34 @@ inline bool has_incomplete_utf8_tail(const std::string & s) noexcept {
     return has_incomplete_utf8_tail(s.data(), s.size());
 }
 
+// Moves a trailing incomplete UTF-8 sequence from `s` into the returned string.
+// Streaming callers prepend the result to the next chunk so a codepoint split
+// across byte-level BPE tokens is emitted once, whole.
+inline std::string take_incomplete_utf8_tail(std::string & s) {
+    if (!has_incomplete_utf8_tail(s)) {
+        return {};
+    }
+    size_t start = s.size();
+    while (start > 0 && s.size() - start < 3 &&
+           (static_cast<uint8_t>(s[start - 1]) & 0xC0) == 0x80) {
+        --start;
+    }
+    if (start > 0) {
+        --start;
+    }
+    std::string tail = s.substr(start);
+    s.erase(start);
+    return tail;
+}
+
+// Joins one streamed text chunk with bytes carried from the previous chunk. When
+// `more_expected` is true, an incomplete trailing codepoint stays in `carry`.
+inline std::string join_utf8_stream_chunk(std::string & carry, const std::string & chunk, bool more_expected) {
+    std::string out = carry + chunk;
+    carry = more_expected ? take_incomplete_utf8_tail(out) : std::string();
+    return out;
+}
+
 namespace detail {
 
 // Decodes UTF-8 `data[0..len)` into `out_buf` which MUST have capacity >= `len`.
