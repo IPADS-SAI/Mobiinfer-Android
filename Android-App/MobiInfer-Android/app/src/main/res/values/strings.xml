@@ -1223,4 +1223,26 @@
     <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 25–29 GB download.</string>
     <string name="config_duplex_chat_settings_hint">Context size and temperature apply to text chat. Live Duplex calls use a fixed 4K-token context window.</string>
     <string name="omni_voice_preset_default_zh">Chinese (Default)</string>
+
+    <string name="model_storage_title">Model Storage Path</string>
+    <string name="model_storage_default">Default location</string>
+    <string name="model_storage_reset">Reset to default</string>
+    <string name="model_storage_external">App-private external storage</string>
+    <string name="model_storage_custom">Custom storage path</string>
+    <string name="model_storage_browse">Custom storage path…</string>
+    <string name="model_storage_free">%1$s free</string>
+    <string name="model_storage_space_unknown">Free space unavailable</string>
+    <string name="model_storage_path_space">%1$s\n%2$s</string>
+    <string name="model_storage_option">%1$s\n%2$s</string>
+    <string name="model_storage_new_only">Changes apply only to new downloads. Already downloaded models remain available.</string>
+    <string name="model_storage_permission_message">To save model weights in this shared folder, allow all-files access in Android Settings. App-private storage works without this permission.</string>
+    <string name="model_storage_open_settings">Open Android Settings</string>
+    <string name="model_storage_permission_denied">All-files access is off. Enable it or choose an app-private location.</string>
+    <string name="model_storage_picker_unavailable">Android could not open the requested screen.</string>
+    <string name="model_storage_unsupported_provider">Choose a folder on device storage or on a mounted SD card.</string>
+    <string name="model_storage_invalid_path">This folder does not have a valid local filesystem path.</string>
+    <string name="model_storage_volume_unavailable">This storage volume is unavailable. Mount it and try again.</string>
+    <string name="model_storage_not_directory">The selected path is a file. Choose a folder.</string>
+    <string name="model_storage_not_writable">The app could not write to this folder. Choose another location.</string>
+    <string name="model_storage_save_failed">The storage choice could not be saved. Try again.</string>
 </resources>

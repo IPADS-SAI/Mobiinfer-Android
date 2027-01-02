@@ -40,6 +40,11 @@
         android:name="android.permission.WRITE_EXTERNAL_STORAGE"
         android:maxSdkVersion="28" />
 
+    <!-- Native model engines need direct file access when the user chooses a shared directory. -->
+    <uses-permission
+        android:name="android.permission.MANAGE_EXTERNAL_STORAGE"
+        tools:ignore="ScopedStorage" />
+
     <!-- Self-update: lets the app hand a downloaded APK to the system installer.
          Android 8+ additionally requires the user to allow "install unknown
          apps" for this package; ApkUpdater checks and sends them there. -->

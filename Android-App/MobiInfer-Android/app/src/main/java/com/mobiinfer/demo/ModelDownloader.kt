@@ -209,7 +209,7 @@ object ModelDownloader {
         beforeInstall: suspend () -> Unit,
         reservation: StoragePreflight.Reservation,
         onProgress: (LlamaEngine.Companion.DownloadProgress) -> Unit,
-    ) = withModelLock(context, model, reservation) { transaction ->
+    ) = withModelLock(context, model, requireNotNull(reservation.root), reservation) { transaction ->
         ModelStorage.ensureDigestCacheLoaded(context)
         recoverSharedPublication(context, model, transaction)
         val sink = ProgressSink(
@@ -344,9 +344,9 @@ object ModelDownloader {
         val stage = File(transaction.shared, name)
         mkdirs(stage.parentFile!!)
         val readyBytes = withSharedLock(context, name) {
-            val installed = ModelStorage.extraFilePath(context, name)
+            val installed = ModelStorage.findExtraFile(context, name, size)
             val legacy = File(transaction.payload, name)
-            if (ModelStorage.isCompleteExtraFile(installed, size)) {
+            if (installed != null) {
                 if (ModelStorage.isCompleteExtraFile(legacy, size)) removeFile(legacy)
                 // Recheck under the shared lock at commit in case another model removes it.
                 return@withSharedLock installed.length()
@@ -362,7 +362,8 @@ object ModelDownloader {
             } else {
                 val temp = File(transaction.shared, "$name.tmp")
                 if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id) {
-                    val oldTemps = listOf(File(installed.path + ".tmp"), File(installed.path + ".part"))
+                    val target = sharedTarget(transaction.installed.parentFile!!, name)
+                    val oldTemps = listOf(File(target.path + ".tmp"), File(target.path + ".part"))
                         .filter(File::isFile)
                     val oldTemp = oldTemps.firstOrNull()
                     if (!temp.exists() && oldTemp != null) moveFile(oldTemp, temp)
@@ -384,22 +385,25 @@ object ModelDownloader {
     private fun transaction(
         context: Context,
         model: ModelInfo,
+        modelRoot: File,
         reservation: StoragePreflight.Reservation? = null,
     ): ModelDownloadTransaction {
         require(!model.isLocal) { "Local models have no download transaction" }
-        val modelRoot = File(ModelStorage.modelDir(context))
-        val installed = File(modelRoot, model.effectiveDirName)
+        val installed = requireNotNull(ModelStorage.resolveLocalScannedFile(modelRoot, model.effectiveDirName))
+        val staging = requireNotNull(
+            ModelStorage.resolveLocalScannedFile(modelRoot, "downloads/${model.effectiveDirName}/previous"),
+        ).parentFile!!
         var remainingCopyBudget: Long? = null
         return ModelDownloadTransaction(
             installed = installed,
-            root = File(modelRoot, "downloads/${model.effectiveDirName}"),
+            root = staging,
             move = ::moveFile,
             retain = { from, to, checkCancelled ->
                 if (!tryLink(from, to)) {
                     // The filesystem may reject links for an individual file even if the
                     // preflight probe worked. Recheck under the lock before writing data.
                     val needed = remainingCopyBudget ?: StoragePreflight.checkModelDownloadSpace(
-                        context, model, assumeCopy = true, checkCancelled = checkCancelled,
+                        context, model, assumeCopy = true, checkCancelled = checkCancelled, root = modelRoot,
                     ).remainingDownloadBytes
                     val required = maxOf(needed, from.length())
                     val space = requireNotNull(reservation)
@@ -413,13 +417,55 @@ object ModelDownloader {
         )
     }
 
+    private fun candidateRoots(context: Context, model: ModelInfo): List<File> =
+        ModelStorage.roots(context).filter { root ->
+            ModelStorage.resolveLocalScannedFile(root, model.effectiveDirName) != null &&
+                ModelStorage.resolveLocalScannedFile(root, "downloads/${model.effectiveDirName}/previous") != null
+        }
+
+    private fun sharedTarget(root: File, name: String): File =
+        requireNotNull(ModelStorage.extraInRoot(root, name)) { "Invalid shared accessory path" }
+
+    internal fun catalogDirectories(context: Context, model: ModelInfo): List<File> =
+        candidateRoots(context, model).map { installedDirectory(context, model, it) }.filter(File::isDirectory)
+
     internal fun installedDirectory(context: Context, model: ModelInfo): File {
-        val transaction = transaction(context, model)
+        val dirs = catalogDirectories(context, model)
+        if (dirs.size == 1) return dirs.single()
+        return dirs.firstOrNull { ModelStorage.catalogFilesExist(context, it, model) }
+            ?: dirs.firstOrNull { ModelStorage.isCompleteModelFile(File(it, model.ggufFileName)) }
+            ?: dirs.firstOrNull()
+            ?: File(candidateRoots(context, model).firstOrNull() ?: ModelStorage.defaultRoot(context), model.effectiveDirName)
+    }
+
+    internal fun downloadRoot(context: Context, model: ModelInfo): File {
+        val roots = candidateRoots(context, model)
+        return ModelStoragePathResolver.downloadRoot(
+            (listOf(ModelStorage.activeRoot(context)) + roots).distinct(),
+            hasPending = pending@ { root ->
+                if (root !in roots) return@pending false
+                val transaction = transaction(context, model, root)
+                transaction.hasPendingFiles || transaction.hasSharedPublication ||
+                    (transaction.installed.isDirectory && !ModelStorage.catalogFilesExist(context, transaction.installed, model) &&
+                        ModelStorage.resumablePayloadBytes(transaction.installed) > 0L) ||
+                    model.extraFiles.any { name ->
+                        val file = ModelStorage.extraInRoot(root, name)
+                        file != null && ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id &&
+                            listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    }
+            },
+            hasInstalled = { root -> root in roots && transaction(context, model, root).visibleInstall.isDirectory },
+        )
+    }
+
+    internal fun installedDirectory(context: Context, model: ModelInfo, root: File): File {
+        val transaction = transaction(context, model, root)
         if (transaction.visibleInstall == transaction.installed) return transaction.installed
 
         // Restore the canonical path before new inference handles can retain a backup
         // path. A reader that overlaps the live swap must not interfere with its writer.
-        val lockFile = modelLockFile(context, model)
+        val lockFile = ModelStorage.resolveLocalScannedFile(root, "downloads/.${model.effectiveDirName}.lock")
+            ?: return transaction.visibleInstall
         val mutex = sessionLock(lockFile)
         if (!mutex.tryLock()) return transaction.visibleInstall
         try {
@@ -436,19 +482,18 @@ object ModelDownloader {
         return transaction.visibleInstall
     }
 
-    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean): Long {
-        val bytes = transaction(context, model).pendingCopyBytes()
+    internal fun pendingCopyBytes(context: Context, model: ModelInfo, assumeCopy: Boolean, root: File): Long {
+        val bytes = transaction(context, model, root).pendingCopyBytes()
         if (bytes == 0L || assumeCopy) return bytes
-        return if (supportsHardLinks(File(ModelStorage.modelDir(context)))) 0L else bytes
+        return if (supportsHardLinks(root)) 0L else bytes
     }
 
     internal fun reusableOmniDownloadBytes(
-        context: Context, model: ModelInfo, checkCancelled: () -> Unit,
+        context: Context, model: ModelInfo, root: File, checkCancelled: () -> Unit,
     ): Long {
         if (!ModelStorage.supportsSharedOmniSidecars(model)) return 0L
-        val root = File(ModelStorage.modelDir(context))
         if (!supportsHardLinks(root)) return 0L
-        val transaction = transaction(context, model)
+        val transaction = transaction(context, model, root)
         ModelStorage.ensureDigestCacheLoaded(context)
         return ModelStorage.reusableOmniDownloadBytes(root, model, transaction.visibleInstall, transaction.payload, checkCancelled)
     }
@@ -471,35 +516,55 @@ object ModelDownloader {
     }
 
     internal fun hasStagedDownload(context: Context, model: ModelInfo): Boolean =
-        transaction(context, model).hasPendingFiles
+        candidateRoots(context, model).any { transaction(context, model, it).hasPendingFiles }
 
     internal fun hasRetainedCopies(context: Context, model: ModelInfo): Boolean =
-        transaction(context, model).retainedCopyBytes() > 0L
+        transaction(context, model, downloadRoot(context, model)).retainedCopyBytes() > 0L
 
     internal fun stagedBytes(
         context: Context,
         model: ModelInfo,
+        root: File = downloadRoot(context, model),
         includePayload: (File) -> Boolean = { true },
-    ): Long = transaction(context, model).stagedBytes(ModelStorage.sharedExtraDir(context), includePayload)
+    ): Long = transaction(context, model, root).stagedBytes(File(root, "shared"), includePayload)
 
-    internal suspend fun discardDownload(context: Context, model: ModelInfo): Boolean =
-        withModelLock(context, model) { transaction ->
-            recoverSharedPublication(context, model, transaction)
-            withSharedFilesLocked(context, model) {
-                var reclaimedBytes = transaction.stagedBytes(ModelStorage.sharedExtraDir(context)) +
-                    transaction.retainedCopyBytes()
-                for (name in model.extraFiles) {
-                    if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
-                    val target = ModelStorage.extraFilePath(context, name)
-                    reclaimedBytes += removeFile(File(target.path + ".tmp"))
-                    reclaimedBytes += removeFile(File(target.path + ".part"))
-                    ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+    internal suspend fun discardDownload(context: Context, model: ModelInfo): Boolean {
+        var removed = false
+        for (root in candidateRoots(context, model)) {
+            val staged = transaction(context, model, root)
+            val ownsLegacyExtra = model.extraFiles.any { name ->
+                ModelPrefsStore.getSharedExtraTmpOwner(context, name) == model.id &&
+                    ModelStorage.extraInRoot(root, name)?.let { file ->
+                        listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    } == true
+            }
+            if (!staged.stagingExists && !staged.visibleInstall.isDirectory && !ownsLegacyExtra) continue
+            withModelLock(context, model, root) { transaction ->
+                recoverSharedPublication(context, model, transaction)
+                withSharedFilesLocked(context, model) {
+                    var reclaimed = transaction.stagedBytes(File(root, "shared")) + transaction.retainedCopyBytes()
+                    for (name in model.extraFiles) {
+                        if (ModelPrefsStore.getSharedExtraTmpOwner(context, name) != model.id) continue
+                        val target = sharedTarget(root, name)
+                        reclaimed += removeFile(File(target.path + ".tmp"))
+                        reclaimed += removeFile(File(target.path + ".part"))
+                    }
+                    reclaimed += transaction.discard()
+                    ModelStorage.invalidateDigestCacheUnder(context, transaction.payload)
+                    removed = removed || reclaimed > 0L
                 }
-                reclaimedBytes += transaction.discard()
-                ModelStorage.invalidateDigestCacheUnder(context, transaction.payload)
-                reclaimedBytes > 0L
             }
         }
+        for (name in model.extraFiles) {
+            withSharedLock(context, name) {
+                if (ModelStorage.sharedExtraFiles(context, name).none { file ->
+                        listOf(".tmp", ".part").any { File(file.path + it).isFile }
+                    }
+                ) ModelPrefsStore.clearSharedExtraTmpOwner(context, name, expectedModelId = model.id)
+            }
+        }
+        return removed
+    }
 
     internal fun cleanLegacyDownloadResidue(
         modelsRoot: File,
@@ -522,26 +587,29 @@ object ModelDownloader {
     private suspend fun <T> withModelLock(
         context: Context,
         model: ModelInfo,
+        root: File,
         reservation: StoragePreflight.Reservation? = null,
         block: suspend (ModelDownloadTransaction) -> T,
     ): T = withContext(Dispatchers.IO) {
-        val lockFile = modelLockFile(context, model)
+        val transaction = transaction(context, model, root, reservation)
+        val lockFile = requireNotNull(ModelStorage.resolveLocalScannedFile(root, "downloads/.${model.effectiveDirName}.lock"))
         mkdirs(lockFile.parentFile!!)
         sessionLock(lockFile).withLock {
             val lock = acquireDownloadLock(lockFile)
                 ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
-            lock.use { block(transaction(context, model, reservation)) }
+            lock.use {
+                transaction.checkStagingPaths()
+                block(transaction)
+            }
         }
     }
-
-    private fun modelLockFile(context: Context, model: ModelInfo): File =
-        modelLockFile(File(ModelStorage.modelDir(context)), model.effectiveDirName)
 
     private fun modelLockFile(modelsRoot: File, dirName: String): File =
         File(modelsRoot, "downloads/.$dirName.lock")
 
     internal suspend fun <T> withSharedLock(context: Context, name: String, block: suspend () -> T): T {
-        val lockFile = File(ModelStorage.sharedExtraDir(context), ".$name.download.lock")
+        val lockFile = File(ModelStorage.defaultRoot(context), "shared/.$name.download.lock")
+        mkdirs(lockFile.parentFile!!)
         sessionLock(lockFile).withLock {
             val lock = acquireDownloadLock(lockFile)
                 ?: throw AppErrorException(AppError.DownloadLockedByOtherProcess)
@@ -611,8 +679,9 @@ object ModelDownloader {
     private fun publishSharedFiles(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
         for (name in model.extraFiles) {
             val size = model.extraFileBytes[name] ?: ModelStorage.expectedExtraFileBytes(name)
-            val target = ModelStorage.extraFilePath(context, name)
-            if (ModelStorage.isCompleteExtraFile(target, size)) continue
+            if (ModelStorage.findExtraFile(context, name, size) != null) continue
+            val target = sharedTarget(transaction.installed.parentFile!!, name)
+            mkdirs(target.parentFile!!)
             val stage = File(transaction.shared, name)
             if (!ModelStorage.isCompleteExtraFile(stage, size)) throw IOException("Missing staged accessory: $name")
             val legacyPart = File(target.path + ".part")
@@ -650,7 +719,7 @@ object ModelDownloader {
 
     private fun rollbackSharedPublication(context: Context, model: ModelInfo, transaction: ModelDownloadTransaction) {
         for (name in model.extraFiles) {
-            val target = ModelStorage.extraFilePath(context, name)
+            val target = sharedTarget(transaction.installed.parentFile!!, name)
             val claimedByAnotherModel = ModelPrefsStore.extraOwners(context, name).any { it != model.id }
             transaction.rollbackSharedFile(name, target, keepPublished = claimedByAnotherModel)
         }
@@ -941,9 +1010,9 @@ object ModelDownloader {
         var reusedBytes = 0L
         val remaining = entries.filterNot { (sha256, path, target) ->
             sink.checkCancelled()
-            if (!ModelStorage.entryExists(target) && ModelStorage.reuseOmniDownloadSidecar(
-                    File(ModelStorage.modelDir(context)), model, path, sha256, target, sink::checkCancelled,
-                )
+            if (!ModelStorage.entryExists(target) && ModelStorage.roots(context).any { sourceRoot ->
+                    ModelStorage.reuseOmniDownloadSidecar(sourceRoot, model, path, sha256, target, sink::checkCancelled)
+                }
             ) {
                 reusedBytes += target.length()
                 removeDownloadPrefixes(target, sink)

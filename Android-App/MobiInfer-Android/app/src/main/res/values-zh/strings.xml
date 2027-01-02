@@ -1221,4 +1221,26 @@
     <string name="config_duplex_crown_warning">Crown 推荐使用 Hexagon v79 或更新版本，并配备至少 12 GB 总内存。下载 25–29 GB 的模型后，可能在此设备上运行缓慢或无法启动。</string>
     <string name="config_duplex_chat_settings_hint">上下文大小和温度仅用于文本聊天。实时双工通话使用固定的 4K token 上下文窗口。</string>
     <string name="omni_voice_preset_default_zh">中文（默认）</string>
+
+    <string name="model_storage_title">模型存放路径</string>
+    <string name="model_storage_default">默认位置</string>
+    <string name="model_storage_reset">恢复默认位置</string>
+    <string name="model_storage_external">应用专属外部存储</string>
+    <string name="model_storage_custom">自定义存放路径</string>
+    <string name="model_storage_browse">自定义存放路径…</string>
+    <string name="model_storage_free">可用空间：%1$s</string>
+    <string name="model_storage_space_unknown">无法获取可用空间</string>
+    <string name="model_storage_path_space">%1$s\n%2$s</string>
+    <string name="model_storage_option">%1$s\n%2$s</string>
+    <string name="model_storage_new_only">更改后仅对新下载的模型生效，已下载模型仍可正常使用。</string>
+    <string name="model_storage_permission_message">要将模型权重保存到此共享文件夹，请在 Android 设置中允许访问所有文件。应用专属存储无需此权限。</string>
+    <string name="model_storage_open_settings">打开 Android 设置</string>
+    <string name="model_storage_permission_denied">尚未允许访问所有文件。请开启权限，或选择应用专属存储位置。</string>
+    <string name="model_storage_picker_unavailable">Android 无法打开所需页面。</string>
+    <string name="model_storage_unsupported_provider">请选择设备存储或已挂载的 SD 卡中的文件夹。</string>
+    <string name="model_storage_invalid_path">此文件夹没有有效的本地文件系统路径。</string>
+    <string name="model_storage_volume_unavailable">此存储卷不可用。请挂载后重试。</string>
+    <string name="model_storage_not_directory">所选路径为文件，请选择文件夹。</string>
+    <string name="model_storage_not_writable">应用无法写入此文件夹，请选择其他位置。</string>
+    <string name="model_storage_save_failed">无法保存存放位置，请重试。</string>
 </resources>

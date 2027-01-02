@@ -210,6 +210,8 @@ class MainActivity : AppCompatActivity() {
         DeviceCompatibilityNoticeController(activity = this)
     }
 
+    private val modelStoragePicker = ModelStoragePicker(this)
+
     private val inlineDownloadCoordinatorDelegate: Lazy<InlineDownloadCoordinator> = lazy {
         InlineDownloadCoordinator(
             activity = this,
@@ -227,6 +229,7 @@ class MainActivity : AppCompatActivity() {
             currentConversationToken = { conversationLoadToken },
             onFocusInput = { etInput.requestFocus() },
             selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
+            confirmModelStorage = modelStoragePicker::ensureConfirmed,
         )
     }
     internal val inlineDownloadCoordinator: InlineDownloadCoordinator by inlineDownloadCoordinatorDelegate
@@ -400,6 +403,7 @@ class MainActivity : AppCompatActivity() {
                 isModelReady = false
             },
             llamaEngineProvider = { engine },
+            confirmModelStorage = modelStoragePicker::ensureConfirmed,
         )
     }
 
@@ -759,6 +763,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        modelStoragePicker.restore()
         activeInstanceCount++
         localeSync.onCreate(this)
         // Reconcile any pending cold-start locale recreation BEFORE consuming

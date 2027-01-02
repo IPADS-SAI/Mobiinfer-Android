@@ -1047,7 +1047,7 @@ object ImageLocalApiController {
 
         private fun imageStackBytes(model: ModelInfo): Long {
             val onDisk = File(ModelStorage.modelDirFor(appContext, model), model.ggufFileName).length() +
-                model.extraFiles.sumOf { ModelStorage.extraFilePath(appContext, it).length() }
+                ModelStorage.sharedExtraBytes(appContext, model)
             return ImageStackLifecycleCoordinator.computeImageStackBytes(onDisk, model.installedBytes)
         }
 

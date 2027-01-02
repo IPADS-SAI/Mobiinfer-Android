@@ -66,6 +66,7 @@ internal class ImageStackLifecycleCoordinator(
     private val isChatModelReady: () -> Boolean,
     private val onChatModelUnloadedForImage: () -> Unit,
     private val llamaEngineProvider: () -> LlamaEngine,
+    private val confirmModelStorage: suspend () -> Boolean,
 ) {
     var imageEngine: ImageEngine? = null
         private set
@@ -426,6 +427,10 @@ internal class ImageStackLifecycleCoordinator(
             return false
         }
         if (!canStartDownload()) return false
+        val storageConfirmed = withContext(Dispatchers.Main.immediate) {
+            isCurrent() && confirmModelStorage()
+        }
+        if (!storageConfirmed || !isCurrent()) return false
         val appCtx = activity.applicationContext
         val spaceDecision = withContext(Dispatchers.IO) {
             StoragePreflight.checkModelDownloadSpace(appCtx, imageModel)
@@ -539,7 +544,7 @@ internal class ImageStackLifecycleCoordinator(
     private fun imageStackBytes(imageModel: ModelInfo): Long {
         val ctx = activity.applicationContext
         val onDisk = File(LlamaEngine.modelDirFor(ctx, imageModel), imageModel.ggufFileName).length() +
-            imageModel.extraFiles.sumOf { LlamaEngine.extraFilePath(ctx, it).length() }
+            ModelStorage.sharedExtraBytes(ctx, imageModel)
         return computeImageStackBytes(onDisk, imageModel.installedBytes)
     }
 
