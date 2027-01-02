@@ -61,6 +61,7 @@ data class PackageFile(
     val bytes: Long? = null,
     val md5: String? = null,
     val remotePath: String = path,
+    val hfPath: String? = null,
     val directUrl: String? = null,
 )
 
@@ -69,6 +70,7 @@ data class ModelSource(
     val hfRepo: String? = null,
     val msBranch: String = "master",
     val hfBranch: String = "main",
+    val hfSubdir: String? = null,
 )
 
 sealed interface ModelPackage {
@@ -108,6 +110,7 @@ data class ExternalMoEPackage(
     val expertsDir: String = "experts-htp-tiled",
     val manifest: String = "SHA256SUMS",
     val supplementalDraftSha256: String? = null,
+    val bundleSidecars: List<PackageFile> = emptyList(),
     override val audioFileName: String? = null,
     override val ttsFileName: String? = null,
     override val projectorFileName: String? = null,

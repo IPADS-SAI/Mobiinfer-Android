@@ -1260,7 +1260,7 @@
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 採用 NPU IQ3_NL_G16 量化，支援全雙工語音和視訊。</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 採用更高精度的 NPU IQ4_NL 量化，支援全雙工語音和視訊。</string>
     <string name="config_duplex_requires_npu">即時雙工通話需要 Snapdragon Hexagon NPU。</string>
-    <string name="config_duplex_crown_warning">Crown 建議使用 Hexagon v79 或更新版本，並配備至少 12 GB 的總記憶體。下載 25–29 GB 的模型後，可能在此裝置上執行緩慢或無法啟動。</string>
+    <string name="config_duplex_crown_warning">Crown 建議使用 Hexagon v79 或更新版本，並配備至少 12 GB 的總記憶體。下載 20–24 GB 的模型後，可能在此裝置上執行緩慢或無法啟動。</string>
     <string name="config_duplex_chat_settings_hint">上下文大小和溫度僅適用於文字聊天。即時雙工通話使用固定的 4K token 上下文視窗。</string>
     <string name="omni_voice_preset_default_zh">中文（預設）</string>
 
