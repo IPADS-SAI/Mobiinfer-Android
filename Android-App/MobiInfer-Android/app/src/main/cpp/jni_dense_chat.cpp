@@ -17,18 +17,6 @@ constexpr const char * kRoleSystem    = "system";
 constexpr const char * kRoleUser      = "user";
 constexpr const char * kRoleAssistant = "assistant";
 
-std::string strip_think_for_generic_history(const std::string & raw) {
-    constexpr std::string_view open = "<think>";
-    constexpr std::string_view close = "</think>";
-    const auto start = raw.find(open);
-    const auto end = raw.find(close, start == std::string::npos ? 0 : start + open.size());
-    if (end == std::string::npos) {
-        return start == std::string::npos ? raw : std::string{};
-    }
-    const auto answer = raw.find_first_not_of("\r\n", end + close.size());
-    return answer == std::string::npos ? std::string{} : raw.substr(answer);
-}
-
 llama_tokens qwen_start_tokens(llama_context * ctx, const std::string & prompt, llama_pos & system) {
     return tokenize_qwen_start(prompt, system, [ctx](const std::string & text, bool first) {
         return common_tokenize(ctx, text, first, true);
@@ -829,11 +817,8 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
             if (turn.role == kRoleAssistant && turn.text.empty()) {
                 continue;
             }
-            common_chat_msg msg;
-            msg.role = turn.role;
-            msg.content = turn.text;
             has_user |= turn.role == kRoleUser;
-            messages.push_back(std::move(msg));
+            messages.push_back(make_qwen_replay_message(turn.role, turn.text));
         }
         llama_tokens tokens;
         llama_pos system = 0;

@@ -45,6 +45,75 @@ inline bool qwen_prompt_fits(size_t tokens, int capacity, llama_pos protected_to
     return capacity > protected_tokens && tokens < size_t(capacity - protected_tokens);
 }
 
+// Strip `<think>...</think>` reasoning blocks for generic (non-Qwen) chat history.
+// Preserves answer prose preceding an unclosed `<think>` tag.
+inline std::string strip_think_for_generic_history(const std::string & raw) {
+    constexpr std::string_view open = "<think>";
+    constexpr std::string_view close = "</think>";
+    const auto start = raw.find(open);
+    const auto end = raw.find(close, start == std::string::npos ? 0 : start + open.size());
+    if (end == std::string::npos) {
+        if (start == std::string::npos) {
+            return raw;
+        }
+        const auto prefix_end = start == 0 ? std::string::npos : raw.find_last_not_of(" \t\r\n", start - 1);
+        return prefix_end == std::string::npos ? std::string{} : raw.substr(0, prefix_end + 1);
+    }
+    const auto answer_start = raw.find_first_not_of("\r\n", end + close.size());
+    const std::string suffix = answer_start == std::string::npos ? std::string{} : raw.substr(answer_start);
+    if (start == std::string::npos) {
+        return suffix;
+    }
+    const auto prefix_end = start == 0 ? std::string::npos : raw.find_last_not_of(" \t\r\n", start - 1);
+    const std::string prefix = prefix_end == std::string::npos ? std::string{} : raw.substr(0, prefix_end + 1);
+    if (prefix.empty()) {
+        return suffix;
+    }
+    if (suffix.empty()) {
+        return prefix;
+    }
+    return prefix + "\n\n" + suffix;
+}
+
+// Build a chat message for Qwen text replay, splitting `<think>...</think>`
+// (and unclosed `<think>...`) on assistant turns into `reasoning_content` + `content`
+// so templates do not emit duplicate `<think>` blocks or leak unclosed tags.
+inline common_chat_msg make_qwen_replay_message(const std::string & role, const std::string & text) {
+    common_chat_msg msg;
+    msg.role = role;
+    if (role != "assistant") {
+        msg.content = text;
+        return msg;
+    }
+    constexpr std::string_view open = "<think>";
+    constexpr std::string_view close = "</think>";
+    const auto start = text.find(open);
+    if (start == std::string::npos) {
+        msg.content = text;
+        return msg;
+    }
+    const auto prefix_end = start == 0 ? std::string::npos : text.find_last_not_of(" \t\r\n", start - 1);
+    const std::string prefix = prefix_end == std::string::npos ? std::string{} : text.substr(0, prefix_end + 1);
+    const auto body_start = start + open.size();
+    const auto end = text.find(close, body_start);
+    if (end == std::string::npos) {
+        msg.reasoning_content = text.substr(body_start);
+        msg.content = prefix;
+        return msg;
+    }
+    msg.reasoning_content = text.substr(body_start, end - body_start);
+    const auto answer_start = text.find_first_not_of("\r\n", end + close.size());
+    const std::string suffix = answer_start == std::string::npos ? std::string{} : text.substr(answer_start);
+    if (prefix.empty()) {
+        msg.content = suffix;
+    } else if (suffix.empty()) {
+        msg.content = prefix;
+    } else {
+        msg.content = prefix + "\n\n" + suffix;
+    }
+    return msg;
+}
+
 inline std::string render_qwen_text(
         const common_chat_templates * templates, std::vector<common_chat_msg> messages,
         bool thinking, bool generate, QwenTextTail tail = QwenTextTail::fresh) {
