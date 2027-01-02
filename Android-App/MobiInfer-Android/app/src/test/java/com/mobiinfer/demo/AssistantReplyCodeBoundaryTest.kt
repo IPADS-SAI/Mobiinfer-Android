@@ -112,8 +112,10 @@ class AssistantReplyCodeBoundaryTest {
             assertEquals(AssistantReply("analysis fixture", "Final answer."), AssistantReply.parse(raw))
             bridge.commitTurn(user, raw)
             val reply = bridge.snapshotMessages().last() as LocalServerChatClient.ChatMessage.Assistant
+            // Whether history keeps reasoning_content is the bridge's policy
+            // (dev 197b27d5 preserves it); this test only pins that the parsed
+            // reasoning never leaks into the replayed answer text.
             assertEquals("Final answer.", reply.content)
-            assertNull(reply.reasoningContent)
         }
     }
 
