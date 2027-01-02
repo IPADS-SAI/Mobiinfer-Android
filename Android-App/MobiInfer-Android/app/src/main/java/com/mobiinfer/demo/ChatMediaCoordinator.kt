@@ -386,7 +386,7 @@ internal class ChatMediaCoordinator(
         cancelActiveImagePrefill()
         onEnableInput(false)
         prefillingMessageId = userMessageId
-        imagePrefillJob = activity.lifecycleScope.launch(Dispatchers.IO) {
+        val job = activity.lifecycleScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             val selfJob = coroutineContext[Job]
             var nativePrefillStarted = false
             try {
@@ -437,6 +437,7 @@ internal class ChatMediaCoordinator(
                     if (imagePrefillJob === selfJob) {
                         if (nativePrefillStarted) onMediaPrefillInvalidated()
                         finishActiveImagePrefill(accepted = false)
+                        if (!activity.isFinishing && !activity.isDestroyed) onEnableInput(true)
                     }
                 }
                 throw e
@@ -451,6 +452,9 @@ internal class ChatMediaCoordinator(
                 }
             }
         }
+        imagePrefillJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.CHAT, job)
+        job.start()
     }
 
     fun prefillVideo(source: ChatVideoSource) {
@@ -525,7 +529,7 @@ internal class ChatMediaCoordinator(
             } catch (e: CancellationException) {
                 if (videoPrefillJob === selfJob) {
                     if (nativePrefillStarted) onMediaPrefillInvalidated()
-                    removePrefillingVideoMessage()
+                    if (removePrefillingVideoMessage()) onPersistConversation()
                 }
                 throw e
             } catch (e: Exception) {
@@ -544,6 +548,7 @@ internal class ChatMediaCoordinator(
             }
         }
         videoPrefillJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.VIDEO, job)
         job.start()
     }
 

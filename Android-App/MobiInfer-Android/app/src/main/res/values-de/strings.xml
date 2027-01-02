@@ -1179,4 +1179,8 @@
     <string name="model_storage_not_directory">Der ausgewählte Pfad ist eine Datei. Wähle einen Ordner.</string>
     <string name="model_storage_not_writable">Die App konnte nicht in diesen Ordner schreiben. Wähle einen anderen Speicherort.</string>
     <string name="model_storage_save_failed">Der Speicherort konnte nicht gespeichert werden. Versuche es erneut.</string>
+    <string name="generation_notification_channel">Generierung im Hintergrund</string>
+    <string name="generation_notification_title">MobiInfer-Generierung</string>
+    <string name="generation_notification_text">Wird im Hintergrund generiert…</string>
+    <string name="generation_notification_stop">Stoppen</string>
 </resources>

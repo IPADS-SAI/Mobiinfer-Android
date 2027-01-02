@@ -38,6 +38,7 @@ internal class HtpLifecycleDefenseController(
     private val isLocalApiServiceActive: () -> Boolean,
     private val isImageApiServiceActive: () -> Boolean,
     private val isImageGenerationActive: () -> Boolean,
+    private val isGenerationActive: () -> Boolean = { false },
     private val isNonOmniEngineLoaded: () -> Boolean,
     private val cancelActiveGeneration: () -> Unit,
     private val unloadAsync: (UnloadReason, Long) -> Unit,
@@ -323,7 +324,7 @@ internal class HtpLifecycleDefenseController(
                     shouldStartGuard = true
                     startGuardGen = guardStartGeneration
                 }
-            } else if (inBackground && !protectedWork && idleTimer == null) {
+            } else if (inBackground && !protectedWork && !isGenerationActive() && idleTimer == null) {
                 scheduleGen = ++idleTimerGeneration
                 scheduleDelayMs = idleTimeoutMs
                 logMsg = "model finished loading while backgrounded; arming ${idleTimeoutMs}ms idle unload timer"
@@ -336,6 +337,24 @@ internal class HtpLifecycleDefenseController(
         scheduleDelayMs?.let { delayMs ->
             armIdleTimer(scheduleGen, delayMs)
         }
+    }
+
+    /** Reconcile the idle deadline when the first job starts or the last job drains. */
+    fun onGenerationStateChanged() {
+        val engineLoadedNow = isAnyHtpEngineResident()
+        val protectedWork = isProtectedFromBackgroundUnload()
+        val (timerToCancel, scheduleGen) = synchronized(lock) {
+            if (!inBackground) return
+            val timer = idleTimer
+            idleTimer = null
+            val gen = ++idleTimerGeneration
+            val mayUnload = !isGenerationActive() && !protectedWork &&
+                engineLoadedNow && !unloadDispatchedForResidency
+            if (mayUnload) backgroundEnteredAtMs = clockMs()
+            timer to if (mayUnload) gen else null
+        }
+        timerToCancel?.cancel()
+        scheduleGen?.let { armIdleTimer(it, idleTimeoutMs) }
     }
 
     fun onEngineUnloadedOrDestroyed() {
@@ -392,7 +411,7 @@ internal class HtpLifecycleDefenseController(
             if (reason == UnloadReason.THERMAL_CRITICAL) {
                 true
             } else {
-                inBackground && !protectedWork
+                inBackground && !protectedWork && !isGenerationActive()
             }
         }
     }
@@ -406,6 +425,7 @@ internal class HtpLifecycleDefenseController(
         var shouldStartGuard = false
         var startGuardGen = 0L
         var shouldStopGuard = false
+        var rearmIdle = false
         val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
             if (token != 0L && unloadInFlightToken == token) {
@@ -414,6 +434,7 @@ internal class HtpLifecycleDefenseController(
                 unloadInFlightReason = null
                 if (!actuallyUnloaded) {
                     unloadDispatchedForResidency = false
+                    rearmIdle = inBackground && finishedReason != UnloadReason.THERMAL_CRITICAL
                     if (pendingReturnState?.reason == finishedReason &&
                         finishedReason != UnloadReason.THERMAL_CRITICAL
                     ) {
@@ -432,6 +453,7 @@ internal class HtpLifecycleDefenseController(
                 shouldStopGuard = true
             }
         }
+        if (rearmIdle) onGenerationStateChanged()
         if (shouldStopGuard) {
             stopGuardService()
         } else if (shouldStartGuard) {
@@ -639,7 +661,7 @@ internal class HtpLifecycleDefenseController(
         val protectedWork = isProtectedFromBackgroundUnload()
         val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
-            if (!inBackground || protectedWork || !engineLoadedNow || unloadDispatchedForResidency) {
+            if (!inBackground || protectedWork || isGenerationActive() || !engineLoadedNow || unloadDispatchedForResidency) {
                 return
             }
             unloadDispatchedForResidency = true
@@ -681,7 +703,7 @@ internal class HtpLifecycleDefenseController(
         if (!wasInBackground) {
             backgroundEnteredAtMs = clockMs()
         }
-        if (protectedWork || !engineLoadedNow || unloadDispatchedForResidency) {
+        if (protectedWork || isGenerationActive() || !engineLoadedNow || unloadDispatchedForResidency) {
             return Triple(null, 0L, null)
         }
         if (idleTimer != null) {
@@ -701,7 +723,7 @@ internal class HtpLifecycleDefenseController(
         }
         var cancelNewlyCreated = false
         synchronized(lock) {
-            if (idleTimerGeneration != expectedGen || !inBackground) {
+            if (idleTimerGeneration != expectedGen || !inBackground || isGenerationActive()) {
                 cancelNewlyCreated = true
             } else {
                 idleTimer = handle
@@ -723,7 +745,7 @@ internal class HtpLifecycleDefenseController(
             if (idleTimerGeneration != expectedGen) return
             idleTimerGeneration++
             idleTimer = null
-            if (!inBackground || protectedWork || !engineLoadedNow || unloadDispatchedForResidency) {
+            if (!inBackground || protectedWork || isGenerationActive() || !engineLoadedNow || unloadDispatchedForResidency) {
                 return
             }
             unloadDispatchedForResidency = true

@@ -1245,4 +1245,8 @@
     <string name="model_storage_not_directory">The selected path is a file. Choose a folder.</string>
     <string name="model_storage_not_writable">The app could not write to this folder. Choose another location.</string>
     <string name="model_storage_save_failed">The storage choice could not be saved. Try again.</string>
+    <string name="generation_notification_channel">Background generation</string>
+    <string name="generation_notification_title">MobiInfer generation</string>
+    <string name="generation_notification_text">Generating in background…</string>
+    <string name="generation_notification_stop">Stop</string>
 </resources>

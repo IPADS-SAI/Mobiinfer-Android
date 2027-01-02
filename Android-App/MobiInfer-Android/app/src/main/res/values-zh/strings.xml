@@ -1243,4 +1243,8 @@
     <string name="model_storage_not_directory">所选路径为文件，请选择文件夹。</string>
     <string name="model_storage_not_writable">应用无法写入此文件夹，请选择其他位置。</string>
     <string name="model_storage_save_failed">无法保存存放位置，请重试。</string>
+    <string name="generation_notification_channel">后台生成</string>
+    <string name="generation_notification_title">MobiInfer 生成任务</string>
+    <string name="generation_notification_text">MobiInfer 正在后台生成…</string>
+    <string name="generation_notification_stop">停止</string>
 </resources>

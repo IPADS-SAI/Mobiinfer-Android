@@ -23,6 +23,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
@@ -230,7 +231,7 @@ class H3VideoActivity : AppCompatActivity() {
         isGenerating = true
         updateBusy(true)
         statusText = getString(R.string.h3_video_unloading_chat)
-        generationJob = lifecycleScope.launch {
+        val job = lifecycleScope.launch(start = CoroutineStart.LAZY) {
             try {
                 val eng = ImageEngine.getInstance(applicationContext)
                 engine = eng
@@ -353,6 +354,7 @@ class H3VideoActivity : AppCompatActivity() {
                 saveVisible = true
                 videoPath = outFile.absolutePath
             } catch (e: CancellationException) {
+                statusText = getString(R.string.reply_stopped)
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "H3 video generation failed", e)
@@ -360,8 +362,12 @@ class H3VideoActivity : AppCompatActivity() {
             } finally {
                 isGenerating = false
                 updateBusy(false)
+                if (isDestroyed) runCatchingNonCancellation { eng.destroy() }
             }
         }
+        generationJob = job
+        GenerationForegroundService.track(this, GenerationForegroundServicePolicy.Task.VIDEO, job)
+        job.start()
     }
 
     private fun checkImageAvailable(eng: ImageEngine) {

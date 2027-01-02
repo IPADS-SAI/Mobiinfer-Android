@@ -70,6 +70,7 @@ internal class ChatModelSessionCoordinator(
     private val onUpdateUIForModelType: () -> Unit,
     private val onShowDownloadPrompt: (ModelInfo) -> Unit,
     private val onRemoveMessage: (Long) -> Unit,
+    private val onPersistConversation: () -> Unit,
     private val onRestoreCurrentConversationHistory: () -> Boolean,
     private val onSendPrompt: (
         userMsg: String,
@@ -734,6 +735,18 @@ internal class ChatModelSessionCoordinator(
                     }
                 }
             } catch (e: CancellationException) {
+                withContext(NonCancellable + Dispatchers.Main.immediate) {
+                    if (ownsSend()) {
+                        chatAdapter.clearActiveAiMessage()
+                        if (placeholderId >= 0) onRemoveMessage(placeholderId)
+                        imageMessageId?.let { onRemoveMessage(it) }
+                        textMessageId?.let { onRemoveMessage(it) }
+                        restorePendingDraft(clearImageRequest = true)
+                        onPersistConversation()
+                        isInlineModelLoad = false
+                        onEnableInput(true)
+                    }
+                }
                 throw e
             } catch (e: Exception) {
                 coroutineContext.ensureActive()
@@ -766,6 +779,9 @@ internal class ChatModelSessionCoordinator(
             }
         }
         inlineSendJob = job
+        val task = if (pendingVideo != null) GenerationForegroundServicePolicy.Task.VIDEO
+            else GenerationForegroundServicePolicy.Task.CHAT
+        GenerationForegroundService.track(activity, task, job)
         job.start()
         return job
     }

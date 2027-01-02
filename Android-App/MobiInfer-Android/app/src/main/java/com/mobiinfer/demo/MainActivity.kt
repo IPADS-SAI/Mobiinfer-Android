@@ -40,6 +40,7 @@ import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withStarted
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.google.android.material.appbar.AppBarLayout
@@ -149,7 +150,7 @@ class MainActivity : AppCompatActivity() {
     private val scrollAnchorController = ChatScrollAnchorController(
         recyclerViewProvider = { if (::recyclerChat.isInitialized) recyclerChat else null },
         chatAdapterProvider = { chatAdapter },
-        isHostAlive = { !isDestroyed && !isFinishing },
+        isHostAlive = { isActivityStarted && !isDestroyed && !isFinishing },
     )
 
     private lateinit var engine: LlamaEngine
@@ -188,6 +189,7 @@ class MainActivity : AppCompatActivity() {
     private var engineStateObserverJob: Job? = null
     private var localApiCapsuleObserverJob: Job? = null
     private var imageApiCapsuleObserverJob: Job? = null
+    private var isActivityStarted = false
     private var isActivityResumed = false
     private var isTopResumed = true
     private var navigatingInternalActivity = false
@@ -225,7 +227,16 @@ class MainActivity : AppCompatActivity() {
             onRestorePendingDraft = { clearImageRequest ->
                 modelSessionCoordinator.restorePendingDraft(clearImageRequest)
             },
-            onDownloadCompleted = { model -> modelSessionCoordinator.loadModelThenSend(model.id, downloaded = model) },
+            onDownloadCompleted = { model ->
+                val token = conversationLoadToken
+                lifecycleScope.launch {
+                    lifecycle.withStarted {
+                        if (!isFinishing && token == conversationLoadToken) {
+                            modelSessionCoordinator.loadModelThenSend(model.id, downloaded = model)
+                        }
+                    }
+                }
+            },
             currentConversationToken = { conversationLoadToken },
             onFocusInput = { etInput.requestFocus() },
             selectedModelId = { LlamaEngine.getSelectedModel(applicationContext).id },
@@ -677,6 +688,7 @@ class MainActivity : AppCompatActivity() {
             onUpdateUIForModelType = ::updateUIForModelType,
             onShowDownloadPrompt = ::showDownloadPrompt,
             onRemoveMessage = ::removeMessage,
+            onPersistConversation = ::persistCurrentConversation,
             onRestoreCurrentConversationHistory = ::restorePendingConversationIfReady,
             onSendPrompt = { userMsg, userMessageAlreadyAdded, attachedDoc, promptOverride ->
                 sendPrompt(
@@ -795,7 +807,6 @@ class MainActivity : AppCompatActivity() {
         setContentView(R.layout.activity_main)
         lifecycleScope.launch {
             (application as MiniCPMApplication).isInBackground.collect { inBackground ->
-                if (inBackground && navigatingInternalActivity) requestGenerationStop()
                 if (omniVideoCallDelegate.isInitialized()) omniVideoCallController.onBackgroundChanged(inBackground)
             }
         }
@@ -1004,9 +1015,7 @@ class MainActivity : AppCompatActivity() {
         }
         chatAdapter.setOnStopClick {
             requestGenerationStop()
-            // A draw is not part of the llama stream: without this the stop
-            // button left the image job running for its full minute.
-            cancelImageJob()
+            if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.stopGeneration()
         }
         chatAdapter.setOnImageClick { path -> ImageViewer.show(this, path) }
         chatAdapter.setOnImageLongClick { path -> ImageViewer.saveToGallery(this, path) }
@@ -3340,6 +3349,12 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStart() {
+        super.onStart()
+        isActivityStarted = true
+        if (::chatAdapter.isInitialized) chatAdapter.setStreamingVisible(true)
+    }
+
     override fun onResume() {
         super.onResume()
         val returningFromInternal = navigatingInternalActivity
@@ -3564,16 +3579,10 @@ class MainActivity : AppCompatActivity() {
         if (omniVideoCallDelegate.isInitialized() && !omniVideoCallController.keepsRunningInBackground) {
             omniVideoCallController.dismiss()
         }
-        // While Model Manager is visible, the chat job continues on this Activity.
-        // Its process-background observer handles leaving the app from that screen.
         if ((application as MiniCPMApplication).isModelManagerVisible) navigatingInternalActivity = true
-        if (!navigatingInternalActivity &&
-            (!omniVideoCallDelegate.isInitialized() || !omniVideoCallController.keepsRunningInBackground)
-        ) requestGenerationStop()
-        // An image draw is not. It runs for a minute on the native thread and
-        // cannot be interrupted; cancelling the job here would report a
-        // failure while the GPU is still working. It keeps running and the
-        // result is written to the history even if we never come back.
+        isActivityStarted = false
+        cancelBottomSettleAnchor()
+        if (::chatAdapter.isInitialized) chatAdapter.setStreamingVisible(false)
         persistCurrentConversation()
         super.onStop()
     }
@@ -3581,7 +3590,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         omniCallSheet?.dismiss()
         cancelHeldVoiceSession()
-        requestGenerationStop()
+        if (isFinishing) {
+            requestGenerationStop()
+            if (imageToolCoordinatorDelegate.isInitialized()) imageToolCoordinator.stopGeneration()
+        }
         resetManualCompactionState(cancelInFlight = true)
         if (modelSessionCoordinatorDelegate.isInitialized()) {
             modelSessionCoordinator.onDestroy()

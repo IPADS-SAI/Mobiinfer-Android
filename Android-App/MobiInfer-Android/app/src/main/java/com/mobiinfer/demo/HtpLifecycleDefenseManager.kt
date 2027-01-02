@@ -53,6 +53,7 @@ object HtpLifecycleDefenseManager {
             ImageApiForegroundService.isForegroundActive || ImageLocalApiController.isRunning
         },
         isImageGenerationActive = { DualStackArbitrator.isProcessImageBusy() },
+        isGenerationActive = GenerationForegroundService::isActive,
         isNonOmniEngineLoaded = { isNonOmniHtpEngineResident() },
         cancelActiveGeneration = {
             LlamaEngine.getInstanceOrNull()?.cancelGeneration()
@@ -121,6 +122,8 @@ object HtpLifecycleDefenseManager {
 
     fun onLocaleRestartFailed() = controller.onLocaleRestartFailed()
 
+    internal fun onGenerationStateChanged() = controller.onGenerationStateChanged()
+
     fun onEngineLoaded() = controller.onEngineLoaded()
 
     fun onEngineUnloadedOrDestroyed() {
@@ -165,6 +168,9 @@ object HtpLifecycleDefenseManager {
     }
 
     private fun dispatchAsyncUnload(reason: HtpLifecycleDefenseController.UnloadReason, token: Long) {
+        if (reason == HtpLifecycleDefenseController.UnloadReason.THERMAL_CRITICAL) {
+            GenerationForegroundService.cancelActiveWork()
+        }
         defenseScope.launch {
             var actuallyUnloaded = false
             try {
