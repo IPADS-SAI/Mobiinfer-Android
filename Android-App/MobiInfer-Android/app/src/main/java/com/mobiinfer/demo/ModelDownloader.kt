@@ -1053,25 +1053,26 @@ object ModelDownloader {
         if (manifestSources.isEmpty()) {
             throw RuntimeException("Model ${model.id} has no remote repo for bundle manifest $manifestName")
         }
-        val (winningSource, rawEntries) = ModelDownloadMirrors.fetchWithFailover(
+        val (winningSource, orderedEntries) = ModelDownloadMirrors.fetchWithFailover(
             sources = manifestSources,
             fetcher = { source ->
                 sink.checkCancelled()
                 Log.i(TAG, "Fetching bundle manifest [${source.label}]: ${source.url}")
-                http.fetchManifest(sink.httpSession, URL(source.url))
+                val rawEntries = http.fetchManifest(sink.httpSession, URL(source.url))
+                // Validate and normalize inside failover so a structurally invalid or
+                // drifted primary manifest automatically falls back to secondary mirrors.
+                ModelDownloadMirrors.resolveBundleEntries(
+                    model = model,
+                    rawEntries = rawEntries,
+                    winningSourceLabel = source.label,
+                    deferManifestPath = deferManifestPath,
+                )
             },
             onMirrorFailure = { source, err ->
                 Log.w(TAG, "Bundle manifest mirror ${source.label} failed (${err.javaClass.simpleName}): ${err.message}")
             },
         )
-        Log.i(TAG, "Loaded bundle manifest (${rawEntries.size} entries) from ${winningSource.label}")
-        // Stage the expert manifest after its payload files. The live package is untouched.
-        val supplementalDraft = model.supplementalDraftSha256?.let {
-            it to requireNotNull(model.draftFileName)
-        }
-        val hostedEntries = rawEntries.filterNot { it.second == supplementalDraft?.second }
-        val orderedEntries = hostedEntries.filterNot { it.second == deferManifestPath } +
-            hostedEntries.filter { it.second == deferManifestPath } + listOfNotNull(supplementalDraft)
+        Log.i(TAG, "Loaded bundle manifest (${orderedEntries.size} entries) from ${winningSource.label}")
         val root = dir.canonicalFile
         val entries = orderedEntries.map { (sha256, relativePath) ->
             val target = MoePackageVerify.resolveContainedChild(root, relativePath)

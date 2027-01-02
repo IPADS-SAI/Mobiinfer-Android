@@ -63,12 +63,15 @@ object ModelDownloadMirrors {
         relativePath: String,
         preferGlobal: Boolean,
         hfMirrorUrl: String? = null,
+        hfRelativePath: String = relativePath,
     ): List<RemoteMirrorSource> {
-        val encodedPath = encodeRelativePath(relativePath) ?: return emptyList()
+        val encodedMsPath = encodeRelativePath(relativePath) ?: return emptyList()
+        val encodedHfPath = if (hfRelativePath == relativePath) encodedMsPath
+        else encodeRelativePath(hfRelativePath) ?: return emptyList()
         val customMirrorBase = sanitizeHfMirrorUrl(hfMirrorUrl)
         val hfBaseUrl = customMirrorBase.ifEmpty { OFFICIAL_HF_BASE_URL }
-        val hfUrl = buildHfUrl(hfRepo, hfBranch, encodedPath, hfBaseUrl)
-        val msUrl = buildMsUrl(msRepo, msBranch, encodedPath)
+        val hfUrl = buildHfUrl(hfRepo, hfBranch, encodedHfPath, hfBaseUrl)
+        val msUrl = buildMsUrl(msRepo, msBranch, encodedMsPath)
 
         val ordered = if (preferGlobal || customMirrorBase.isNotEmpty()) {
             listOfNotNull(
@@ -109,7 +112,85 @@ object ModelDownloadMirrors {
         relativePath = relativePath,
         preferGlobal = preferGlobal,
         hfMirrorUrl = hfMirrorUrl,
+        hfRelativePath = model.hfRemotePathFor(relativePath),
     )
+
+    /**
+     * Normalizes checksum manifest entries from either HuggingFace or
+     * ModelScope into canonical local bundle paths, scopes downloads to
+     * tier weights + declared [ModelInfo.bundleSidecars] when configured
+     * (injecting shared sidecars missing from per-tier HF manifests and
+     * dropping redundant backups/docs from ModelScope manifests), and
+     * defers [deferManifestPath] until after its payload files.
+     */
+    internal fun resolveBundleEntries(
+        model: ModelInfo,
+        rawEntries: List<Pair<String, String>>,
+        winningSourceLabel: String,
+        deferManifestPath: String? = model.expertsDirectory?.let { "$it/manifest.json" },
+    ): List<Pair<String, String>> {
+        val normalizedByPath = linkedMapOf<String, String>()
+        for ((shaRaw, rawPath) in rawEntries) {
+            val sha = shaRaw.lowercase(Locale.ROOT)
+            val localPath = if (winningSourceLabel == LABEL_HUGGINGFACE) {
+                model.localPathForHfManifestEntry(rawPath)
+            } else {
+                rawPath
+            }
+            val prev = normalizedByPath[localPath]
+            require(prev == null || prev == sha) { "Conflicting SHA-256 entries for $localPath" }
+            normalizedByPath[localPath] = sha
+        }
+
+        val expertsPrefix = model.expertsDirectory?.let { "$it/" }
+        val selectedEntries: List<Pair<String, String>> = if (model.bundleSidecars.isNotEmpty()) {
+            val tierEntries = normalizedByPath.entries.filter { (path, _) ->
+                path == model.ggufFileName || (expertsPrefix != null && path.startsWith(expertsPrefix))
+            }
+            require(tierEntries.isNotEmpty()) { "Bundle manifest contains no tier weights for ${model.id}" }
+
+            val merged = linkedMapOf<String, String>()
+            for ((path, sha) in tierEntries) {
+                merged[path] = sha
+            }
+            require(merged.containsKey(model.ggufFileName)) {
+                "Bundle manifest missing trunk GGUF ${model.ggufFileName} for ${model.id}"
+            }
+            if (expertsPrefix != null) {
+                val expertsManifest = "${expertsPrefix}manifest.json"
+                require(merged.containsKey(expertsManifest)) {
+                    "Bundle manifest missing experts manifest $expertsManifest for ${model.id}"
+                }
+            }
+            for (sidecar in model.bundleSidecars) {
+                val sha = sidecar.sha256?.lowercase(Locale.ROOT) ?: normalizedByPath[sidecar.path]
+                require(sha != null && sha256Hex.matches(sha)) {
+                    "Missing pinned SHA-256 for bundle sidecar ${sidecar.path}"
+                }
+                merged[sidecar.path] = sha
+            }
+            merged.map { (path, sha) -> sha to path }
+        } else {
+            require(normalizedByPath.containsKey(model.ggufFileName)) {
+                "Bundle manifest missing trunk GGUF ${model.ggufFileName} for ${model.id}"
+            }
+            if (expertsPrefix != null) {
+                val expertsManifest = "${expertsPrefix}manifest.json"
+                require(normalizedByPath.containsKey(expertsManifest)) {
+                    "Bundle manifest missing experts manifest $expertsManifest for ${model.id}"
+                }
+            }
+            normalizedByPath.map { (path, sha) -> sha to path }
+        }
+
+        val supplementalDraft = model.supplementalDraftSha256?.let {
+            it to requireNotNull(model.draftFileName)
+        }
+        val hostedEntries = selectedEntries.filterNot { it.second == supplementalDraft?.second }
+        return hostedEntries.filterNot { it.second == deferManifestPath } +
+            hostedEntries.filter { it.second == deferManifestPath } +
+            listOfNotNull(supplementalDraft)
+    }
 
     internal fun parseChecksumManifest(lines: Sequence<String>): List<Pair<String, String>> {
         val entries = linkedMapOf<String, String>()

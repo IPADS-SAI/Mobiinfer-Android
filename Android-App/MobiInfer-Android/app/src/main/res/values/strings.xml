@@ -1262,7 +1262,7 @@
     <string name="model_desc_minicpm_o55_hq3">Crown HQ3 full-duplex voice and video with IQ3_NL_G16 on the NPU.</string>
     <string name="model_desc_minicpm_o55_hq4">Crown HQ4 full-duplex voice and video with higher-precision IQ4_NL on the NPU.</string>
     <string name="config_duplex_requires_npu">Duplex calls require a Snapdragon Hexagon NPU.</string>
-    <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 25–29 GB download.</string>
+    <string name="config_duplex_crown_warning">Crown recommends Hexagon v79 or newer and at least 12 GB of total RAM. This model may run slowly or fail to start on this device after a 20–24 GB download.</string>
     <string name="config_duplex_chat_settings_hint">Context size and temperature apply to text chat. Live Duplex calls use a fixed 4K-token context window.</string>
     <string name="omni_voice_preset_default_zh">Chinese (Default)</string>
 

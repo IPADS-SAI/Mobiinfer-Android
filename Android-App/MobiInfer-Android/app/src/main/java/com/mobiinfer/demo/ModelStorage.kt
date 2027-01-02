@@ -472,7 +472,11 @@ object ModelStorage {
     ): Long {
         if (!supportsSharedOmniSidecars(model) || isSymbolicLink(modelsRoot)) return 0L
         val sources = omniSidecarRoots(modelsRoot, installed)
-        return miniCpmO55SharedSidecarSha256.entries.sumOf { (path, digest) ->
+        val candidateSidecars = model.bundleSidecars.takeIf { it.isNotEmpty() }
+            ?.mapNotNull { file -> file.sha256?.let { file.path to it } }
+            ?.toMap()
+            ?: miniCpmO55SharedSidecarSha256
+        return candidateSidecars.entries.sumOf { (path, digest) ->
             checkCancelled()
             val alreadyCounted = listOf(installed, staged).any { directory ->
                 listOf("", ".part", ".tmp").any { suffix -> entryExists(File(directory, path + suffix)) }

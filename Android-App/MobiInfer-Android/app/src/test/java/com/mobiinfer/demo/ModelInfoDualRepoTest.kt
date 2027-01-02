@@ -147,6 +147,8 @@ class ModelInfoDualRepoTest {
             assertTrue(tier.supportsThinking)
             assertTrue(ModelPrefsStore.supportsStreamingMillionContext(tier))
             assertTrue("${tier.id} msRepo must be valid ModelScope slug", requireNotNull(tier.msRepo).matches(Regex("^fengerhu1/Qwen4-35B-A3B-gguf-hexagon-[a-z0-9-]+$")))
+            assertEquals("IPADS-SAI/Qwen4-35B-A3B-MobiInfer", tier.hfRepo)
+            assertNotNull("${tier.id} hfSubdir must be configured", tier.hfSubdir)
             assertEquals(64, requireNotNull(tier.expertsManifestSha256).length)
         }
 
