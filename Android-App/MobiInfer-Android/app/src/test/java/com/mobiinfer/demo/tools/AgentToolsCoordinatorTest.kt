@@ -345,7 +345,7 @@ class AgentToolsCoordinatorTest {
     }
 
     @Test
-    fun webFetchRequiresUserPastedHostsAndStillEnforcesSsrf() = runBlocking {
+    fun webFetchAllowsPublicUrlsWithoutPastedHostsAndStillEnforcesSsrf() = runBlocking {
         val prefs = FakeSharedPreferences()
         AgentToolsPrefsStore.setWebFetchEnabled(prefs, true)
 
@@ -402,7 +402,7 @@ class AgentToolsCoordinatorTest {
         assertEquals(1, completed.citations.size)
         assertEquals("example.com", completed.citations.single().host)
 
-        // 2. The host allowlist rejects discovered URLs without an interactive prompt.
+        // 2. A non-pasted public URL can be fetched without an interactive prompt.
         var autoFollowUp = ""
         val outcomeAuto = engine.runToolLoop(
             rawUserMessage = "Tell me about cats.",
@@ -420,9 +420,9 @@ class AgentToolsCoordinatorTest {
         assertTrue(outcomeAuto is AgentToolsEngine.LoopOutcome.Completed)
         val autoComp = outcomeAuto as AgentToolsEngine.LoopOutcome.Completed
         assertEquals("Built-in read-only fetch_url must not prompt user consent", 0, consentPrompts.get())
-        assertEquals(AgentToolsProtocol.TraceStatus.ERROR, autoComp.traces.single().status)
-        assertTrue(autoFollowUp.contains("the target host is not permitted"))
-        assertFalse(autoFollowUp.contains("Hello from example."))
+        assertEquals(AgentToolsProtocol.TraceStatus.SUCCESS, autoComp.traces.single().status)
+        assertTrue(autoFollowUp.contains("Hello from example."))
+        assertEquals("article.example.com", autoComp.citations.single().host)
 
         // 3. A user-pasted host must also pass address validation.
         var ssrfFollowUp = ""

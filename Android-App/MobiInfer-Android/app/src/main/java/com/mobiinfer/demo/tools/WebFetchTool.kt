@@ -128,12 +128,20 @@ class WebFetchTool(
                 citations = emptyList(),
             )
 
+        // The orchestrator has authorized the initial request. Restrict redirects
+        // for a non-pasted target to that host.
+        val targetHost = ToolOrchestrator.extractNormalizedHostFromUrl(parsedRequest.url)
+        val effectiveAllowedHosts = if (targetHost != null && targetHost !in context.allowedUserPastedHosts) {
+            setOf(targetHost)
+        } else {
+            context.allowedUserPastedHosts
+        }
         return when (
             val outcome = fetch(
                 request = parsedRequest,
                 remainingBudgetMs = context.remainingBudgetMs,
                 nonce = context.turnNonce,
-                allowedUserPastedHosts = context.allowedUserPastedHosts,
+                allowedUserPastedHosts = effectiveAllowedHosts,
             )
         ) {
             is FetchOutcome.Success -> ToolExecutionResult(

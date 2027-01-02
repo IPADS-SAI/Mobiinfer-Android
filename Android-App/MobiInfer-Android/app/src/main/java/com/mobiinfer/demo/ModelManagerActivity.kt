@@ -869,6 +869,7 @@ class ModelManagerActivity : AppCompatActivity() {
         syncContextSlider(slider, maxSize, size)
         showValue(size)
         slider.addOnChangeListener { _, value, fromUser ->
+            if (!slider.isEnabled || !fromUser) return@addOnChangeListener
             val tokens = PrefillProgress.alignContextSize(
                 value.roundToInt(),
                 LlamaEngine.MIN_CONTEXT_SIZE,
@@ -876,7 +877,7 @@ class ModelManagerActivity : AppCompatActivity() {
                 LlamaEngine.CONTEXT_SIZE_STEP
             )
             showValue(tokens)
-            if (fromUser) LlamaEngine.setContextSize(this, tokens)
+            LlamaEngine.setContextSize(this, tokens)
         }
         for ((preset, button) in presetButtons) {
             button.setOnClickListener {
@@ -892,19 +893,16 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private fun syncContextSlider(slider: Slider, maxSize: Int, currentSize: Int) {
-        val alignedMax = PrefillProgress.alignContextSize(
-            maxSize, LlamaEngine.MIN_CONTEXT_SIZE, maxSize, LlamaEngine.CONTEXT_SIZE_STEP
-        )
-        val alignedValue = PrefillProgress.alignContextSize(
-            currentSize, LlamaEngine.MIN_CONTEXT_SIZE, alignedMax, LlamaEngine.CONTEXT_SIZE_STEP
-        )
-        slider.valueFrom = LlamaEngine.MIN_CONTEXT_SIZE.toFloat()
-        slider.stepSize = LlamaEngine.CONTEXT_SIZE_STEP.toFloat()
-        if (slider.value > alignedMax.toFloat()) {
-            slider.value = alignedMax.toFloat()
+        val spec = ModelPrefsStore.computeContextSliderSpec(maxSize, currentSize)
+        slider.isEnabled = spec.enabled
+        slider.valueFrom = spec.valueFrom
+        slider.stepSize = spec.stepSize
+        // Move the thumb inside the new range before shrinking it.
+        if (slider.value > spec.valueTo) {
+            slider.value = spec.value
         }
-        slider.valueTo = alignedMax.toFloat()
-        slider.value = alignedValue.toFloat()
+        slider.valueTo = spec.valueTo
+        slider.value = spec.value
     }
 
     private fun refreshContextPresets() {

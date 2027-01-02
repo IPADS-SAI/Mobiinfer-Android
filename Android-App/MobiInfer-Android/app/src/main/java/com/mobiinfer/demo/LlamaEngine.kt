@@ -1396,6 +1396,12 @@ class LlamaEngine private constructor(
                     imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
                     hyperOsDmaBufCapped = hyperOsDmaBufCapped,
                 )
+                if (probedBackend.isHexagonNpu) {
+                    ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(
+                        ModelPrefsStore.prefs(context),
+                        HexagonArch.fromBackendDescription(probedDesc),
+                    )
+                }
                 _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)

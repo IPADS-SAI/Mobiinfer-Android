@@ -38,6 +38,7 @@ object ModelPrefsStore {
     // releases where elastic resize defaulted to true are switched off once without
     // clobbering a later manual opt-in.
     const val KEY_XIAOMI_ELASTIC_DEFAULT_MIGRATED = "xiaomi_elastic_default_v1_migrated"
+    internal const val KEY_SM8750_ELASTIC_DEFAULT_MIGRATED = "sm8750_elastic_default_v1_migrated"
     const val KEY_XIAOMI_NPU_MMAP_NOTICE_SHOWN = "xiaomi_npu_mmap_notice_v2_shown"
     const val KEY_LEGACY_SNAPDRAGON_NOTICE_SHOWN = "legacy_snapdragon_compat_notice_shown"
     const val KEY_NON_NPU_NOTICE_SHOWN = "non_npu_compat_notice_shown"
@@ -307,24 +308,41 @@ object ModelPrefsStore {
         editor.apply()
     }
 
+    internal fun migrateSm8750ElasticDefaultIfNeeded(
+        preferences: SharedPreferences,
+        arch: HexagonArch?,
+    ) {
+        if (arch != HexagonArch.V79) return
+        if (preferences.getBoolean(KEY_SM8750_ELASTIC_DEFAULT_MIGRATED, false)) return
+        val editor = preferences.edit()
+            .putBoolean(KEY_SM8750_ELASTIC_DEFAULT_MIGRATED, true)
+        if (preferences.getBoolean(KEY_ELASTIC_RESIZE, false)) {
+            editor.putBoolean(KEY_ELASTIC_RESIZE, false)
+        }
+        editor.apply()
+    }
+
     internal fun seedDeviceDefaults(context: Context) {
         val prefs = prefs(context)
         val manufacturer = Build.MANUFACTURER.orEmpty()
         val brand = Build.BRAND.orEmpty()
+        val soc = currentSocModel()
+        val backendDescription = LlamaEngine.getActiveBackendDescription()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && prefs.all.isEmpty()) {
             val am = context.getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager
             val info = ActivityManager.MemoryInfo()
             am.getMemoryInfo(info)
             seedDeviceDefaults(
                 prefs = prefs,
-                soc = currentSocModel(),
+                soc = soc,
                 totalBytes = info.totalMem,
                 manufacturer = manufacturer,
                 brand = brand,
-                backendDescription = LlamaEngine.getActiveBackendDescription(),
+                backendDescription = backendDescription,
             )
         }
         migrateXiaomiElasticDefaultIfNeeded(prefs, manufacturer, brand)
+        migrateSm8750ElasticDefaultIfNeeded(prefs, HexagonArch.resolve(backendDescription, soc))
     }
 
     // Match the native 16 GB Hexagon v81 tier. Android reports usable RAM after hardware reservations.
@@ -406,6 +424,31 @@ object ModelPrefsStore {
                 enabled = false,
             )
         }
+    }
+
+    internal data class ContextSliderSpec(
+        val valueFrom: Float,
+        val valueTo: Float,
+        val stepSize: Float,
+        val value: Float,
+        val enabled: Boolean,
+    )
+
+    internal fun computeContextSliderSpec(maxContext: Int, desiredContext: Int): ContextSliderSpec {
+        val alignedMax = PrefillProgress.alignContextSize(
+            maxContext, MIN_CONTEXT_SIZE, maxContext, CONTEXT_SIZE_STEP,
+        )
+        val alignedValue = PrefillProgress.alignContextSize(
+            desiredContext, MIN_CONTEXT_SIZE, alignedMax, CONTEXT_SIZE_STEP,
+        )
+        val enabled = alignedMax > MIN_CONTEXT_SIZE
+        return ContextSliderSpec(
+            valueFrom = MIN_CONTEXT_SIZE.toFloat(),
+            valueTo = (if (enabled) alignedMax else MIN_CONTEXT_SIZE + CONTEXT_SIZE_STEP).toFloat(),
+            stepSize = CONTEXT_SIZE_STEP.toFloat(),
+            value = alignedValue.toFloat(),
+            enabled = enabled,
+        )
     }
 
     fun computeMaxMemoryBudgetMb(totalMemBytes: Long): Int {

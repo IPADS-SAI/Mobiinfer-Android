@@ -14,7 +14,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import io.noties.markwon.Markwon
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -30,18 +30,26 @@ internal class OtaUpdateCoordinator(
     private val launchInstallPermission: (Intent) -> Unit,
 ) {
     private var updateCheckStarted = false
+    private var checkJob: Job? = null
     private var updatePrompt: AlertDialog? = null
     private var updateProgressDialog: AlertDialog? = null
     private var pendingInstall: File? = null
 
     fun checkForUpdates(manual: Boolean) {
-        if (!shouldRunCheck(manual, updateCheckStarted)) return
+        if (activity.isFinishing || activity.isDestroyed) return
+        val downloadInProgress = isDownloadInProgress()
+        if (manual && downloadInProgress) {
+            Toast.makeText(activity, R.string.update_downloading, Toast.LENGTH_SHORT).show()
+        }
+        if (!shouldRunCheck(manual, updateCheckStarted, checkJob?.isActive == true, downloadInProgress) ||
+            updatePrompt?.isShowing == true
+        ) return
         if (manual) {
             Toast.makeText(activity, R.string.update_checking, Toast.LENGTH_SHORT).show()
         } else {
             updateCheckStarted = true
         }
-        activity.lifecycleScope.launch {
+        checkJob = activity.lifecycleScope.launch {
             when (val result = UpdateChecker.check(activity, force = manual)) {
                 is UpdateCheck.Available -> {
                     val effectiveSize = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
@@ -81,6 +89,8 @@ internal class OtaUpdateCoordinator(
     }
 
     fun dismissDialogs() {
+        checkJob?.cancel()
+        checkJob = null
         updatePrompt?.dismiss()
         updatePrompt = null
         updateProgressDialog?.dismiss()
@@ -89,7 +99,7 @@ internal class OtaUpdateCoordinator(
 
     private fun showUpdateDialog(info: UpdateInfo, displaySizeBytes: Long = info.sizeBytes) {
         if (activity.isFinishing || activity.isDestroyed) return
-        if (updatePrompt?.isShowing == true) return
+        if (!canShowUpdateDialog(updatePrompt?.isShowing == true, isDownloadInProgress())) return
         val mandatory = isMandatoryUpdate(
             installedVersionCode = UpdateChecker.installedVersionCode(activity),
             minSupportedVersionCode = info.minSupportedVersionCode,
@@ -117,7 +127,11 @@ internal class OtaUpdateCoordinator(
         val builder = AlertDialog.Builder(activity)
             .setTitle(activity.getString(R.string.update_available_title, info.versionName))
             .setView(scrollView)
-            .setPositiveButton(R.string.update_action) { _, _ -> startUpdate(info) }
+            .setPositiveButton(R.string.update_action) { prompt, _ ->
+                if (updatePrompt !== prompt) return@setPositiveButton
+                updatePrompt = null
+                startUpdate(info)
+            }
         if (mandatory) {
             builder.setCancelable(false)
         } else {
@@ -132,6 +146,7 @@ internal class OtaUpdateCoordinator(
     }
 
     private fun startUpdate(info: UpdateInfo) {
+        if (!canShowUpdateDialog(updatePrompt?.isShowing == true, isDownloadInProgress())) return
         if (isBusy()) {
             Toast.makeText(activity, R.string.update_busy, Toast.LENGTH_SHORT).show()
             return
@@ -143,7 +158,11 @@ internal class OtaUpdateCoordinator(
         val dialog = AlertDialog.Builder(activity)
             .setTitle(R.string.update_mobile_title)
             .setMessage(R.string.update_mobile_message)
-            .setPositiveButton(R.string.update_action) { _, _ -> downloadAndInstall(info) }
+            .setPositiveButton(R.string.update_action) { prompt, _ ->
+                if (updatePrompt !== prompt) return@setPositiveButton
+                updatePrompt = null
+                downloadAndInstall(info)
+            }
             .setNegativeButton(R.string.cancel, null)
             .create()
         dialog.setOnDismissListener {
@@ -153,7 +172,11 @@ internal class OtaUpdateCoordinator(
         dialog.show()
     }
 
+    private fun isDownloadInProgress(): Boolean =
+        isDownloadInProgress(updateProgressDialog?.isShowing == true, ApkUpdater.isDownloading)
+
     private fun downloadAndInstall(info: UpdateInfo) {
+        if (activity.isFinishing || activity.isDestroyed || isDownloadInProgress()) return
         val bar = ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             isIndeterminate = info.sizeBytes <= 0
@@ -165,7 +188,6 @@ internal class OtaUpdateCoordinator(
             .setView(bar)
             .setCancelable(false)
             .create()
-        updateProgressDialog?.dismiss()
         updateProgressDialog = progressDialog
         progressDialog.show()
 
@@ -178,8 +200,6 @@ internal class OtaUpdateCoordinator(
                         }
                     }
                 }
-            } catch (e: CancellationException) {
-                throw e
             } finally {
                 if (progressDialog.isShowing) {
                     progressDialog.dismiss()
@@ -239,8 +259,18 @@ internal class OtaUpdateCoordinator(
         private const val PREFS_NAME = "updater"
         private const val KEY_PENDING_APK = "pendingApk"
 
-        internal fun shouldRunCheck(manual: Boolean, alreadyStarted: Boolean): Boolean =
-            manual || !alreadyStarted
+        internal fun shouldRunCheck(
+            manual: Boolean,
+            alreadyStarted: Boolean,
+            checkInProgress: Boolean,
+            downloadInProgress: Boolean,
+        ): Boolean = !checkInProgress && !downloadInProgress && (manual || !alreadyStarted)
+
+        internal fun isDownloadInProgress(progressShowing: Boolean, downloading: Boolean): Boolean =
+            progressShowing || downloading
+
+        internal fun canShowUpdateDialog(promptShowing: Boolean, downloadInProgress: Boolean): Boolean =
+            !promptShowing && !downloadInProgress
 
         internal fun isMandatoryUpdate(
             installedVersionCode: Long,
