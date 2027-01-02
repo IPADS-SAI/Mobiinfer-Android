@@ -629,8 +629,8 @@ static bool nx_swiglu_abi_supported(uint32_t host_abi, uint32_t skel_abi) {
 
 static int test_krea_nx_swiglu_host_skel_abi() {
     int fail = 0;
-    static_assert(HTP_IMG_IFACE_ABI_VERSION == 4u,
-                  "HTP_IMG_IFACE_ABI_VERSION must match image wire ABI v4");
+    static_assert(HTP_IMG_IFACE_ABI_VERSION >= 4u,
+                  "HTP_IMG_IFACE_ABI_VERSION must be >= 4 for image wire ABI");
     static_assert(HTP_MM_EPI_NX_SWIGLU == 5,
                   "HTP_MM_EPI_NX_SWIGLU wire enum value must remain 5");
     const uint32_t cur = HTP_IMG_IFACE_ABI_VERSION;

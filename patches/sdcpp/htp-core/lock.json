@@ -42,7 +42,7 @@
     },
     {
       "name": "hexagon-htp-fa-exp2-oscale-vk-pipeline.patch",
-      "sha256": "2166c8319dea25e3aacbbabda3e88f2a6ae45f305f16b1b299f2ab684a73edee"
+      "sha256": "24ecf66ab9470903d72fdb3a7a628a68fdd310fe54a2c2476b14024476ad63cc"
     }
   ],
   "overlays": [
