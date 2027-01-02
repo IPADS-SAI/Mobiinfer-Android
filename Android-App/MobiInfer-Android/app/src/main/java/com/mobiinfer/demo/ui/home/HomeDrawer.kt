@@ -11,6 +11,8 @@ import android.graphics.RectF
 import android.view.View
 import android.widget.ImageView
 import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -54,6 +56,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
@@ -132,6 +138,9 @@ val HomeDrawerWidth: Dp = 304.dp
 private val ConversationMenuWidth = 220.dp
 private val ConversationMenuShadowPadding = 24.dp
 private val ConversationMenuHorizontalPadding = 24.dp
+private val ConversationMenuPressInset = 8.dp
+private val ConversationMenuHighlightCorner = 20.dp
+private val ConversationMenuHighlightDark = Color(0xFF3A3A3A)
 private val ConversationMenuIconSize = 20.dp
 /** Optical inset of the 24-unit icon canvas rendered into the 20dp slot. */
 private val ConversationMenuIconOpticalInset = 2.5.dp
@@ -167,6 +176,18 @@ private val ConversationRowPressSpring = spring<Float>(
 private val ConversationRowLiftSpring = spring<Float>(
     dampingRatio = 0.80f,
     stiffness = 361f,
+)
+private val ConversationMenuHighlightSpring = spring<Float>(
+    dampingRatio = 0.90f,
+    stiffness = 1600f,
+)
+private val ConversationMenuHighlightAppearSpring = spring<Float>(
+    dampingRatio = 1f,
+    stiffness = 390f,
+)
+private val ConversationMenuHighlightFadeOutSpring = spring<Float>(
+    dampingRatio = 0.95f,
+    stiffness = 500f,
 )
 private val ConversationRowShadowGrowSpring = spring<Float>(
     dampingRatio = 1f,
@@ -1446,6 +1467,66 @@ private object DrawerConversationLiftShadow {
     }
 }
 
+private class DrawerMenuHighlightMotion(
+    private val scope: CoroutineScope,
+) {
+    private var topState by mutableFloatStateOf(0f)
+    private var alphaState by mutableFloatStateOf(0f)
+    private var alphaJob: Job? = null
+    private var topJob: Job? = null
+
+    val top: Float get() = topState
+    val alpha: Float get() = alphaState
+
+    fun startPress(rowTop: Float) {
+        alphaJob?.cancel()
+        topJob?.cancel()
+        topState = rowTop
+        alphaState = 0f
+        animateAlphaTo(1f, ConversationMenuHighlightAppearSpring)
+    }
+
+    fun moveTo(rowTop: Float) {
+        topJob?.cancel()
+        val start = topState
+        topJob = scope.launch {
+            animate(
+                initialValue = start,
+                targetValue = rowTop,
+                animationSpec = ConversationMenuHighlightSpring,
+            ) { value, _ -> topState = value }
+        }
+    }
+
+    fun fadeIn() {
+        animateAlphaTo(1f, ConversationMenuHighlightAppearSpring)
+    }
+
+    fun fadeOut() {
+        animateAlphaTo(0f, ConversationMenuHighlightFadeOutSpring)
+    }
+
+    fun clear() {
+        alphaJob?.cancel()
+        topJob?.cancel()
+        topJob = null
+        alphaJob = null
+        alphaState = 0f
+    }
+
+    private fun animateAlphaTo(target: Float, animationSpec: SpringSpec<Float>) {
+        alphaJob?.cancel()
+        val start = alphaState
+        alphaJob = scope.launch {
+            animate(
+                initialValue = start,
+                targetValue = target,
+                animationSpec = animationSpec,
+            ) { value, _ -> alphaState = value }
+        }
+    }
+}
+
 @Composable
 private fun DrawerConversationMenuCard(
     interactive: Boolean,
@@ -1456,6 +1537,112 @@ private fun DrawerConversationMenuCard(
 ) {
     val colors = LocalMobiColors.current
     val dark = isSystemInDarkTheme()
+    val scope = rememberCoroutineScope()
+    val highlight = remember(scope) { DrawerMenuHighlightMotion(scope) }
+    val currentOnRename by rememberUpdatedState(onRename)
+    val currentOnExport by rememberUpdatedState(onExport)
+    val currentOnMultiSelect by rememberUpdatedState(onMultiSelect)
+    val currentOnDelete by rememberUpdatedState(onDelete)
+    LaunchedEffect(interactive) {
+        if (!interactive) {
+            highlight.clear()
+        }
+    }
+    val cardPointerModifier = if (interactive) {
+        Modifier.pointerInput(interactive) {
+            val cardWidth = size.width.toFloat()
+            val cardHeight = size.height.toFloat()
+            val topPaddingPx = ConversationMenuVerticalPadding.toPx()
+            val rowHeightPx = ConversationMenuRowMinHeight.toPx()
+            val contentInsetPx = ConversationMenuPressInset.toPx()
+            val contentCornerRadiusPx = ConversationMenuHighlightCorner.toPx()
+            fun contentRowAt(position: Offset): Int? {
+                val left = contentInsetPx
+                val right = cardWidth - contentInsetPx
+                val top = topPaddingPx
+                val bottom = cardHeight - topPaddingPx
+                if (position.x < left || position.x > right) return null
+                if (position.y < top || position.y >= bottom) return null
+                // The content area is the card inset 8dp with 20dp concentric corners.
+                val cornerCenterX = when {
+                    position.x < left + contentCornerRadiusPx -> left + contentCornerRadiusPx
+                    position.x > right - contentCornerRadiusPx -> right - contentCornerRadiusPx
+                    else -> null
+                }
+                val cornerCenterY = when {
+                    position.y < top + contentCornerRadiusPx -> top + contentCornerRadiusPx
+                    position.y > bottom - contentCornerRadiusPx -> bottom - contentCornerRadiusPx
+                    else -> null
+                }
+                if (cornerCenterX != null && cornerCenterY != null) {
+                    val dx = position.x - cornerCenterX
+                    val dy = position.y - cornerCenterY
+                    if (dx * dx + dy * dy > contentCornerRadiusPx * contentCornerRadiusPx) {
+                        return null
+                    }
+                }
+                return ((position.y - top) / rowHeightPx)
+                    .toInt()
+                    .coerceIn(0, 3)
+            }
+            fun rowTop(index: Int): Float = topPaddingPx + index * rowHeightPx
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                val startIndex = contentRowAt(down.position)
+                if (startIndex == null) {
+                    drainPointer(down.id)
+                    return@awaitEachGesture
+                }
+                var targetIndex: Int? = startIndex
+                highlight.startPress(rowTop(startIndex))
+                var released = false
+                var releaseIndex: Int? = null
+                try {
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                        change.consume()
+                        if (!change.pressed) {
+                            released = true
+                            releaseIndex = contentRowAt(change.position)
+                            break
+                        }
+                        val index = contentRowAt(change.position)
+                        if (index == null) {
+                            if (targetIndex != null) {
+                                targetIndex = null
+                                highlight.fadeOut()
+                            }
+                        } else if (index != targetIndex) {
+                            val reentering = targetIndex == null
+                            targetIndex = index
+                            if (reentering) {
+                                highlight.fadeIn()
+                            }
+                            highlight.moveTo(rowTop(index))
+                        }
+                    }
+                } finally {
+                    targetIndex = null
+                    if (!released) {
+                        highlight.fadeOut()
+                    }
+                }
+                if (released) {
+                    highlight.clear()
+                    when (releaseIndex) {
+                        0 -> currentOnRename()
+                        1 -> currentOnExport()
+                        2 -> currentOnMultiSelect()
+                        3 -> currentOnDelete()
+                    }
+                }
+            }
+        }
+    } else {
+        Modifier
+    }
     Box(
         modifier = Modifier
             .width(ConversationMenuWidth)
@@ -1482,8 +1669,34 @@ private fun DrawerConversationMenuCard(
                 )
             }
             .background(colors.surfaceRaised, MobiShapes.Large)
-            .clipContentTo(MobiShapes.Large),
+            .clipContentTo(MobiShapes.Large)
+            .then(cardPointerModifier),
     ) {
+        Box(
+            modifier = Modifier
+                .matchParentSize()
+                .drawBehind {
+                    if (!interactive) return@drawBehind
+                    val alpha = highlight.alpha.coerceIn(0f, 1f)
+                    if (alpha <= 0.001f) return@drawBehind
+                    val inset = ConversationMenuPressInset.toPx()
+                    val top = highlight.top
+                    val highlightWidth = size.width - inset * 2f
+                    val highlightHeight = ConversationMenuRowMinHeight.toPx()
+                    val path = DrawerLiftShapePaths.path(
+                        width = highlightWidth,
+                        height = highlightHeight,
+                        radiusPx = ConversationMenuHighlightCorner.toPx(),
+                    )
+                    translate(left = inset, top = top) {
+                        drawPath(
+                            path = path,
+                            color = if (dark) ConversationMenuHighlightDark else colors.fillSelected,
+                            alpha = alpha,
+                        )
+                    }
+                },
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1538,11 +1751,15 @@ private fun DrawerConversationMenuItem(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = ConversationMenuRowMinHeight)
-            .clickable(
-                enabled = interactive,
-                role = Role.Button,
-                onClick = onClick,
-            )
+            .semantics(mergeDescendants = true) {
+                role = Role.Button
+                if (interactive) {
+                    onClick {
+                        onClick()
+                        true
+                    }
+                }
+            }
             .padding(horizontal = ConversationMenuHorizontalPadding),
         verticalAlignment = Alignment.CenterVertically,
     ) {
