@@ -1665,7 +1665,7 @@ struct htp_ssm_conv_direct_snap_ctx {
 // Channel-parallel fused CONCAT + SSM_CONV (+ SiLU) + rollback snapshots for decode (2 <= n_t <= 15, d_conv == 4).
 static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned int nth, unsigned int ith, void * data) {
     (void) nth;
-    const struct htp_ssm_conv_direct_snap_ctx * dctx = (const struct htp_ssm_conv_direct_snap_ctx *) data;
+    struct htp_ssm_conv_direct_snap_ctx * dctx = (struct htp_ssm_conv_direct_snap_ctx *) data;
     const struct htp_tensor * src0     = dctx->octx->src[0]; // x_trans: [n_t, C], nb[0]=x_tok_stride, nb[1]=4
     const struct htp_tensor * src1     = dctx->octx->src[1]; // conv_kernel: [4, C]
     const struct htp_tensor * src2     = dctx->octx->src[2]; // state: [3, C]
@@ -1725,6 +1725,10 @@ static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned in
 
     // 4. Pop x rows [n_t, cn] already landed in seq_T[3 .. 3+n_t-1]
     dma_queue_pop(dma_q);
+    if (dctx->src0_dst_overlap) {
+        // Signal that this thread has finished reading src0 and src2 into VTCM before any thread overwrites overlapping dst/dst_snap.
+        atomic_fetch_add_explicit(&dctx->dma_in_done, 1u, memory_order_release);
+    }
 
     // 5. Overlap snapshot-0 writeback DMA with channel-outer sliding-window (or tree) conv,
     //    then interleave SiLU + per-row dst DMA + remaining vrdelta snapshot packs.
@@ -1733,6 +1737,11 @@ static void ssm_conv_thread_f32_direct_snap(const htp_thread_t * th, unsigned in
     const bool     tree_verify = dctx->tree_verify;
 
     htp_trace_event_start(tr, HTP_TRACE_EVT_HVX_COMP, (uint16_t) c0);
+    if (dctx->src0_dst_overlap) {
+        while (atomic_load_explicit(&dctx->dma_in_done, memory_order_acquire) < dctx->n_active) {
+            hex_pause();
+        }
+    }
     if (snap_slots > 0u) {
         const uint32_t r0 = tree_verify ? (uint32_t) dctx->tap_row[0][1] : (n_t + 0u);
         const uint32_t r1 = tree_verify ? (uint32_t) dctx->tap_row[0][2] : (n_t + 1u);
@@ -1858,24 +1867,47 @@ static int op_ssm_conv_f32_direct_snap(struct htp_ops_context * octx, const stru
         return HTP_STATUS_VTCM_TOO_SMALL;
     }
 
+    const struct htp_tensor * src0     = octx->src[0];
+    const struct htp_tensor * src2     = octx->src[2];
+    const struct htp_tensor * dst      = octx->dst;
+    const struct htp_tensor * dst_snap = octx->dsts[1];
+    const uint64_t s0_lo = (uint64_t) src0->data;
+    const uint64_t s0_hi = s0_lo + (uint64_t) n_t * (uint64_t) src0->nb[0];
+    const uint64_t s2_lo = (uint64_t) src2->data;
+    const uint64_t s2_hi = s2_lo + (uint64_t) C * 3u * sizeof(float);
+    const uint64_t d_lo  = (uint64_t) dst->data;
+    const uint64_t d_hi  = d_lo  + (uint64_t) n_t * (uint64_t) dst->nb[1];
+    const uint64_t sn_lo = (uint64_t) dst_snap->data;
+    const uint64_t sn_hi = sn_lo + (kparams->snap_slots > 0u
+        ? ((uint64_t) (kparams->snap_slots - 1u) * (uint64_t) kparams->snap_stride + (uint64_t) C * 3u * sizeof(float))
+        : 0u);
+    const bool overlap = ((s0_lo < d_hi) && (d_lo < s0_hi)) ||
+                         ((s2_lo < d_hi) && (d_lo < s2_hi)) ||
+                         ((s0_lo < sn_hi) && (sn_lo < s0_hi)) ||
+                         ((s2_lo < sn_hi) && (sn_lo < s2_hi));
+    const uint32_t n_active = MIN(n_hvx, (C + c_per_hvx - 1u) / c_per_hvx);
+
     struct htp_ssm_conv_direct_snap_ctx dctx = {
-        .octx        = octx,
-        .vtcm_base   = (uint8_t *) octx->ctx->vtcm_base,
-        .th_stride   = th_stride,
-        .w_raw_b     = w_raw_b,
-        .w_T_b       = w_T_b,
-        .st_raw_b    = st_raw_b,
-        .seq_row_b   = seq_row_b,
-        .dst_b       = dst_b,
-        .snap_b      = snap_b,
-        .C           = C,
-        .c_per_hvx   = c_per_hvx,
-        .n_t         = n_t,
-        .silu        = kparams->silu,
-        .snap_slots  = kparams->snap_slots,
-        .snap_stride = kparams->snap_stride,
-        .tree_verify = tree_verify,
+        .octx             = octx,
+        .vtcm_base        = (uint8_t *) octx->ctx->vtcm_base,
+        .th_stride        = th_stride,
+        .w_raw_b          = w_raw_b,
+        .w_T_b            = w_T_b,
+        .st_raw_b         = st_raw_b,
+        .seq_row_b        = seq_row_b,
+        .dst_b            = dst_b,
+        .snap_b           = snap_b,
+        .C                = C,
+        .c_per_hvx        = c_per_hvx,
+        .n_t              = n_t,
+        .silu             = kparams->silu,
+        .snap_slots       = kparams->snap_slots,
+        .snap_stride      = kparams->snap_stride,
+        .tree_verify      = tree_verify,
+        .src0_dst_overlap = overlap,
+        .n_active         = n_active,
     };
+    atomic_init(&dctx.dma_in_done, 0u);
     if (tree_verify) {
         ssm_conv_build_tree_taps4(dctx.tap_row, n_t, kparams->tree_parent);
     }

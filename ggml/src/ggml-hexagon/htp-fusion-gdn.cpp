@@ -580,7 +580,7 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
 
     const auto * sk = conv.kparams<htp_ssm_conv_kernel_params>();
     if (sk->direct != 0 || (sk->flags & HTP_SSM_CONV_FLAG_TREE_VERIFY) != 0 ||
-        sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 16 || (sk->d_inner & 31u) != 0) {
+        sk->d_conv != 4 || sk->n_s != 1 || sk->n_t < 1 || (sk->d_inner & 31u) != 0) {
         return false;
     }
 
@@ -649,7 +649,9 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
     const ggml_tensor * cpy_dst = ops[idx_cpy].outputs[0];
     const bool inplace_x = (dst->data == x_trans->data) && (dst->nb[1] == x_trans->nb[0]);
     // In direct==1 mode, op_ssm_conv_f32_direct copies all of src2 (state) into VTCM and flushes
-    // dma0 before any HVX worker writes dst or dsts[1], so dst overlapping state is safe.
+    // dma0 before any HVX worker writes dst or dsts[1]. In direct==2 mode, op_ssm_conv_f32_direct_snap
+    // synchronizes all HVX workers via dma_in_done barrier when dst/dst_snap overlaps src0/src2.
+    const bool use_channel_parallel = (T < 16);
     if ((!inplace_x && htp_tensors_overlap(dst, x_trans)) ||
         htp_tensors_overlap(dst, kernel) ||
         htp_tensors_overlap(cpy_dst, dst) || htp_tensors_overlap(cpy_dst, x_trans) ||
@@ -675,22 +677,44 @@ bool htp_fusion_try_fuse_concat_cpy_ssm_conv(
     }
 
     const uint32_t max_hvx = htp_session_n_hvx(sess);
-    const uint32_t n_hvx   = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, T);
-    const size_t w_raw_b   = ((size_t) C * 4 * sizeof(float) + 127u) & ~127u;
-    const size_t w_T_b     = ((size_t) 4 * C * sizeof(float) + 127u) & ~127u;
-    const size_t st_raw_b  = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
-    const size_t st_T_b    = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
-    const size_t row_b     = ((size_t) C * sizeof(float) + 127u) & ~127u;
-    const size_t bnd_b     = (n_hvx > 1) ? (size_t) (n_hvx - 1) * 3u * row_b : 0;
-    const size_t total_vtcm = (w_raw_b + 128u) + w_T_b + (st_raw_b + 128u) + st_T_b + bnd_b + (size_t) n_hvx * 7u * row_b;
-    if (total_vtcm > htp_session_vtcm_size(sess)) {
-        return false;
-    }
-
     htp_ssm_conv_kernel_params new_kp = *sk;
-    new_kp.n_hvx     = n_hvx;
-    new_kp.direct    = 1;
-    new_kp.vtcm_size = (uint32_t) total_vtcm;
+    if (use_channel_parallel) {
+        // 1 <= T <= 15 (single-token decode & short verify): route through channel-parallel
+        // op_ssm_conv_f32_direct_snap (direct == 2u, snap_slots == 1) across all HVX threads.
+        const uint32_t n_hvx     = std::max<uint32_t>(1u, std::min<uint32_t>(max_hvx > 0 ? max_hvx : 1u, (uint32_t) (C / 32)));
+        const uint32_t c_per_hvx = (uint32_t) ((((size_t) C + n_hvx - 1u) / n_hvx + 31u) & ~31u);
+        const size_t w_raw_b     = (((size_t) c_per_hvx * 4u * sizeof(float) + 127u) & ~127u) + 128u;
+        const size_t w_T_b       = ((size_t) 4u * c_per_hvx * sizeof(float) + 127u) & ~127u;
+        const size_t st_raw_b    = (((size_t) c_per_hvx * 3u * sizeof(float) + 127u) & ~127u) + 128u;
+        const size_t seq_row_b   = ((size_t) c_per_hvx * sizeof(float) + 127u) & ~127u;
+        const size_t seq_T_b     = (size_t) (3u + T) * seq_row_b;
+        const size_t dst_b       = (size_t) T * seq_row_b;
+        const size_t snap_b      = ((size_t) c_per_hvx * 3u * sizeof(float) + 127u) & ~127u;
+        const size_t total_vtcm  = (size_t) n_hvx * (w_raw_b + w_T_b + st_raw_b + seq_T_b + dst_b + 2u * snap_b);
+        if (total_vtcm > htp_session_vtcm_size(sess)) {
+            return false;
+        }
+        new_kp.n_hvx       = n_hvx;
+        new_kp.direct      = 2u;
+        new_kp.snap_slots  = 1u;
+        new_kp.snap_stride = 0u;
+        new_kp.vtcm_size   = (uint32_t) total_vtcm;
+    } else {
+        const uint32_t n_hvx   = (uint32_t) std::min<int64_t>(max_hvx > 0 ? max_hvx : 1, T);
+        const size_t w_raw_b   = ((size_t) C * 4 * sizeof(float) + 127u) & ~127u;
+        const size_t w_T_b     = ((size_t) 4 * C * sizeof(float) + 127u) & ~127u;
+        const size_t st_raw_b  = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
+        const size_t st_T_b    = ((size_t) 3 * C * sizeof(float) + 127u) & ~127u;
+        const size_t row_b     = ((size_t) C * sizeof(float) + 127u) & ~127u;
+        const size_t bnd_b     = (n_hvx > 1) ? (size_t) (n_hvx - 1) * 3u * row_b : 0;
+        const size_t total_vtcm = (w_raw_b + 128u) + w_T_b + (st_raw_b + 128u) + st_T_b + bnd_b + (size_t) n_hvx * 7u * row_b;
+        if (total_vtcm > htp_session_vtcm_size(sess)) {
+            return false;
+        }
+        new_kp.n_hvx     = n_hvx;
+        new_kp.direct    = 1;
+        new_kp.vtcm_size = (uint32_t) total_vtcm;
+    }
 
     conv.inputs  = { x_trans, kernel, state };
     conv.outputs = { dst, cpy_dst };
