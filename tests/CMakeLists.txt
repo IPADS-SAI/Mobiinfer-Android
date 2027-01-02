@@ -159,6 +159,8 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     target_link_libraries(test-grammar-lazy-guard PRIVATE llama)
     llama_build_and_test(test-kv-shift-magnitude.cpp)
     target_link_libraries(test-kv-shift-magnitude PRIVATE llama)
+    llama_build_and_test(test-kv-shift-quant.cpp)
+    target_link_libraries(test-kv-shift-quant PRIVATE llama)
     llama_build_and_test(test-kv-seq-div-cp.cpp)
     target_link_libraries(test-kv-seq-div-cp PRIVATE llama)
     llama_build_and_test(test-chat.cpp WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
@@ -1730,6 +1732,7 @@ set(MOBI_L0_CTESTS
     test-kv-kq-mask-fastpath
     test-kv-seq-div-cp
     test-kv-shift-magnitude
+    test-kv-shift-quant
     test-kv-snapshot-store
     test-load-mode-params
     test-minicpm5-moe
