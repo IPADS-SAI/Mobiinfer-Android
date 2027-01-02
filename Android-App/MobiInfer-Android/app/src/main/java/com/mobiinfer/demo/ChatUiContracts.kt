@@ -11,11 +11,13 @@ internal fun resolveChipsetLabel(
     soc: String,
     backendDescription: String = "",
     isMediaTek: Boolean = false,
+    hasProbedHtpHardware: Boolean = false,
 ): String? {
     val trimmed = soc.trim()
     val arch = HexagonArch.resolve(backendDescription, trimmed)
     return when {
         arch != null -> HexagonArch.displayName(trimmed).ifBlank { "Hexagon ${arch.skelTag}" }
+        hasProbedHtpHardware && trimmed.isNotEmpty() -> HexagonArch.displayName(trimmed)
         isMediaTek -> trimmed.ifBlank { "MediaTek" }
         else -> null
     }

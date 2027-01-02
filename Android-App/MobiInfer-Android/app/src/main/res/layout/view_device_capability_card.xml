@@ -110,6 +110,30 @@
                 android:textSize="12sp" />
         </LinearLayout>
 
+        <!-- Unverified NPU hardware notice (visible when HTP hardware is probed on an unlisted SoC) -->
+        <LinearLayout
+            android:id="@+id/banner_capability_unverified_npu"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginHorizontal="@dimen/settings_horizontal_padding"
+            android:layout_marginBottom="8dp"
+            android:background="@drawable/bg_settings_value_pill"
+            android:backgroundTint="@color/state_warning_container"
+            android:orientation="vertical"
+            android:paddingHorizontal="10dp"
+            android:paddingVertical="8dp"
+            android:visibility="gone"
+            tools:visibility="visible">
+
+            <TextView
+                android:id="@+id/tv_capability_unverified_npu_notice"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:text="@string/home_chipset_unverified_npu_vulkan"
+                android:textColor="@color/on_state_warning_container"
+                android:textSize="12sp" />
+        </LinearLayout>
+
         <!-- Session-scoped RuntimeBackendQuarantine alert (distinct from persistent cache) -->
         <LinearLayout
             android:id="@+id/banner_capability_quarantine"

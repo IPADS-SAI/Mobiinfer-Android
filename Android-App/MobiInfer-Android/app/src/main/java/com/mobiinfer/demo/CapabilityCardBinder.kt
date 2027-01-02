@@ -118,6 +118,7 @@ internal object CapabilityCardBinder {
         val hexagon: HexagonSummary,
         val vulkan: VulkanSummary,
         val hyperOsDmaBufCapped: Boolean,
+        val unverifiedNpuHardware: Boolean = false,
         val quarantinedBackends: List<QuarantinedBackendUi>,
         val reprobeState: ReprobeState,
         val reprobeButtonEnabled: Boolean,
@@ -224,6 +225,7 @@ internal object CapabilityCardBinder {
 
         val hexSummary = buildHexagonSummary(probed = probed, profile = profile)
         val vkSummary = buildVulkanSummary(probed = probed, profile = profile)
+        val unverifiedNpu = probed && InferenceBackendPolicy.hasUnverifiedNpuHardware(profile)
 
         // Pre-validate arch and status before delegating to VmemTier.resolve so
         // malformed upward-clamped or legacy (<v73) profiles always yield NONE.
@@ -262,6 +264,7 @@ internal object CapabilityCardBinder {
             hexagon = hexSummary,
             vulkan = vkSummary,
             hyperOsDmaBufCapped = hyperOsCapped,
+            unverifiedNpuHardware = unverifiedNpu,
             quarantinedBackends = quarantineList,
             reprobeState = reprobeState,
             reprobeButtonEnabled = !isBusy,
@@ -277,14 +280,20 @@ internal object CapabilityCardBinder {
     fun needsRestartToApply(
         baseRuntime: RuntimeCapabilities?,
         freshProfile: DeviceCapabilityProfile,
+        preference: InferenceBackendPreference = InferenceBackendPreference.AUTO,
     ): Boolean {
         val freshHtpReady = CapabilityProbePolicy.ready(freshProfile, ProbeBackend.HEXAGON)
         val freshVkReady = CapabilityProbePolicy.ready(freshProfile, ProbeBackend.VULKAN)
+        val wantsHtp = freshHtpReady && when (preference) {
+            InferenceBackendPreference.VULKAN -> false
+            InferenceBackendPreference.NPU -> true
+            InferenceBackendPreference.AUTO -> !InferenceBackendPolicy.hasUnverifiedNpuHardware(freshProfile)
+        }
         if (baseRuntime == null) {
-            return freshHtpReady || freshVkReady
+            return wantsHtp || freshVkReady
         }
         return when {
-            freshHtpReady && !baseRuntime.activeBackend.isHexagonNpu -> true
+            wantsHtp && !baseRuntime.activeBackend.isHexagonNpu -> true
             freshVkReady && baseRuntime.activeBackend == RuntimeBackend.CPU -> true
             else -> false
         }
@@ -301,6 +310,7 @@ internal object CapabilityCardBinder {
         baseRuntime: RuntimeCapabilities?,
         freshProfile: DeviceCapabilityProfile,
         allowedMask: Int,
+        preference: InferenceBackendPreference = InferenceBackendPreference.AUTO,
     ): ReprobeState {
         var hasTimeout = false
         var hasFailure = false
@@ -328,7 +338,7 @@ internal object CapabilityCardBinder {
             )
         }
         return ReprobeState.Succeeded(
-            restartRequired = needsRestartToApply(baseRuntime, freshProfile),
+            restartRequired = needsRestartToApply(baseRuntime, freshProfile, preference),
             durationMs = freshProfile.probeDurationMs.coerceAtLeast(0L),
         )
     }
@@ -753,6 +763,7 @@ internal object CapabilityCardBinder {
             onBackendRevalidated: (ProbeBackend) -> Unit,
             runProbe: suspend (allowedMask: Int) -> DeviceCapabilityProfile,
             onStateUpdated: (ReprobeState, DeviceCapabilityProfile?) -> Unit = { _, _ -> },
+            preferenceProvider: () -> InferenceBackendPreference = { InferenceBackendPreference.AUTO },
         ): ReprobeState? {
             if (tryBegin() != ReprobeTriggerStatus.STARTED) return null
             onStateUpdated(ReprobeState.Probing, latestProfile)
@@ -782,6 +793,7 @@ internal object CapabilityCardBinder {
                         baseRuntime = baseRuntimeProvider(),
                         freshProfile = fresh,
                         allowedMask = allowedMask,
+                        preference = preferenceProvider(),
                     )
                 }
                 synchronized(this) {

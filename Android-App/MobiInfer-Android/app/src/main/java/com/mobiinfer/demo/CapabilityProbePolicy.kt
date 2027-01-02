@@ -80,8 +80,26 @@ internal object CapabilityProbePolicy {
         active: RuntimeBackend,
     ): RuntimeBackend? = active.takeIf { probed && !temporaryFallback }
 
-    fun temporaryFallback(profile: DeviceCapabilityProfile?, active: RuntimeBackend): Boolean =
-        !active.isHexagonNpu && !unsupportedHtp(profile)
+    fun temporaryFallback(
+        profile: DeviceCapabilityProfile?,
+        active: RuntimeBackend,
+        preference: InferenceBackendPreference = InferenceBackendPreference.AUTO,
+        socModel: String = profile?.socModel.orEmpty(),
+        forceBackendProp: String = "",
+    ): Boolean {
+        if (active.isHexagonNpu) return false
+        if (unsupportedHtp(profile)) return false
+        val force = InferenceBackendPolicy.normalizeForceBackendProp(forceBackendProp)
+        if (force == "vulkan" || force == "gpu" || force == "cpu") return false
+        if (preference == InferenceBackendPreference.VULKAN) return false
+        val effectiveSoc = socModel.ifBlank { profile?.socModel.orEmpty() }
+        if (preference == InferenceBackendPreference.AUTO &&
+            InferenceBackendPolicy.hasUnverifiedNpuHardware(profile, effectiveSoc)
+        ) {
+            return false
+        }
+        return true
+    }
 
     /**
      * True when the isolated `:probe_htp` service failed transiently (e.g., OEM
@@ -93,15 +111,25 @@ internal object CapabilityProbePolicy {
         profile: DeviceCapabilityProfile?,
         initAllowHtp: Boolean,
         mediaTek: Boolean,
+        preference: InferenceBackendPreference = InferenceBackendPreference.AUTO,
+        socModel: String = profile?.socModel.orEmpty(),
     ): Boolean {
         if (!initAllowHtp || mediaTek) return false
+        if (preference == InferenceBackendPreference.VULKAN) return false
         if (ready(profile, ProbeBackend.HEXAGON)) return false
         if (unsupportedHtp(profile)) return false
         val hex = profile?.backends?.get(ProbeBackend.HEXAGON)
         if (hex?.reasonCode == "hexagon_policy_disabled" || hex?.reasonCode == "no_compatible_skel") {
             return false
         }
-        if (profile != null && HexagonArch.knownUnsupportedSocArch(profile.socModel) != null) {
+        val effectiveSoc = socModel.ifBlank { profile?.socModel.orEmpty() }
+        if (effectiveSoc.isNotEmpty() && HexagonArch.knownUnsupportedSocArch(effectiveSoc) != null) {
+            return false
+        }
+        if (preference == InferenceBackendPreference.AUTO &&
+            effectiveSoc.isNotEmpty() &&
+            !HexagonArch.isVerifiedNpuSoc(effectiveSoc)
+        ) {
             return false
         }
         return true

@@ -124,6 +124,7 @@ import com.mobiinfer.demo.ChatMessage
 import com.mobiinfer.demo.ChatMessageDiffCallback
 import com.mobiinfer.demo.DownloadAction
 import com.mobiinfer.demo.ImageOutput
+import com.mobiinfer.demo.InferenceBackendPolicy
 import com.mobiinfer.demo.LlamaEngine
 import com.mobiinfer.demo.MarkdownCodeBlockExtractor
 import com.mobiinfer.demo.MarkdownEscape
@@ -771,6 +772,9 @@ private fun WelcomeCardItem(
     val context = LocalContext.current
     val colors = chatColors()
 
+    val activeBackend by LlamaEngine.activeBackendFlow.collectAsState(
+        initial = LlamaEngine.activeBackendFlow.value,
+    )
     val probed by LlamaEngine.backendProbedFlow.collectAsState(
         initial = LlamaEngine.backendProbedFlow.value,
     )
@@ -784,6 +788,7 @@ private fun WelcomeCardItem(
     val chipset = remember(
         context,
         revision,
+        activeBackend,
         probed,
         htpRejected,
         htpProbeCrashed,
@@ -794,34 +799,33 @@ private fun WelcomeCardItem(
             null
         } else {
             val isMediaTek = LlamaEngine.isMediaTekDevice()
+            val unverifiedNpu = probed && LlamaEngine.isUnverifiedNpuHardware()
             val chip = resolveChipsetLabel(
                 soc = LlamaEngine.deviceSocModel,
                 backendDescription = LlamaEngine.getActiveBackendDescription(),
                 isMediaTek = isMediaTek,
+                hasProbedHtpHardware = unverifiedNpu,
             )
             if (chip == null) {
                 null
             } else {
                 val probing = !probed && !isMediaTek
-                val standard =
-                    htpProbeCrashed || htpRejected || !LlamaEngine.getActiveBackend().isHexagonNpu
-                val status = context.getString(
-                    when {
-                        probing -> R.string.home_chipset_checking
-                        htpProbeCrashed -> R.string.htp_probe_crashed_fallback
-                        htpRejected -> R.string.home_chipset_htp_rejected
-                        LlamaEngine.willRetryHtpProbeOnRestart() ->
-                            R.string.home_chipset_temporary_fallback
-                        standard -> R.string.home_chipset_standard
-                        else -> R.string.home_chipset_htp
-                    },
+                val decision = InferenceBackendPolicy.resolveChipsetBanner(
+                    probing = probing,
+                    htpProbeCrashed = htpProbeCrashed,
+                    htpRejected = htpRejected,
+                    activeBackend = activeBackend,
+                    preference = LlamaEngine.getInferenceBackendPreference(context),
+                    unverifiedNpuHardware = unverifiedNpu,
+                    willRetryHtpOnRestart = LlamaEngine.willRetryHtpProbeOnRestart(),
                 )
+                val status = context.getString(decision.statusRes)
                 WelcomeChipset(
                     chip = chip,
                     status = status,
                     summary = context.getString(R.string.home_chipset_summary, chip, status),
                     probing = probing,
-                    standard = standard,
+                    standard = decision.standardTone,
                 )
             }
         }

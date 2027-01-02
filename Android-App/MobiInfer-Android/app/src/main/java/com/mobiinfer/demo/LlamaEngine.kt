@@ -225,6 +225,20 @@ class LlamaEngine private constructor(
 
         fun isBackendProbed(): Boolean = _backendProbed.value
 
+        fun getInferenceBackendPreference(context: Context): InferenceBackendPreference =
+            ModelPrefsStore.getInferenceBackendPreference(context)
+
+        internal fun isUnverifiedNpuHardware(): Boolean {
+            val profile = runtimeCapabilities?.profile ?: CapabilityProbeCoordinator.cachedProfile()
+            return InferenceBackendPolicy.hasUnverifiedNpuHardware(profile, deviceSocModel)
+        }
+
+        internal fun readForceBackendPropSafe(): String = runCatchingNonCancellation {
+            val type = Class.forName("android.os.SystemProperties")
+            (type.getMethod("get", String::class.java)
+                .invoke(null, "debug.mobiinfer.force_backend") as? String).orEmpty().trim()
+        }.getOrDefault("")
+
         internal fun isTemporaryBackendFallback(): Boolean = isBackendProbed() && temporaryBackendFallback
 
         internal fun willRetryHtpProbeOnRestart(): Boolean = isBackendProbed() && retryHtpProbeOnRestart
@@ -1260,6 +1274,27 @@ class LlamaEngine private constructor(
         return LlamaEngineRuntimeHelpers.formatNativeErrorSuffix(detail)
     }
 
+    data class BackendSwitchResult(
+        val preference: InferenceBackendPreference,
+        val activeBackend: RuntimeBackend,
+        val description: String,
+        val restartRequired: Boolean,
+        val busyRejected: Boolean = false,
+    )
+
+    @Volatile
+    private var processRegisteredBackendMask: Int = 0
+    @Volatile
+    private var initCapabilityProfile: DeviceCapabilityProfile? = null
+    @Volatile
+    private var initAllowHtpDecision: Boolean = false
+    @Volatile
+    private var initCrashedFallback: Boolean = false
+    @Volatile
+    private var initHyperOsDmaBufCapped: Boolean = false
+    @Volatile
+    private var initMediaTek: Boolean = false
+
     private val probeLog by lazy { HtpProbeLog(context.noBackupFilesDir) }
 
     private fun formatBackendDescription(probedDesc: String, probeCrashedFallback: Boolean): String =
@@ -1268,6 +1303,154 @@ class LlamaEngine private constructor(
             probeCrashedFallback = probeCrashedFallback,
             fallbackNote = if (probeCrashedFallback) context.getString(R.string.htp_probe_crashed_fallback) else "",
         )
+
+    private fun publishActiveBackendLocked(
+        probedBackend: RuntimeBackend,
+        probedDesc: String,
+        capabilityProfile: DeviceCapabilityProfile?,
+        userPref: InferenceBackendPreference,
+        socModel: String,
+    ) {
+        val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
+            processRegisteredBackendMask or CapabilityProbePolicy.HTP
+        } else {
+            processRegisteredBackendMask and CapabilityProbePolicy.HTP.inv()
+        }
+        val probedLowVmem = if (probedBackend.isHexagonNpu) {
+            try {
+                nativeIsLowVmem()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                false
+            }
+        } else {
+            false
+        }
+        val fallbackActive = initCrashedFallback && !probedBackend.isHexagonNpu
+        val formattedDesc = formatBackendDescription(probedDesc, fallbackActive)
+        val forceProp = readForceBackendPropSafe()
+        backendInitError = null
+        _htpProbeCrashedFallback.value = fallbackActive
+        activeBackendDescription = formattedDesc
+        activeLowVmem = probedLowVmem
+        _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
+        temporaryBackendFallback = !initMediaTek &&
+            CapabilityProbePolicy.temporaryFallback(
+                profile = capabilityProfile,
+                active = probedBackend,
+                preference = userPref,
+                socModel = socModel,
+                forceBackendProp = forceProp,
+            )
+        retryHtpProbeOnRestart = temporaryBackendFallback && initAllowHtpDecision &&
+            capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
+        runtimeCapabilities = RuntimeCapabilities(
+            profile = capabilityProfile,
+            enabledMask = effectiveEnabledMask,
+            activeBackend = probedBackend,
+            temporaryFallback = temporaryBackendFallback,
+            retryHtpOnRestart = retryHtpProbeOnRestart,
+            imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
+            hyperOsDmaBufCapped = initHyperOsDmaBufCapped,
+        )
+        if (probedBackend.isHexagonNpu) {
+            ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(
+                ModelPrefsStore.prefs(context),
+                HexagonArch.fromBackendDescription(probedDesc),
+            )
+        }
+        _activeBackend.value = probedBackend
+    }
+
+    /**
+     * Switches the persisted inference backend preference (`AUTO / NPU / VULKAN`),
+     * unloads any active model cleanly, refreshes native backend resolution, and
+     * updates [activeBackendFlow] and [runtimeCapabilities].
+     */
+    suspend fun switchInferenceBackend(
+        preference: InferenceBackendPreference,
+    ): BackendSwitchResult = withContext(NonCancellable + llamaDispatcher) {
+        val socModel = deviceSocModel
+        val latestProfile = CapabilityProbeCoordinator.cachedProfile() ?: initCapabilityProfile
+        if (destroyed.get() || _nativeCallTimedOut || !nativeLoaded) {
+            ModelPrefsStore.setInferenceBackendPreference(context, preference)
+            ModelPrefsStore.markModelSwitched(context)
+            return@withContext BackendSwitchResult(
+                preference = preference,
+                activeBackend = getActiveBackend(),
+                description = activeBackendDescription,
+                restartRequired = true,
+            )
+        }
+        val imageBusy = DualStackArbitrator.isImageActive ||
+            ImageEngine.getInstanceOrNull()?.isGenerating == true ||
+            DualStackArbitrator.isProcessImageBusy()
+        if (isActivelyBusyForImageArbitration() || imageBusy) {
+            return@withContext BackendSwitchResult(
+                preference = preference,
+                activeBackend = getActiveBackend(),
+                description = activeBackendDescription,
+                restartRequired = false,
+                busyRejected = true,
+            )
+        }
+
+        val wasNpu = getActiveBackend().isHexagonNpu
+        unloadModelInner()
+        ModelPrefsStore.setInferenceBackendPreference(context, preference)
+        ModelPrefsStore.markModelSwitched(context)
+
+        val nextBackend = runCatchingNonCancellation {
+            RuntimeBackend.fromNativeCode(nativeGetActiveBackend())
+        }.getOrDefault(RuntimeBackend.CPU)
+        if (wasNpu && !nextBackend.isHexagonNpu) {
+            runCatchingNonCancellation { ImageEngine.getInstanceOrNull()?.destroyIfLoaded() }
+        }
+        val nextDesc = runCatchingNonCancellation { nativeGetBackendDescription() }.getOrDefault("")
+        var effectiveProfile = latestProfile
+        if (nextBackend.isHexagonNpu && !CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)) {
+            CapabilityProbePolicy.reconcileInProcessHtpProfile(
+                profile = effectiveProfile,
+                probedBackend = nextBackend,
+                probedDesc = nextDesc,
+                fallbackTier0 = { DeviceCapabilityProfile.staticFor(context) },
+            )?.let { effectiveProfile = it }
+        }
+        initCapabilityProfile = effectiveProfile
+        publishActiveBackendLocked(
+            probedBackend = nextBackend,
+            probedDesc = nextDesc,
+            capabilityProfile = effectiveProfile,
+            userPref = preference,
+            socModel = socModel,
+        )
+        val forceActive = readForceBackendPropSafe().isNotEmpty()
+        val restartRequired = !forceActive && when (preference) {
+            InferenceBackendPreference.NPU ->
+                !nextBackend.isHexagonNpu && CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)
+            InferenceBackendPreference.VULKAN ->
+                nextBackend != RuntimeBackend.GPU_VULKAN && CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.VULKAN)
+            InferenceBackendPreference.AUTO ->
+                HexagonArch.isVerifiedNpuSoc(socModel) &&
+                    !nextBackend.isHexagonNpu &&
+                    CapabilityProbePolicy.ready(effectiveProfile, ProbeBackend.HEXAGON)
+        }
+        Log.i(
+            TAG,
+            "Switched inference backend preference=$preference -> active=$nextBackend ($activeBackendDescription, restartRequired=$restartRequired)",
+        )
+        RuntimeLogBuffer.log(
+            "backend",
+            "Switched preference=$preference -> $nextBackend ($activeBackendDescription, restartRequired=$restartRequired)",
+        )
+        BackendSwitchResult(
+            preference = preference,
+            activeBackend = nextBackend,
+            description = activeBackendDescription,
+            restartRequired = restartRequired,
+        )
+    }
 
     init {
         llamaScope.launch {
@@ -1305,10 +1488,14 @@ class LlamaEngine private constructor(
                 // Do not hard-cap Xiaomi/HyperOS devices by brand (keep only the
                 // first-launch NPU mmap notice and default-off elastic resize).
                 val hyperOsDmaBufCapped = false
+                val socModel = deviceSocModel
+                val userPref = ModelPrefsStore.getInferenceBackendPreference(context)
                 val attemptInProcessHtpFallback = CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
                     profile = capabilityProfile,
                     initAllowHtp = initDecision.allowHtp,
                     mediaTek = mediaTek,
+                    preference = userPref,
+                    socModel = socModel,
                 )
                 val requestedMask = CapabilityProbePolicy.readyMask(capabilityProfile) or
                     if (attemptInProcessHtpFallback) CapabilityProbePolicy.HTP else 0
@@ -1324,6 +1511,7 @@ class LlamaEngine private constructor(
                     )
                 }
                 val enabled = DeviceCapabilityProbeNative.restrictBackends(requestedMask)
+                ModelPrefsStore.syncInferenceBackendPrefFile(context, socModel, userPref)
                 System.loadLibrary("mobiinfer")
                 runCatchingNonCancellation { nativeSetFilesDir(context.filesDir.absolutePath) }
                     .onFailure { Log.w(TAG, "Failed to register native files dir", it) }
@@ -1374,54 +1562,24 @@ class LlamaEngine private constructor(
                         RuntimeLogBuffer.log("backend", "Reconciled in-process Hexagon NPU after isolated probe fallback ($probedDesc)")
                     }
                 }
-                val effectiveEnabledMask = if (probedBackend.isHexagonNpu) {
-                    enabled or CapabilityProbePolicy.HTP
-                } else {
-                    enabled and CapabilityProbePolicy.HTP.inv()
-                }
-                val probedLowVmem = if (probedBackend.isHexagonNpu) {
-                    try {
-                        nativeIsLowVmem()
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Throwable) {
-                        false
-                    }
-                } else {
-                    false
-                }
-                val fallbackActive = initDecision.crashedFallback && !probedBackend.isHexagonNpu
-                val formattedDesc = formatBackendDescription(probedDesc, fallbackActive)
-                backendInitError = null
-                _htpProbeCrashedFallback.value = fallbackActive
-                activeBackendDescription = formattedDesc
-                activeLowVmem = probedLowVmem
-                _htpLoadRejected.value = consumeHtpLoadRejection() && !probedBackend.isHexagonNpu
-                temporaryBackendFallback = !mediaTek &&
-                    CapabilityProbePolicy.temporaryFallback(capabilityProfile, probedBackend)
-                retryHtpProbeOnRestart = temporaryBackendFallback && initDecision.allowHtp &&
-                    capabilityProfile?.backends?.get(ProbeBackend.HEXAGON)?.reasonCode != "hexagon_policy_disabled"
-                runtimeCapabilities = RuntimeCapabilities(
-                    profile = capabilityProfile,
-                    enabledMask = effectiveEnabledMask,
-                    activeBackend = probedBackend,
-                    temporaryFallback = temporaryBackendFallback,
-                    retryHtpOnRestart = retryHtpProbeOnRestart,
-                    imageSkels = RuntimeCapabilities.imageSkels(File(nativeLibDir)),
-                    hyperOsDmaBufCapped = hyperOsDmaBufCapped,
+                processRegisteredBackendMask = enabled
+                initCapabilityProfile = capabilityProfile
+                initAllowHtpDecision = initDecision.allowHtp
+                initCrashedFallback = initDecision.crashedFallback
+                initHyperOsDmaBufCapped = hyperOsDmaBufCapped
+                initMediaTek = mediaTek
+                publishActiveBackendLocked(
+                    probedBackend = probedBackend,
+                    probedDesc = probedDesc,
+                    capabilityProfile = capabilityProfile,
+                    userPref = userPref,
+                    socModel = socModel,
                 )
-                if (probedBackend.isHexagonNpu) {
-                    ModelPrefsStore.migrateSm8750ElasticDefaultIfNeeded(
-                        ModelPrefsStore.prefs(context),
-                        HexagonArch.fromBackendDescription(probedDesc),
-                    )
-                }
-                _activeBackend.value = probedBackend
                 _backendProbed.value = true
                 applyDefaultModelIfNeeded(context)
-                Log.i(TAG, "Probed runtime backend: $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
-                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($formattedDesc, low_vmem=$probedLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
-                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$formattedDesc low_vmem=$probedLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
+                Log.i(TAG, "Probed runtime backend: $probedBackend ($activeBackendDescription, pref=$userPref, low_vmem=$activeLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                RuntimeLogBuffer.log("backend", "Probed $probedBackend ($activeBackendDescription, pref=$userPref, low_vmem=$activeLowVmem, hyperos_dmabuf_cap=$hyperOsDmaBufCapped)")
+                DebugLogBridge.dump("backend", "init: backend=$probedBackend desc=$activeBackendDescription pref=$userPref low_vmem=$activeLowVmem hyperos_dmabuf_cap=$hyperOsDmaBufCapped")
                 synchronized(dmaPaceLock) {
                     nativeLoaded = true
                     setDmaPaceModeNative(pendingDmaPaceMode)

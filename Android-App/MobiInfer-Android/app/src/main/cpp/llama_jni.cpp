@@ -317,7 +317,9 @@ static void set_active_backend(RuntimeBackend backend, const std::string & desc)
 static RuntimeBackend refresh_runtime_backend() {
     std::lock_guard<std::mutex> lk(g_backend_mu);
     std::string desc;
-    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc);
+    const std::string app_pref =
+        mobiinfer::read_app_inference_backend_pref(mobiinfer::pressure_controller().get_cache_dir());
+    g_active_backend = mobiinfer::resolve_runtime_backend(g_allow_htp, desc, app_pref);
     g_backend_description = desc;
     return g_active_backend;
 }
