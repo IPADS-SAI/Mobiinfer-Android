@@ -260,6 +260,10 @@ llama_moe_prefill_error llama_get_moe_prefill_error(const llama_context * ctx) {
     return ctx ? ctx->last_moe_prefill_error : llama_moe_prefill_error{};
 }
 
+size_t llama_get_unified_window_shortfall(const llama_context * ctx) {
+    return ctx ? ctx->last_unified_window_shortfall : 0;
+}
+
 int32_t llama_moe_window_width(const llama_context * ctx) {
     return ctx ? ctx->moe_window_width() : 0;
 }
@@ -1108,6 +1112,22 @@ int32_t llama_encode(
         LLAMA_LOG_ERROR("%s: failed to encode, ret = %d\n", __func__, ret);
     }
 
+    return ret;
+}
+
+bool llama_unified_window_enabled(const llama_context * ctx) {
+    return ctx && ctx->unified_window_enabled();
+}
+
+void llama_unified_begin_prompt(llama_context * ctx) {
+    if (ctx) ctx->unified_begin_prompt();
+}
+
+int32_t llama_decode_with_phase(llama_context * ctx, llama_batch batch, bool is_prompt) {
+    const int ret = ctx->decode(batch, nullptr, nullptr, is_prompt ? 1 : 0);
+    if (ret != 0 && ret != 1) {
+        LLAMA_LOG_ERROR("%s: failed to decode, ret = %d\n", __func__, ret);
+    }
     return ret;
 }
 

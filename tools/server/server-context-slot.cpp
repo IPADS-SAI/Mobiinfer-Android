@@ -1069,12 +1069,18 @@ void server_context_impl::send_partial_response(server_slot & slot, const comple
     queue_results.send(std::move(res));
 }
 
-int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch & batch_view) {
+int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch & batch_view, bool prompt) {
+    const bool phased = slots.size() == 1 && llama_unified_window_enabled(ctx_tgt);
+    const auto decode_without_progress = [&]() {
+        return phased
+            ? llama_decode_with_phase(ctx_tgt, batch_view, prompt)
+            : llama_decode(ctx_tgt, batch_view);
+    };
     // Long contexts can lower the actual microbatch size below the
     // configured llama_n_ubatch(). Let decode report its real boundaries.
-    if (batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
+    if ((phased && !prompt) || batch_view.n_tokens != batch.n_tokens || batch_view.n_tokens <= 1 ||
             batch_view.n_seq_id[0] != 1) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     const llama_seq_id id = batch_view.seq_id[0][0];
@@ -1083,20 +1089,20 @@ int32_t server_context_impl::decode_batch_with_prompt_progress(const llama_batch
             (slot->state != SLOT_STATE_PROCESSING_PROMPT && slot->state != SLOT_STATE_DONE_PROMPT) ||
             slot->task->type != SERVER_TASK_TYPE_COMPLETION ||
             !slot->task->params.stream || !slot->task->params.return_progress) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     // Only translate microbatch row counts when this whole batch belongs
     // to one prompt. Mixed batches keep their normal per-slot updates.
     for (int32_t i = 1; i < batch_view.n_tokens; ++i) {
         if (batch_view.n_seq_id[i] != 1 || batch_view.seq_id[i][0] != id) {
-            return llama_decode(ctx_tgt, batch_view);
+            return decode_without_progress();
         }
     }
 
     const int32_t before = (int32_t) slot->prompt.tokens.size() - batch_view.n_tokens;
     if (before < slot->n_prompt_tokens_cache) {
-        return llama_decode(ctx_tgt, batch_view);
+        return decode_without_progress();
     }
 
     struct progress_data {

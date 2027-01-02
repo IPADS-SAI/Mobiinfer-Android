@@ -905,6 +905,9 @@ void server_context_impl::update_slots() {
 
                     slot.n_prompt_tokens_cache = n_past;
                     slot.n_prompt_tokens_processed = 0;
+                    if (slots.size() == 1 && llama_unified_window_enabled(ctx_tgt)) {
+                        llama_unified_begin_prompt(ctx_tgt);
+                    }
 
                     if (n_past == 0 && slot.diag_slot_reset_reason == "none") {
                         if (had_kv_evicted_prior) {
@@ -1583,7 +1586,7 @@ void server_context_impl::update_slots() {
             }
         }
         const int ret = armed_tree_this_decode || tree_verify_slot == nullptr
-            ? decode_batch_with_prompt_progress(batch_view)
+            ? decode_batch_with_prompt_progress(batch_view, generating.empty())
             : -1;
         if (profile_target) {
             // Diagnostic synchronization makes this inclusive of completed
@@ -1665,6 +1668,9 @@ void server_context_impl::update_slots() {
                                     failure.available_mib, failure.reserve_mib, failure.chunk_mib);
                         }
                         err += "Free memory or shorten the prompt, then retry.";
+                    } else if (const auto shortfall = llama_get_unified_window_shortfall(ctx_tgt)) {
+                        err_type = ERROR_TYPE_UNAVAILABLE;
+                        err = format_unified_window_failure(shortfall);
                     } else {
                         err = format_decode_failure(ret, n_tokens, batch_is_embd, has_spec_verify);
                     }
