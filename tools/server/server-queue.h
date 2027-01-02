@@ -5,6 +5,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <vector>
 #include <unordered_set>
@@ -234,6 +235,10 @@ struct server_response_reader {
 
     const int64_t time_start_ms = ggml_time_ms();
 
+    // Time source for the wait limit in next(). Tests replace it to place the
+    // limit deterministically around the receive.
+    std::function<std::chrono::steady_clock::time_point()> clock_now = [] { return std::chrono::steady_clock::now(); };
+
     // tracking generation state and partial tool calls
     // only used by streaming completions
     std::vector<task_result_state> states;
@@ -254,7 +259,10 @@ struct server_response_reader {
     void post_tasks(std::vector<server_task> && tasks, bool front = false);
     bool has_next() const;
 
-    // Return nullptr if should_stop() is true or a positive wait limit expires.
+    // Return nullptr if should_stop() is true or the wait limit expires before a
+    // result is received. The limit only bounds waiting: a result that has been
+    // received is always processed and returned, so callers that need a strict
+    // acceptance deadline must check it themselves.
     // note: if one error is received, it will stop further processing and return error result
     server_task_result_ptr next(const std::function<bool()> & should_stop, int max_wait_seconds = 0);
     server_task_result_ptr next(const std::function<bool()> & should_stop, std::chrono::steady_clock::time_point deadline);

@@ -1154,6 +1154,11 @@ server_reset_conversation_result server_context::reset_conversation(
         abandoned->store(true, std::memory_order_release);
         return out;
     }
+    if (std::chrono::steady_clock::now() >= deadline) {
+        // next() returns a received result even if its wait limit expired meanwhile;
+        // do not acknowledge success once the caller's deadline has expired
+        return out;
+    }
     if (res->is_error()) {
         return out;
     }

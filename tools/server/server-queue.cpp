@@ -467,13 +467,12 @@ bool server_response_reader::has_next() const {
 
 server_task_result_ptr server_response_reader::next(const std::function<bool()> & should_stop, int max_wait_seconds) {
     using clock = std::chrono::steady_clock;
-    const auto deadline = max_wait_seconds > 0 ? clock::now() + std::chrono::seconds(max_wait_seconds) : clock::time_point::max();
+    const auto deadline = max_wait_seconds > 0 ? clock_now() + std::chrono::seconds(max_wait_seconds) : clock::time_point::max();
     return next(should_stop, deadline);
 }
 
 server_task_result_ptr server_response_reader::next(
         const std::function<bool()> & should_stop, std::chrono::steady_clock::time_point deadline) {
-    using clock = std::chrono::steady_clock;
     const auto poll = std::chrono::seconds(polling_interval_seconds);
     while (true) {
         const uint64_t gen = queue_results.get_wakeup_gen();
@@ -482,16 +481,19 @@ server_task_result_ptr server_response_reader::next(
         }
         // A wakeup can interrupt a poll early. Only wait for the remaining part
         // of the original request deadline, even after repeated wakeups.
-        const auto now = clock::now();
-        if (now >= deadline) {
+        const auto t = clock_now();
+        if (t >= deadline) {
             return nullptr;
         }
-        const auto poll_end = std::min(deadline, now + poll);
+        const auto poll_end = std::min(deadline, t + poll);
+        // recv_until() takes ownership of a matching result off the queue, so a
+        // received result must be processed below even if the deadline has
+        // passed meanwhile; dropping it here would lose it for good.
         server_task_result_ptr result = queue_results.recv_until(id_tasks, poll_end, &gen);
-        if (clock::now() >= deadline) {
-            return nullptr;
-        }
         if (result == nullptr) {
+            if (clock_now() >= deadline) {
+                return nullptr;
+            }
             // timeout or explicit wakeup, check stop condition
             if (should_stop && should_stop()) {
                 const int64_t time_elapsed_ms = ggml_time_ms() - time_start_ms;
