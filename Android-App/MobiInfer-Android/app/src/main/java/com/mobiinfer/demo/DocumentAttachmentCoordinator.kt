@@ -1,13 +1,11 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.DocumentAttachmentUiPort
 import android.net.Uri
 import android.util.Log
-import android.view.View
-import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.button.MaterialButton
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -23,11 +21,7 @@ import kotlinx.coroutines.withContext
  */
 internal class DocumentAttachmentCoordinator(
     private val activity: AppCompatActivity,
-    private val layoutDocumentAttachment: View,
-    private val tvDocumentName: TextView,
-    private val tvDocumentMeta: TextView,
-    private val btnExpandDocumentContext: MaterialButton,
-    private val progressDocumentExtract: View,
+    private val ui: DocumentAttachmentUiPort,
     private val loadedVisionSupportOverride: () -> Boolean?,
     private val isVideoSupported: () -> Boolean,
     private val onRouteToMedia: (Uri) -> Unit,
@@ -46,11 +40,7 @@ internal class DocumentAttachmentCoordinator(
 
         attachedDocument = null
         isExtractingDocument = true
-        layoutDocumentAttachment.visibility = View.VISIBLE
-        tvDocumentName.text = activity.getString(R.string.doc_extracting)
-        tvDocumentMeta.text = ""
-        btnExpandDocumentContext.visibility = View.GONE
-        progressDocumentExtract.visibility = View.VISIBLE
+        ui.showExtracting(null, activity.getString(R.string.doc_extracting))
         onStateChanged()
 
         val appCtx = activity.applicationContext
@@ -102,8 +92,7 @@ internal class DocumentAttachmentCoordinator(
             }
             withContext(Dispatchers.Main) {
                 if (documentExtractJob === selfJob && !activity.isDestroyed && !activity.isFinishing) {
-                    tvDocumentName.text = displayName
-                    tvDocumentMeta.text = activity.getString(R.string.doc_extracting)
+                    ui.showExtracting(displayName, activity.getString(R.string.doc_extracting))
                 }
             }
             val currentContextSize = LlamaEngine.getContextSize(appCtx)
@@ -135,7 +124,7 @@ internal class DocumentAttachmentCoordinator(
             withContext(Dispatchers.Main) {
                 if (documentExtractJob !== selfJob) return@withContext
                 isExtractingDocument = false
-                progressDocumentExtract.visibility = View.GONE
+                ui.hideExtractingProgress()
                 when (result) {
                     is DocumentTextExtractor.ExtractionResult.Success -> {
                         val doc = result.document
@@ -192,9 +181,7 @@ internal class DocumentAttachmentCoordinator(
         documentExtractJob = null
         isExtractingDocument = false
         attachedDocument = null
-        layoutDocumentAttachment.visibility = View.GONE
-        btnExpandDocumentContext.visibility = View.GONE
-        progressDocumentExtract.visibility = View.GONE
+        ui.hide()
         onStateChanged()
     }
 
@@ -209,27 +196,22 @@ internal class DocumentAttachmentCoordinator(
     }
 
     fun renderAttachedDocumentChip(doc: DocumentTextExtractor.ExtractedDocument) {
-        layoutDocumentAttachment.visibility = View.VISIBLE
-        progressDocumentExtract.visibility = View.GONE
-        tvDocumentName.text = doc.fileName
-        tvDocumentMeta.text = formatDocumentMeta(doc)
         val appCtx = activity.applicationContext
         val currentCtx = LlamaEngine.getContextSize(appCtx)
         val maxCtx = LlamaEngine.getMaxContextSize(appCtx)
         val suggestion = DocumentContextFit.suggestContextFit(doc, currentCtx, maxCtx)
-        if (suggestion != null) {
-            btnExpandDocumentContext.text = activity.getString(
-                R.string.doc_expand_context_action,
-                suggestion.targetLabel,
-            )
-            btnExpandDocumentContext.visibility = View.VISIBLE
-            btnExpandDocumentContext.setOnClickListener {
-                applyDocumentContextFit(suggestion)
-            }
-        } else {
-            btnExpandDocumentContext.visibility = View.GONE
-            btnExpandDocumentContext.setOnClickListener(null)
+        val expandLabel = suggestion?.let {
+            activity.getString(R.string.doc_expand_context_action, it.targetLabel)
         }
+        val onExpand = suggestion?.let { fit ->
+            { applyDocumentContextFit(fit) }
+        }
+        ui.showReady(
+            name = doc.fileName,
+            meta = formatDocumentMeta(doc),
+            expandLabel = expandLabel,
+            onExpand = onExpand,
+        )
     }
 
     private fun applyDocumentContextFit(suggestion: DocumentContextFit.ContextFitSuggestion) {

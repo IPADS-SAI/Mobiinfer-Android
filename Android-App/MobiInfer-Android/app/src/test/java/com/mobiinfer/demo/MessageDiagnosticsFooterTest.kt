@@ -16,7 +16,7 @@ class MessageDiagnosticsFooterTest {
 
     private fun mainDir(): File {
         val candidates = listOf(File("src/main"), File("app/src/main"))
-        return candidates.firstOrNull { File(it, "res/layout/item_ai_message.xml").isFile }
+        return candidates.firstOrNull { File(it, "res/values/strings.xml").isFile }
             ?: error("Unable to locate app/src/main from ${File(".").absolutePath}")
     }
 
@@ -45,7 +45,7 @@ class MessageDiagnosticsFooterTest {
             decodeTokens = 600,
         )
 
-        val renderedEn = ChatAdapter.formatAiMetricsLayout(
+        val renderedEn = formatAiMetricsLayout(
             isGenerating = false,
             metrics = metrics,
             diagnostics = snapshot,
@@ -62,7 +62,7 @@ class MessageDiagnosticsFooterTest {
             renderedEn.compactionBadgeText,
         )
 
-        val zhLabels = ChatAdapter.Companion.AiMetricsLabels(
+        val zhLabels = AiMetricsLabels(
             formatTotal = { dur -> "总耗时 $dur" },
             formatCompactionSaved = { saved -> "✦ 已自动压缩上下文（省 ~$saved tokens）" },
             summaryLabels = MessageDiagnosticsSnapshot.SummaryLabels(
@@ -71,7 +71,7 @@ class MessageDiagnosticsFooterTest {
                 formatContext = { used, cap, pct -> "上下文 $used / $cap ($pct%)" },
             ),
         )
-        val renderedZh = ChatAdapter.formatAiMetricsLayout(
+        val renderedZh = formatAiMetricsLayout(
             isGenerating = false,
             metrics = metrics,
             diagnostics = snapshot,
@@ -100,7 +100,7 @@ class MessageDiagnosticsFooterTest {
             contextLimitTokens = 4096,
             contextFoldSavedTokens = 1234,
         )
-        val renderedWithContext = ChatAdapter.formatAiMetricsLayout(
+        val renderedWithContext = formatAiMetricsLayout(
             isGenerating = false,
             metrics = legacyWithContext,
             diagnostics = null,
@@ -126,7 +126,7 @@ class MessageDiagnosticsFooterTest {
             contextLimitTokens = null,
             contextFoldSavedTokens = null,
         )
-        val renderedTokensOnly = ChatAdapter.formatAiMetricsLayout(
+        val renderedTokensOnly = formatAiMetricsLayout(
             isGenerating = false,
             metrics = legacyTokensOnly,
             diagnostics = null,
@@ -148,7 +148,7 @@ class MessageDiagnosticsFooterTest {
             contextFoldSavedTokens = 500,
         )
         val snapshot = MessageDiagnosticsSnapshot(ramDeltaMb = 4096, kvUsedTokens = 512, kvCapacityTokens = 4096)
-        val rendered = ChatAdapter.formatAiMetricsLayout(
+        val rendered = formatAiMetricsLayout(
             isGenerating = true,
             metrics = metrics,
             diagnostics = snapshot,
@@ -181,7 +181,7 @@ class MessageDiagnosticsFooterTest {
         assertFalse(mainActivity.contains("setShowMessageDiagnostics"))
         assertFalse(mainActivity.contains("isMessageDiagnosticsFooterEnabled"))
 
-        val aiMessageLayout = File(dir, "res/layout/item_ai_message.xml").readText()
+        val homeChatList = File(dir, "java/com/mobiinfer/demo/ui/home/HomeChatList.kt").readText()
         for (removedId in listOf(
             "layout_diagnostics_footer",
             "tv_diagnostics_summary",
@@ -191,13 +191,13 @@ class MessageDiagnosticsFooterTest {
             "tv_diagnostics_details",
             "btn_copy_diagnostics",
         )) {
-            assertFalse("item_ai_message.xml must not contain $removedId", aiMessageLayout.contains(removedId))
+            assertFalse("HomeChatList must not contain $removedId", homeChatList.contains(removedId))
         }
-        val metricsIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_metrics\"")
-        val badgeIdx = aiMessageLayout.indexOf("android:id=\"@+id/tv_ai_compaction_badge\"")
-        val actionsIdx = aiMessageLayout.indexOf("android:id=\"@+id/layout_ai_actions\"")
-        assertTrue("tv_ai_metrics must precede tv_ai_compaction_badge", metricsIdx in 0 until badgeIdx)
-        assertTrue("tv_ai_compaction_badge must precede layout_ai_actions", badgeIdx in 0 until actionsIdx)
+        val metricsIdx = homeChatList.indexOf("if (metricsText != null)")
+        val badgeIdx = homeChatList.indexOf("if (compactionBadgeText != null)")
+        val actionsIdx = homeChatList.indexOf("if (actionsVisible)", startIndex = badgeIdx)
+        assertTrue("metrics must precede compaction badge", metricsIdx in 0 until badgeIdx)
+        assertTrue("compaction badge must precede action row", badgeIdx in 0 until actionsIdx)
     }
 
     @Test

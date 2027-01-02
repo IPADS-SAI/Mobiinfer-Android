@@ -1,5 +1,11 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatScrollUiPort
+
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
+import com.mobiinfer.demo.ui.home.ChatInputPort
+
 import android.content.Context.INPUT_METHOD_SERVICE
 import android.util.Log
 import android.view.inputmethod.InputMethodManager
@@ -7,7 +13,6 @@ import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
-import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsCoordinator
@@ -34,10 +39,10 @@ import java.util.concurrent.atomic.AtomicReference
  */
 internal class ChatPromptExecutionCoordinator(
     private val activity: AppCompatActivity,
-    private val etInput: TextInputEditText,
+    private val inputPort: ChatInputPort,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
-    private val scrollAnchorController: ChatScrollAnchorController,
+    private val chatAdapter: ChatListUiPort,
+    private val chatScroll: ChatScrollUiPort,
     private val conversationDrawerController: ConversationDrawerAndPersistenceController,
     private val documentAttachmentCoordinator: DocumentAttachmentCoordinator,
     private val agentToolsCoordinator: AgentToolsCoordinator,
@@ -251,7 +256,7 @@ internal class ChatPromptExecutionCoordinator(
 
     fun submitMessages(scrollToEnd: Boolean) {
         chatAdapter.submitList(messages.toList()) {
-            if (scrollToEnd) scrollAnchorController.followStreamingIfAtBottom()
+            if (scrollToEnd) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -261,10 +266,10 @@ internal class ChatPromptExecutionCoordinator(
         messages[index] = current.copy(text = text, isGenerating = isGenerating, replyComplete = replyComplete)
         chatAdapter.updateStreamingText(id, text)
         if (isGenerating) {
-            scrollAnchorController.followStreamingIfAtBottom()
+            chatScroll.followStreamingIfAtBottom()
         } else {
             chatAdapter.clearActiveAiMessage()
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -298,7 +303,7 @@ internal class ChatPromptExecutionCoordinator(
             replyComplete = replyComplete,
         )
         if (submit && !activity.isDestroyed && !activity.isFinishing) {
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -311,7 +316,7 @@ internal class ChatPromptExecutionCoordinator(
         chatAdapter.updateStreamingText(id, text)
         if (!isGenerating) {
             chatAdapter.clearActiveAiMessage()
-            scrollAnchorController.submitCompletedStreamList(messages.toList())
+            chatScroll.submitCompletedStreamList(messages.toList())
         }
     }
 
@@ -322,7 +327,7 @@ internal class ChatPromptExecutionCoordinator(
         if (current.status == status) return
         messages[index] = current.copy(status = status)
         chatAdapter.submitList(messages.toList()) {
-            if (status != null) scrollAnchorController.followStreamingIfAtBottom()
+            if (status != null) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -333,7 +338,7 @@ internal class ChatPromptExecutionCoordinator(
         if (current.toolSummary == summary && current.toolDetails == details) return
         messages[index] = current.copy(toolSummary = summary, toolDetails = details)
         chatAdapter.submitList(messages.toList()) {
-            if (summary != null) scrollAnchorController.followStreamingIfAtBottom()
+            if (summary != null) chatScroll.followStreamingIfAtBottom()
         }
     }
 
@@ -390,12 +395,11 @@ internal class ChatPromptExecutionCoordinator(
         promptOverride: String? = null,
     ) {
         onOutgoingTurn()
-        scrollAnchorController.resetForNewOutgoingTurn()
-        etInput.clearFocus()
-        (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
-            .hideSoftInputFromWindow(etInput.windowToken, 0)
+        chatScroll.resetForNewOutgoingTurn()
+        inputPort.clearFocus()
+        inputPort.hideKeyboard()
 
-        etInput.text = null
+        inputPort.clearText()
         onEnableInput(false)
         onCollapseAppBar()
 
@@ -413,7 +417,7 @@ internal class ChatPromptExecutionCoordinator(
             )
             messages.add(userMessage)
             chatAdapter.submitList(messages.toList()) {
-                scrollAnchorController.scrollToBottom()
+                chatScroll.scrollToBottom()
             }
             msgId
         } else {
@@ -432,7 +436,7 @@ internal class ChatPromptExecutionCoordinator(
         activeReplyMessageId = aiMsgId
         activeReplyUserMessageId = userMsgId
         chatAdapter.setActiveAiMessage(aiMsgId)
-        chatAdapter.submitList(messages.toList()) { scrollAnchorController.scrollToBottom() }
+        chatAdapter.submitList(messages.toList()) { chatScroll.scrollToBottom() }
         conversationDrawerController.resetStreamingPersistThrottle()
 
         val pendingRefresh = contextRefreshJobProvider()
@@ -815,7 +819,7 @@ internal class ChatPromptExecutionCoordinator(
                         text = lastRoundVisibleText,
                         isGenerating = true,
                     )
-                    chatAdapter.submitList(messages.toList()) { scrollAnchorController.followStreamingIfAtBottom() }
+                    chatAdapter.submitList(messages.toList()) { chatScroll.followStreamingIfAtBottom() }
                 }
             }
         }

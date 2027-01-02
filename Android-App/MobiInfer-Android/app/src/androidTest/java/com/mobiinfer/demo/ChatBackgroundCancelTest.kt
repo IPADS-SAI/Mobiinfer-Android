@@ -2,13 +2,11 @@ package com.mobiinfer.demo
 
 import android.content.res.Configuration
 import android.os.SystemClock
-import android.view.View
-import android.widget.EditText
 import androidx.lifecycle.Lifecycle
-import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.mobiinfer.demo.ui.home.HomeUiStateHolder
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -142,7 +140,7 @@ class ChatBackgroundCancelTest {
             waitFor(30_000L, "MainActivity resumed with a loaded engine on an awake, unlocked device") {
                 scenario!!.state == Lifecycle.State.RESUMED &&
                     scenario!!.withActivity { activity ->
-                        engine.isReady && activity.findViewById<View>(R.id.et_input).isEnabled
+                        engine.isReady && homeUi(activity).inputBar.input.enabled
                     }
             }
             // The fresh draft lives in the activity until the first message.
@@ -158,7 +156,6 @@ class ChatBackgroundCancelTest {
             assertTrue("Empty draft must not enter history", ConversationStore.list(context).none { it.id == newId })
             val aiBaseCount = aiMessages(scenario!!).size
             sendUiPrompt(
-                scenario!!,
                 "Write the integers from 1 to 1000 separated by single spaces. Do not stop early."
             )
             waitFor(90_000L, "first UI token while Generating") {
@@ -171,10 +168,9 @@ class ChatBackgroundCancelTest {
 
             // Negative: a second tap while busy must not start a concurrent stream.
             val aiCountBeforeBusyTap = aiMessages(scenario!!).size
-            scenario!!.withActivity { activity ->
-                activity.findViewById<EditText>(R.id.et_input).setText("second concurrent prompt must be rejected")
-                activity.findViewById<View>(R.id.btn_send).performClick()
-            }
+            // The disabled editor holds a draft while the send control remains available.
+            scenario!!.withActivity { homeUi(it).setInputText("second concurrent prompt must be rejected") }
+            HomeAccessibility().click("btn_send")
             assertEquals("busy send must not add a message", aiCountBeforeBusyTap, aiMessages(scenario!!).size)
 
             // Control: split-screen callback must not cancel the active chat stream.
@@ -208,41 +204,35 @@ class ChatBackgroundCancelTest {
                             .any { it.id == firstId && it.text == backgroundReply.text && !it.isGenerating }
                 }
             }
-
             scenario!!.moveToState(Lifecycle.State.RESUMED)
             waitFor(15_000L, "foreground shows the completed reply and enables input") {
                 scenario!!.withActivity { activity ->
-                    val adapter = readField(activity, "chatAdapter") as ChatAdapter
-                    adapter.currentList.filterIsInstance<ChatMessage.AiMessage>()
+                    val listState = readField(activity, "homeChatListState") as com.mobiinfer.demo.ui.home.HomeChatListState
+                    listState.currentList.filterIsInstance<ChatMessage.AiMessage>()
                         .any { it.id == firstId && it.text == backgroundReply.text && !it.isGenerating } &&
-                        activity.findViewById<View>(R.id.et_input).isEnabled
+                        homeUi(activity).inputBar.input.enabled
                 }
             }
             val secondBaseCount = aiMessages(scenario!!).size
             val longPrompt = "Write a 1000-word story about a train journey. Do not stop early."
-            sendUiPrompt(scenario!!, longPrompt)
+            sendUiPrompt(longPrompt)
             waitFor(90_000L, "second stream actively producing output") {
                 val replies = aiMessages(scenario!!)
                 replies.size == secondBaseCount + 1 && replies.last().isGenerating &&
                     replies.last().text.isNotEmpty() && engine.state.value is LlamaState.Generating &&
                     scenario!!.withActivity { activity ->
-                        val adapter = readField(activity, "chatAdapter") as ChatAdapter
-                        adapter.currentList.any { it.id == replies.last().id }
+                        val listState = readField(activity, "homeChatListState") as com.mobiinfer.demo.ui.home.HomeChatListState
+                        listState.currentList.any { it.id == replies.last().id }
                     }
             }
             val secondId = aiMessages(scenario!!).last().id
             val stopCompletions = AtomicInteger()
             scenario!!.withActivity { activity ->
                 generationJob(activity).invokeOnCompletion { stopCompletions.incrementAndGet() }
-                val adapter = readField(activity, "chatAdapter") as ChatAdapter
-                val list = readField(activity, "recyclerChat") as RecyclerView
-                val position = adapter.currentList.indexOfFirst { it.id == secondId }
-                check(position >= 0)
-                val holder = adapter.createViewHolder(list, adapter.getItemViewType(position))
-                adapter.bindViewHolder(holder, position)
-                val stop = holder.itemView.findViewById<View>(R.id.btn_stop_generating)
-                assertTrue(stop.performClick())
-                stop.performClick()
+                val callbacks = readField(activity, "homeChatListCallbacks") as com.mobiinfer.demo.ui.home.HomeChatListCallbacks
+                val stopClick = checkNotNull(callbacks.onStopClick)
+                stopClick()
+                stopClick()
             }
             waitFor(30_000L, "explicit Stop to unwind") {
                 stopCompletions.get() == 1 && engine.state.value is LlamaState.ModelReady &&
@@ -260,7 +250,7 @@ class ChatBackgroundCancelTest {
             waitFor(30_000L, "both replies restored after activity recreation") {
                 scenario!!.state == Lifecycle.State.RESUMED && engine.isReady &&
                     aiMessages(scenario!!).size == secondBaseCount + 1 &&
-                    scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+                    scenario!!.withActivity { homeUi(it).inputBar.input.enabled }
             }
             val restored = aiMessages(scenario!!)
             assertEquals(newId, scenario!!.withActivity { readField(it, "currentConversationId") })
@@ -269,7 +259,7 @@ class ChatBackgroundCancelTest {
             assertFalse(restored.any { it.isGenerating })
             assertEquals("Restored history must keep the model usable", LlamaState.ModelReady, engine.state.value)
 
-            sendUiPrompt(scenario!!, longPrompt)
+            sendUiPrompt(longPrompt)
             waitFor(90_000L, "third stream active before finishing") {
                 engine.state.value is LlamaState.Generating && GenerationForegroundService.isActive()
             }
@@ -281,7 +271,9 @@ class ChatBackgroundCancelTest {
             scenario!!.close()
             scenario = null
             waitFor(15_000L, "engine destroyed with finishing activity") {
-                engine.state.value is LlamaState.Uninitialized && !GenerationForegroundService.isActive()
+                destroyCompletions.get() >= 1 &&
+                    engine.state.value is LlamaState.Uninitialized &&
+                    !GenerationForegroundService.isActive()
             }
             assertEquals(1, destroyCompletions.get())
             engine.destroy()
@@ -294,7 +286,9 @@ class ChatBackgroundCancelTest {
                 // Finish pending writes before deletion so a late onStop save
                 // cannot recreate the test conversation after cleanup.
                 runBlocking(ConversationStore.ioDispatcher) {
-                    ConversationStore.delete(context, id)
+                    if (ConversationStore.list(context).any { it.id == id }) {
+                        ConversationStore.delete(context, id)
+                    }
                     originalId?.let { ConversationStore.setCurrentId(context, it) }
                 }
             }
@@ -341,16 +335,14 @@ class ChatBackgroundCancelTest {
     private fun aiTextById(scenario: ActivityScenario<MainActivity>, id: Long): String =
         aiMessages(scenario).firstOrNull { it.id == id }?.text ?: error("AI message $id missing")
 
-    private fun sendUiPrompt(scenario: ActivityScenario<MainActivity>, prompt: String) {
-        scenario.withActivity { activity ->
-            val input = activity.findViewById<EditText>(R.id.et_input)
-            val send = activity.findViewById<View>(R.id.btn_send)
-            assertTrue("input must be enabled before sending", input.isEnabled)
-            assertTrue("send button must be enabled", send.isEnabled)
-            input.setText(prompt)
-            assertTrue("send click must be consumed", send.performClick())
-        }
+    private fun sendUiPrompt(prompt: String) {
+        val ui = HomeAccessibility()
+        ui.setText(prompt)
+        ui.click("btn_send")
     }
+
+    private fun homeUi(activity: MainActivity): HomeUiStateHolder =
+        readField(activity, "homeUi") as HomeUiStateHolder
 
     private fun waitFor(timeoutMs: Long, what: String, condition: () -> Boolean) {
         val deadline = SystemClock.uptimeMillis() + timeoutMs

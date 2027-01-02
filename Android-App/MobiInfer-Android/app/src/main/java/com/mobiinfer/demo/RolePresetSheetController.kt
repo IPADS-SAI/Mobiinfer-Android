@@ -39,40 +39,16 @@ internal class RolePresetSheetController(
     private var scrollCards: NestedScrollView? = null
     private var btnClearActive: MaterialButton? = null
 
-    private var drawerRoleIcon: ImageView? = null
-    private var drawerRoleBadge: TextView? = null
+    private var drawerBadgeListener: ((String?) -> Unit)? = null
 
-    fun bindDrawerViews(icon: ImageView?, badge: TextView?) {
-        drawerRoleIcon = icon
-        drawerRoleBadge = badge
+    fun setDrawerBadgeListener(listener: (String?) -> Unit) {
+        drawerBadgeListener = listener
         refreshDrawerBadge()
     }
 
     fun refreshDrawerBadge() {
-        val badge = drawerRoleBadge ?: return
-        val icon = drawerRoleIcon
         val active = RolePresetStore.getActiveRole(activity)
-        if (active != null) {
-            badge.text = active.name
-            badge.setBackgroundResource(R.drawable.bg_ready_badge)
-            badge.setTextColor(ContextCompat.getColor(activity, R.color.settings_ready_badge_text))
-            icon?.let {
-                ImageViewCompat.setImageTintList(
-                    it,
-                    ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.primary)),
-                )
-            }
-        } else {
-            badge.setText(R.string.role_drawer_none_badge)
-            badge.setBackgroundResource(R.drawable.bg_version_pill)
-            badge.setTextColor(ContextCompat.getColor(activity, R.color.settings_text_secondary))
-            icon?.let {
-                ImageViewCompat.setImageTintList(
-                    it,
-                    ColorStateList.valueOf(ContextCompat.getColor(activity, R.color.settings_text_secondary)),
-                )
-            }
-        }
+        drawerBadgeListener?.invoke(active?.name)
     }
 
     fun show() {

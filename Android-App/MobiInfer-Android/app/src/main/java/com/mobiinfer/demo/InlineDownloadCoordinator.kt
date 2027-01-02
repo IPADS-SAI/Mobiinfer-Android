@@ -1,5 +1,7 @@
 package com.mobiinfer.demo
 
+import com.mobiinfer.demo.ui.home.ChatListUiPort
+
 import android.util.Log
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -18,7 +20,7 @@ import kotlinx.coroutines.withContext
 internal class InlineDownloadCoordinator(
     private val activity: AppCompatActivity,
     private val messages: MutableList<ChatMessage>,
-    private val chatAdapter: ChatAdapter,
+    private val chatAdapter: ChatListUiPort,
     private val nextMessageId: () -> Long,
     private val removeMessage: (Long) -> Unit,
     private val scrollToBottom: () -> Unit,
@@ -90,7 +92,7 @@ internal class InlineDownloadCoordinator(
         enableInput(true)
     }
 
-    fun onAction(prompt: ChatMessage.ModelDownloadPrompt, action: ChatAdapter.DownloadAction) {
+    fun onAction(prompt: ChatMessage.ModelDownloadPrompt, action: DownloadAction) {
         // A previous holder can still dispatch clicks while the next list is diffing.
         // Message IDs and even the selected model can match across conversations.
         if (inlineDownload?.id != prompt.id || inlineDownload?.loadToken != currentConversationToken() ||
@@ -99,11 +101,11 @@ internal class InlineDownloadCoordinator(
         onModelSelectionChanged(selectedModelId())
         if (!hasActiveCard) return
         when (action) {
-            ChatAdapter.DownloadAction.START -> startInlineDownload()
-            ChatAdapter.DownloadAction.CANCEL -> {
+            DownloadAction.START -> startInlineDownload()
+            DownloadAction.CANCEL -> {
                 if (prompt.downloading) confirmDiscard(prompt) else cancelDownloadPrompt()
             }
-            ChatAdapter.DownloadAction.PAUSE -> {
+            DownloadAction.PAUSE -> {
                 val card = inlineDownload ?: return
                 if (isDownloading && canStopRunningDownload(card.modelId)) {
                     ModelDownloadService.pause(activity, card.modelId)

@@ -218,6 +218,55 @@ class LlamaEngineHardeningTest {
     }
 
     @Test
+    fun loadedCoordinatorStateUpdateNeverResurrectsDestroyedOrUnloadedEngine() {
+        assertFalse(
+            LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                destroyed = true,
+                nativeLoaded = true,
+                currentState = LlamaState.Generating,
+            )
+        )
+        assertFalse(
+            LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                destroyed = false,
+                nativeLoaded = false,
+                currentState = LlamaState.Generating,
+            )
+        )
+        for (nonLoaded in listOf(
+            LlamaState.Uninitialized,
+            LlamaState.Initializing,
+            LlamaState.Initialized,
+            LlamaState.UnloadingModel,
+        )) {
+            assertFalse(
+                "Must not overwrite $nonLoaded from a coordinator unwind",
+                LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                    destroyed = false,
+                    nativeLoaded = true,
+                    currentState = nonLoaded,
+                )
+            )
+        }
+        for (active in listOf(
+            LlamaState.ModelReady,
+            LlamaState.Generating,
+            LlamaState.PrefillingImage,
+            LlamaState.ProcessingSystemPrompt,
+            LlamaState.Error(RuntimeException("boom")),
+        )) {
+            assertTrue(
+                "Active loaded state $active must allow coordinator transition",
+                LlamaEngineRuntimeHelpers.shouldApplyLoadedCoordinatorState(
+                    destroyed = false,
+                    nativeLoaded = true,
+                    currentState = active,
+                )
+            )
+        }
+    }
+
+    @Test
     fun llamaEnginePreservesExact57NativeJniContract() {
         val nativeCount = LlamaEngine::class.java.declaredMethods.count { Modifier.isNative(it.modifiers) }
         assertEquals("LlamaEngine JNI external fun count must stay exactly 57", 57, nativeCount)

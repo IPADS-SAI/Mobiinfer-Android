@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="btn_reply_file" type="id" />
+    <item name="tv_ai_text" type="id" />
+    <item name="tv_thinking_text" type="id" />
+</resources>
