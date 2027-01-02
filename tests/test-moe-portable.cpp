@@ -307,27 +307,29 @@ void test(const std::string & path) {
 
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
 // Compare every output against a normal GGML CPU graph, including repeated
-// expert IDs, cache reuse, and the original rank order after a split.
-void test_vulkan(const std::string & path, ggml_type down_type, int cols, int rows) {
+// expert IDs, cache reuse, non-power-of-two block counts, and both staged and
+// zero-copy UMA BDA paths in the original rank order after a split.
+void test_vulkan(const std::string & path, ggml_type up_type, ggml_type down_type,
+                 int cols, int rows, bool use_uma_allocator = false) {
     constexpr int experts = 4, n = 3;
     std::mt19937 rng(456);
     auto sample = [&] { return (int(rng() % 10001) - 5000) * 0.00001f; };
     std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
-        ggml_init({16u << 20, nullptr, false}), ggml_free);
+        ggml_init({48u << 20, nullptr, false}), ggml_free);
     std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_empty(), gguf_free);
     require(ctx && file, "cannot create Vulkan fixture");
     auto weight = [&](const char * name, int in, int out, ggml_type type) {
         auto * w = ggml_new_tensor_3d(ctx.get(), type, in, out, experts);
         ggml_set_name(w, name);
-        std::vector<float> values(in * out * experts);
+        std::vector<float> values(size_t(in) * size_t(out) * size_t(experts));
         std::generate(values.begin(), values.end(), sample);
         require(ggml_quantize_chunk(type, values.data(), w->data, 0, out * experts, in, nullptr) ==
                 ggml_nbytes(w), "invalid quantized extent");
         gguf_add_tensor(file.get(), w);
         return w;
     };
-    auto * up = weight("blk.0.ffn_up_exps.weight", cols, rows, GGML_TYPE_Q2_K);
-    auto * gate = weight("blk.0.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q2_K);
+    auto * up = weight("blk.0.ffn_up_exps.weight", cols, rows, up_type);
+    auto * gate = weight("blk.0.ffn_gate_exps.weight", cols, rows, up_type);
     auto * down = weight("blk.0.ffn_down_exps.weight", rows, cols, down_type);
     require(gguf_write_to_file(file.get(), path.c_str(), false), "cannot write Vulkan fixture");
     auto * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, cols);
@@ -345,8 +347,11 @@ void test_vulkan(const std::string & path, ggml_type down_type, int cols, int ro
     const auto & layer = idx.layers.front();
     portable_moe::VulkanExperts gpu;
     auto opt = gpu.configure(idx, {64, 2, 0, false, portable_moe::VulkanMode::overlap});
-    portable_moe::Cache cache(idx, opt);
+    require(gpu.enabled(), "VulkanExperts should accept supported quant pair");
+    portable_moe::Cache cache(idx, opt, use_uma_allocator ? gpu.allocator_proxy() : nullptr);
     double worst = 0;
+    std::vector<double> step_l2;
+    step_l2.reserve(12);
     for (int step = 0; step < 12; ++step) {
         std::generate_n(static_cast<float *>(x->data), cols, sample);
         auto * route = static_cast<int32_t *>(ids->data);
@@ -368,13 +373,30 @@ void test_vulkan(const std::string & path, ggml_type down_type, int cols, int ro
             err += delta * delta;
             ref += double(expected[i]) * expected[i];
         }
-        const double relative = std::sqrt(err / ref);
-        require(std::isfinite(relative) && relative <= 0.02, "Vulkan disagrees with CPU");
+        const double relative = std::sqrt(err / std::max(ref, 1e-12));
+        if (!std::isfinite(relative) || relative >= 5e-3) {
+            std::cerr << "MISMATCH " << ggml_type_name(up_type) << "+" << ggml_type_name(down_type)
+                      << " " << cols << "x" << rows << " step=" << step << " relL2=" << relative << '\n';
+        }
+        // Individual steps may occasionally cross a 1-ULP SiLU->Q8 rounding boundary (~1e-3);
+        // median across steps must remain < 1e-4 (typically ~1e-7) to prove bit-exact dot parity.
+        require(std::isfinite(relative) && relative < 5e-3, "Vulkan disagrees with CPU (rel L2 >= 5e-3)");
+        step_l2.push_back(relative);
         worst = std::max(worst, relative);
     }
+    std::sort(step_l2.begin(), step_l2.end());
+    const double median = step_l2[step_l2.size() / 2];
+    require(median < 1e-4, "Vulkan median rel L2 >= 1e-4");
     const auto stats = gpu.counters();
-    std::cout << ggml_type_name(down_type) << " down " << cols << "x" << rows
-              << " fused=" << stats.fused << " split=" << stats.split << " worst relative L2=" << worst << '\n';
+    if (use_uma_allocator && gpu.zero_copy_enabled()) {
+        require(stats.bytes == 0, "UMA zero-copy path must upload 0 staging bytes");
+    }
+    std::cout << ggml_type_name(up_type) << "+" << ggml_type_name(down_type)
+              << (use_uma_allocator ? " [UMA]" : " [STG]")
+              << " " << cols << "x" << rows
+              << " fused=" << stats.fused << " split=" << stats.split
+              << " upload_bytes=" << stats.bytes
+              << " median/worst relative L2=" << median << "/" << worst << '\n';
 }
 #endif
 
@@ -401,10 +423,26 @@ int main() {
         test(path);
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
         ggml_cpu_init();
-        for (auto down : {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K}) {
-            test_vulkan(path, down, 256, 256);
-            test_vulkan(path, down, 768, 512);
+        const std::pair<ggml_type, ggml_type> pairs[] = {
+            {GGML_TYPE_Q2_K, GGML_TYPE_Q2_K},
+            {GGML_TYPE_Q2_K, GGML_TYPE_Q3_K},
+            {GGML_TYPE_Q3_K, GGML_TYPE_Q3_K},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_K},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q5_K},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q6_K},
+            {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0},
+            {GGML_TYPE_Q4_0, GGML_TYPE_Q4_K},
+            {GGML_TYPE_Q4_K, GGML_TYPE_Q4_0},
+        };
+        for (const auto & pr : pairs) {
+            test_vulkan(path, pr.first, pr.second, 256, 256, false);
+            test_vulkan(path, pr.first, pr.second, 768, 512, false);
+            test_vulkan(path, pr.first, pr.second, 768, 768, true);
         }
+        // Exercise blocks=6 (1536 -> PARTS=4 in choose_layout) on both staged and UMA BDA paths.
+        test_vulkan(path, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 1536, 512, false);
+        test_vulkan(path, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1536, 512, true);
+        test_vulkan(path, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 1536, 512, true);
 #endif
         std::cout << "PASS decode overlap, split+fused, F32/F16/Q4_0/Q2_K, 8 readers x 32 rounds, "
                      "768 mixed cache plans, 6 invalid files\n";

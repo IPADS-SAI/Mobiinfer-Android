@@ -2,12 +2,17 @@
 // One 64-thread group for each (256 hidden units, expert). Input is
 // [up[n][rows], gate[n][rows]]. Each thread consumes four adjacent elements.
 // rows must be divisible by 256; dispatch(rows / 256, n, 1).
+// p.xstride is the leading word offset in Activations (p.n in staging mode, 0 in BDA mode).
 layout(local_size_x=64) in;
 layout(set=0,binding=2,std430) readonly buffer Projections { vec4 z[]; };
 layout(set=0,binding=1,std430) writeonly buffer Activations { uint x[]; };
 layout(push_constant) uniform Params { uint rows; uint xstride; uint n; } p;
 shared uint scratch[64];
+#ifdef MOE_ACT_Q8_0
+shared float g_id[8];
+#else
 shared float iscale;
+#endif
 
 // Match the polynomial used in ggml-cpu/vec.h (ARM ggml_v_expf).
 // The final power of two is split to keep both exponents in normal range.
@@ -39,17 +44,58 @@ vec4 swiglu(vec4 up,vec4 gate) {
     return mix(silu,vec4(0.0),isinf(d))*up;
 }
 
+#ifndef MOE_ACT_Q8_0
 float earlier_peak(float a,float b) {
     return abs(b)>abs(a)?b:a;
 }
+#endif
 
 void main() {
     uint tid=gl_LocalInvocationID.x;
     uint block=gl_WorkGroupID.y*(p.rows/256u)+gl_WorkGroupID.x;
     uint i=block*64u+tid;
-    uint base=p.n+block*73u; // leave the n down-projection offsets untouched
     vec4 v=swiglu(z[i],z[i+p.n*(p.rows/4u)]);
 
+#ifdef MOE_ACT_Q8_0
+    // 8 groups of 8 threads (each group quantizes 32 elements to aligned Q8_0:
+    // 10 uint32 words = float d_f16 + 8 packed int8 words + int32 bsum32).
+    uint grp=tid>>3u;
+    uint lane=tid&7u;
+    vec4 av=abs(v);
+    float amax=max(max(av.x,av.y),max(av.z,av.w));
+    if(any(isnan(v)) || any(isinf(v))) amax=uintBitsToFloat(0x7f800000u);
+    scratch[tid]=floatBitsToUint(amax);
+    barrier();
+    uint base=p.xstride+block*80u+grp*10u;
+    if(lane==0u) {
+        float m=uintBitsToFloat(scratch[grp*8u]);
+        for(uint j=1u;j<8u;j++) m=max(m,uintBitsToFloat(scratch[grp*8u+j]));
+        bool bad=isinf(m) || isnan(m);
+        float d=bad?0.0:divide_f32(m,127.0);
+        float id=(d==0.0 || bad)?0.0:divide_f32(1.0,d);
+        // Preserve IEEE-754 FP16 subnormals even on GPUs whose packHalf2x16 flushes subnormals to zero.
+        float d_f16=(d<6.103515625e-5)
+            ?(roundEven(d*16777216.0)*5.9604644775390625e-8)
+            :unpackHalf2x16(packHalf2x16(vec2(d,0.0))).x;
+        g_id[grp]=id;
+        x[base]=bad?0x7fc00000u:floatBitsToUint(d_f16);
+    }
+    barrier();
+    float id=g_id[grp];
+    precise vec4 scaled=v*id;
+    // Match ARM NEON quantize_row_q8_0 (vcvtnq_s32_f32 = round to nearest even).
+    ivec4 q=id==0.0?ivec4(0):ivec4(clamp(roundEven(scaled),vec4(-127.0),vec4(127.0)));
+    uvec4 u=uvec4(q)&255u;
+    x[base+1u+lane]=u.x|(u.y<<8u)|(u.z<<16u)|(u.w<<24u);
+    scratch[tid]=uint(q.x+q.y+q.z+q.w);
+    barrier();
+    if(lane==0u) {
+        uint s=0u;
+        for(uint j=0u;j<8u;j++) s+=scratch[grp*8u+j];
+        x[base+9u]=s;
+    }
+#else
+    uint base=p.xstride+block*73u;
     // Preserve the sign and the first index among equal magnitudes.
     float peak=earlier_peak(earlier_peak(v.x,v.y),earlier_peak(v.z,v.w));
     if(any(isnan(v)) || any(isinf(v))) peak=uintBitsToFloat(0x7f800000u);
@@ -85,4 +131,5 @@ void main() {
         uint b=scratch[j+4u]+scratch[j+5u]+scratch[j+6u]+scratch[j+7u];
         x[base+65u+tid]=(a&65535u)|(b<<16u);
     }
+#endif
 }

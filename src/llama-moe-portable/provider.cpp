@@ -39,7 +39,7 @@ struct Provider::Data {
     Data(const char * path, const ProviderOptions & opt)
         : index(path),
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
-          cache(index, gpu.configure(index, opt)),
+          cache(index, gpu.configure(index, opt), gpu.allocator_proxy()),
 #else
           cache(index, opt),
 #endif
@@ -261,24 +261,35 @@ struct Provider::Data {
             reset_operator_state();
             size_t vk_reclaimed = 0;
             size_t vk_after = vk_before;
-#ifdef LLAMA_MOE_PORTABLE_VULKAN
-            const size_t total_before = cache.allocated_bytes() + vk_before;
             if (target_bytes == 0) {
+                // Reclaim CPU/UMA cache blocks before tearing down VkDevice so
+                // zero-copy Vulkan blocks release cleanly ahead of DeviceCore.
+                out = cache.reclaim();
+                shrink_transient_buffers();
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
                 vk_reclaimed = gpu.reclaim();
                 vk_after = gpu.allocated_bytes();
-            } else if (vk_before > 0 && (total_before > target_bytes || vk_before > target_bytes)) {
-                vk_reclaimed += gpu.trim_overlap();
-                vk_after = gpu.allocated_bytes();
-                if (vk_after > target_bytes) {
+#endif
+            } else {
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+                const size_t total_before = cache.allocated_bytes() + vk_before;
+                if (vk_before > 0 && (total_before > target_bytes || vk_before > target_bytes)) {
+                    vk_reclaimed += gpu.trim_overlap();
+                    vk_after = gpu.allocated_bytes();
+                    if (vk_after > target_bytes && !gpu.zero_copy_enabled()) {
+                        vk_reclaimed += gpu.reclaim();
+                        vk_after = gpu.allocated_bytes();
+                    }
+                }
+#endif
+                const size_t cpu_target = (target_bytes > vk_after) ? (target_bytes - vk_after) : 0;
+                out = cache.trim_to_bytes(cpu_target);
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+                if (out.bytes_after + vk_after > target_bytes && vk_after > 0) {
                     vk_reclaimed += gpu.reclaim();
                     vk_after = gpu.allocated_bytes();
                 }
-            }
 #endif
-            const size_t cpu_target = (target_bytes > vk_after) ? (target_bytes - vk_after) : 0;
-            out = (target_bytes == 0) ? cache.reclaim() : cache.trim_to_bytes(cpu_target);
-            if (target_bytes == 0) {
-                shrink_transient_buffers();
             }
             out.vulkan_reclaimed = vk_reclaimed;
             out.bytes_before = out.bytes_before + vk_before;
@@ -299,7 +310,10 @@ struct Provider::Data {
             size_t vk_reclaimed = 0;
             size_t vk_after = vk_before;
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
-            if (level == TrimLevel::low) {
+            // In zero-copy UMA mode, Cache blocks own the VkDeviceMemory directly
+            // (trimmed below); keep the primary VkDevice alive on low trim so
+            // surviving resident slots stay zero-copy without staging fallback.
+            if (level == TrimLevel::low && !gpu.zero_copy_enabled()) {
                 vk_reclaimed = gpu.reclaim();
             } else {
                 vk_reclaimed = gpu.trim_overlap();
@@ -339,23 +353,32 @@ struct Provider::Data {
             reset_operator_state();
             size_t vk_reclaimed = 0;
             size_t vk_after = vk_before;
-#ifdef LLAMA_MOE_PORTABLE_VULKAN
             if (target == 0) {
+                out = cache.reclaim();
+                shrink_transient_buffers();
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
                 vk_reclaimed = gpu.reclaim();
                 vk_after = gpu.allocated_bytes();
-            } else if (vk_before > 0) {
-                vk_reclaimed += gpu.trim_overlap();
-                vk_after = gpu.allocated_bytes();
-                if (vk_after > target) {
+#endif
+            } else {
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+                if (vk_before > 0) {
+                    vk_reclaimed += gpu.trim_overlap();
+                    vk_after = gpu.allocated_bytes();
+                    if (vk_after > target && !gpu.zero_copy_enabled()) {
+                        vk_reclaimed += gpu.reclaim();
+                        vk_after = gpu.allocated_bytes();
+                    }
+                }
+#endif
+                const size_t cpu_target = (target > vk_after) ? (target - vk_after) : 0;
+                out = cache.trim_to_bytes(cpu_target);
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+                if (out.bytes_after + vk_after > target && vk_after > 0) {
                     vk_reclaimed += gpu.reclaim();
                     vk_after = gpu.allocated_bytes();
                 }
-            }
 #endif
-            const size_t cpu_target = (target > vk_after) ? (target - vk_after) : 0;
-            out = (target == 0) ? cache.reclaim() : cache.trim_to_bytes(cpu_target);
-            if (target == 0) {
-                shrink_transient_buffers();
             }
             out.vulkan_reclaimed = vk_reclaimed;
             out.bytes_before = out.bytes_before + vk_before;
