@@ -2310,7 +2310,12 @@ private:
     }
 
     static int ensure_divide(int length, int patch_size) {
-        return std::max(static_cast<int>(std::round(static_cast<float>(length) / patch_size) * patch_size), patch_size);
+        // Match the reference processor's Python round(): exact ties go to even.
+        const double value = static_cast<double>(length) / patch_size;
+        const int lower = static_cast<int>(std::floor(value));
+        const double fraction = value - lower;
+        const int rounded = lower + (fraction > 0.5 || (fraction == 0.5 && lower % 2 != 0));
+        return std::max(rounded * patch_size, patch_size);
     }
 
     static vision_image_size get_refine_size(const vision_image_size & original_size, const vision_image_size & grid, int scale_resolution, int patch_size, bool allow_upscale = false) {
