@@ -1096,6 +1096,27 @@ static void omni_discard_system_state_snapshot(omni_context * ctx_omni) {
     ctx_omni->system_snapshot_canvas_pos = {};
 }
 
+static void omni_park_duplex_prefix(omni_context * ctx_omni) {
+    ctx_omni->parked_duplex_prefix = omni_context::ParkedDuplexPrefix{
+        std::move(*ctx_omni->duplex_prefix_key), std::move(ctx_omni->duplex_audio_prefix),
+        std::move(ctx_omni->system_state_snapshot), std::move(ctx_omni->system_dft_state_snapshot),
+        std::move(ctx_omni->system_snapshot_spec_tokens), ctx_omni->system_snapshot_n_past,
+        ctx_omni->system_snapshot_canvas_pos};
+    omni_discard_system_state_snapshot(ctx_omni);
+}
+
+static void omni_unpark_duplex_prefix(omni_context * ctx_omni) {
+    auto & parked = *ctx_omni->parked_duplex_prefix;
+    ctx_omni->duplex_prefix_key = std::move(parked.key);
+    ctx_omni->duplex_audio_prefix = std::move(parked.audio);
+    ctx_omni->system_state_snapshot = std::move(parked.llm);
+    ctx_omni->system_dft_state_snapshot = std::move(parked.draft);
+    ctx_omni->system_snapshot_spec_tokens = std::move(parked.spec_tokens);
+    ctx_omni->system_snapshot_n_past = parked.n_past;
+    ctx_omni->system_snapshot_canvas_pos = parked.canvas_pos;
+    ctx_omni->parked_duplex_prefix.reset();
+}
+
 static void omni_save_system_state_snapshot(struct omni_context * ctx_omni) {
     if (!ctx_omni || !ctx_omni->ctx_llama) {
         return;
@@ -7635,6 +7656,7 @@ void omni_free(struct omni_context * ctx_omni) {
     }
     
     omni_discard_system_state_snapshot(ctx_omni);
+    ctx_omni->parked_duplex_prefix.reset();
     vision_free(ctx_omni->ctx_vision.exchange(nullptr));
     audition_free(ctx_omni->ctx_audio);
     
@@ -15747,6 +15769,13 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 ? ctx_omni->ref_audio_path : "tools/omni/assets/default_ref_audio/default_ref_audio.wav"))
             : std::string();
         auto key = omni_make_duplex_prefix_key(ctx_omni, voice_clone_prompt, assistant_prompt, ref);
+        if (key && !ctx_omni->duplex_prefix_key && ctx_omni->parked_duplex_prefix) {
+            if (*key == ctx_omni->parked_duplex_prefix->key) {
+                omni_unpark_duplex_prefix(ctx_omni);
+            } else {
+                ctx_omni->parked_duplex_prefix.reset();
+            }
+        }
         const bool matching_prefix = key && ctx_omni->duplex_prefix_key &&
             !ctx_omni->system_state_snapshot.empty() && *key == *ctx_omni->duplex_prefix_key;
         const auto & audio_prefix = ctx_omni->duplex_audio_prefix;
@@ -15772,7 +15801,12 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
                 auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
                 llama_memory_clear(llama_get_memory(ctx_omni->ctx_llama), /*data=*/ true);
             }
-            omni_discard_system_state_snapshot(ctx_omni);
+            if (!key && ctx_omni->duplex_prefix_key && !ctx_omni->system_state_snapshot.empty()) {
+                // Keep the warm duplex prefix for the next call on this engine.
+                omni_park_duplex_prefix(ctx_omni);
+            } else {
+                omni_discard_system_state_snapshot(ctx_omni);
+            }
 
             const auto eval = [&](const std::string & prompt) {
                 return eval_string(ctx_omni, ctx_omni->params, prompt.c_str(),

@@ -472,6 +472,18 @@ struct omni_context {
     bool retain_duplex_prefix = false;
     std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
     std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
+    // A retained duplex prefix set aside while an uncached system prompt
+    // (the post-call transcription) owns the rollover snapshot.
+    struct ParkedDuplexPrefix {
+        OmniDuplexPrefixKey key;
+        std::shared_ptr<const audition_prefix_state> audio;
+        std::vector<uint8_t> llm;
+        std::vector<uint8_t> draft;
+        std::vector<llama_token> spec_tokens;
+        int n_past = 0;
+        OmniCanvasPosState canvas_pos;
+    };
+    std::optional<ParkedDuplexPrefix> parked_duplex_prefix;
 
     // Dynamic LLM hidden size (replaces hardcoded 4096)
     int llm_n_embd = 0;
