@@ -23,6 +23,7 @@ import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -235,6 +236,8 @@ data class HomeDrawerSelectionState(
     val allChecked: Boolean = false,
     val selectModeEnabled: Boolean = false,
     val bulkDeleteEnabled: Boolean = false,
+    val bulkExportEnabled: Boolean = false,
+    val isExporting: Boolean = false,
 )
 
 /** Active role card badge: null means the standard mode with no role selected. */
@@ -272,6 +275,7 @@ interface HomeDrawerCallbacks {
     fun onToggleSelectMode()
     fun onToggleSelectAll()
     fun onBulkDelete()
+    fun onBulkExport()
     fun onToggleConversationSelection(conversationId: String)
     fun onMultiSelectConversation(conversationId: String)
     fun onOpenRolePresets()
@@ -450,44 +454,84 @@ private fun DrawerSectionHeader(
     callbacks: HomeDrawerCallbacks,
 ) {
     val colors = LocalMobiColors.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        if (selection.isSelecting) {
-            DrawerTextButton(
-                text = stringResource(
-                    if (selection.allChecked) {
-                        R.string.deselect_all_conversations
-                    } else {
-                        R.string.select_all_conversations
-                    }
-                ),
-                onClick = callbacks::onToggleSelectAll,
-                enabled = true,
-                modifier = Modifier.weight(1f).homeResourceId("btn_conv_select_all"),
-                horizontalPadding = 4.dp,
-            )
-            DrawerTextButton(
-                text = stringResource(
-                    R.string.delete_conversations_count,
-                    selection.checkedCount,
-                ),
-                onClick = callbacks::onBulkDelete,
-                enabled = selection.bulkDeleteEnabled,
-                modifier = Modifier.weight(1f).homeResourceId("btn_drawer_delete"),
-                horizontalPadding = 4.dp,
-            )
-            DrawerTextButton(
-                text = stringResource(R.string.cancel),
-                onClick = callbacks::onToggleSelectMode,
-                enabled = selection.selectModeEnabled,
-                modifier = Modifier.homeResourceId("btn_drawer_select"),
-                horizontalPadding = 12.dp,
-            )
+    if (selection.isSelecting) {
+        val stackHeader = LocalDensity.current.fontScale > 1.1f
+        val selectAllText = stringResource(
+            if (selection.allChecked) {
+                R.string.deselect_all_conversations
+            } else {
+                R.string.select_all_conversations
+            }
+        )
+        val selectedCountText = stringResource(
+            R.string.selected_conversations_count,
+            selection.checkedCount,
+        )
+        if (stackHeader) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+            ) {
+                DrawerTextButton(
+                    text = selectAllText,
+                    onClick = callbacks::onToggleSelectAll,
+                    enabled = true,
+                    modifier = Modifier.fillMaxWidth().homeResourceId("btn_conv_select_all"),
+                    horizontalPadding = 0.dp,
+                    minWidth = 0.dp,
+                )
+                DrawerSelectedCount(
+                    text = selectedCountText,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp),
+                )
+                DrawerTextButton(
+                    text = stringResource(R.string.cancel),
+                    onClick = callbacks::onToggleSelectMode,
+                    enabled = selection.selectModeEnabled,
+                    modifier = Modifier.fillMaxWidth().homeResourceId("btn_drawer_select"),
+                    horizontalPadding = 8.dp,
+                    minWidth = 0.dp,
+                )
+            }
         } else {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                DrawerTextButton(
+                    text = selectAllText,
+                    onClick = callbacks::onToggleSelectAll,
+                    enabled = true,
+                    modifier = Modifier.weight(1.3f).homeResourceId("btn_conv_select_all"),
+                    horizontalPadding = 0.dp,
+                    minWidth = 0.dp,
+                )
+                DrawerSelectedCount(
+                    text = selectedCountText,
+                    modifier = Modifier.weight(1f),
+                )
+                DrawerTextButton(
+                    text = stringResource(R.string.cancel),
+                    onClick = callbacks::onToggleSelectMode,
+                    enabled = selection.selectModeEnabled,
+                    modifier = Modifier.homeResourceId("btn_drawer_select"),
+                    horizontalPadding = 8.dp,
+                    minWidth = 48.dp,
+                )
+            }
+        }
+    } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Text(
                 text = stringResource(R.string.drawer_section_recent),
                 modifier = Modifier.weight(1f),
@@ -497,7 +541,7 @@ private fun DrawerSectionHeader(
                 fontFamily = FontFamily.SansSerif,
             )
             DrawerTextButton(
-                text = stringResource(R.string.batch_delete_conversations),
+                text = stringResource(R.string.batch_select_conversations),
                 onClick = callbacks::onToggleSelectMode,
                 enabled = selection.selectModeEnabled,
                 modifier = Modifier.homeResourceId("btn_drawer_select"),
@@ -508,23 +552,41 @@ private fun DrawerSectionHeader(
 }
 
 @Composable
+private fun DrawerSelectedCount(
+    text: String,
+    modifier: Modifier = Modifier,
+) {
+    Text(
+        text = text,
+        modifier = modifier,
+        color = LocalMobiColors.current.textPrimary,
+        style = MobiTypography.Body,
+        fontWeight = FontWeight.Medium,
+        fontFamily = FontFamily.SansSerif,
+        textAlign = TextAlign.Center,
+        maxLines = 2,
+        overflow = TextOverflow.Ellipsis,
+    )
+}
+
+@Composable
 private fun DrawerTextButton(
     text: String,
     onClick: () -> Unit,
     enabled: Boolean,
     modifier: Modifier = Modifier,
     horizontalPadding: Dp = 12.dp,
+    minWidth: Dp = 88.dp,
 ) {
-    val primary = colorResource(R.color.primary)
-    val disabledColor = colorResource(R.color.on_surface).copy(alpha = 0.38f)
+    val colors = LocalMobiColors.current
     val interaction = remember { MutableInteractionSource() }
     Box(
         modifier = modifier
-            .defaultMinSize(minHeight = 48.dp, minWidth = 88.dp)
+            .defaultMinSize(minHeight = 48.dp, minWidth = minWidth)
             .clip(CircleShape)
             .clickable(
                 interactionSource = interaction,
-                indication = ripple(color = primary.copy(alpha = 0.16f)),
+                indication = ripple(color = colors.textPrimary.copy(alpha = 0.10f)),
                 enabled = enabled,
                 role = Role.Button,
                 onClick = onClick,
@@ -534,12 +596,14 @@ private fun DrawerTextButton(
     ) {
         Text(
             text = text,
-            color = if (enabled) primary else disabledColor,
+            color = if (enabled) colors.textPrimary else colors.textTertiary,
             fontSize = 14.sp,
             fontWeight = FontWeight.Medium,
             fontFamily = FontFamily.SansSerif,
             letterSpacing = 0.1.sp,
             textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
@@ -1864,6 +1928,10 @@ private fun DrawerFooter(
     state: HomeDrawerUiState,
     callbacks: HomeDrawerCallbacks,
 ) {
+    if (state.selection.isSelecting) {
+        DrawerSelectionActionBar(selection = state.selection, callbacks = callbacks)
+        return
+    }
     val colors = LocalMobiColors.current
     val activeRoleName = state.roleBadge.activeRoleName
     Column(
@@ -1899,6 +1967,105 @@ private fun DrawerFooter(
             title = stringResource(R.string.check_updates),
             onClick = callbacks::onCheckForUpdates,
             trailing = { DrawerVersionPill(label = state.versionLabel) },
+        )
+    }
+}
+
+@Composable
+private fun DrawerSelectionActionBar(
+    selection: HomeDrawerSelectionState,
+    callbacks: HomeDrawerCallbacks,
+) {
+    val colors = LocalMobiColors.current
+    val stackButtons = LocalDensity.current.fontScale > 1.1f
+    val deleteText = stringResource(R.string.delete_conversations_count, selection.checkedCount)
+    val exportText = stringResource(
+        if (selection.isExporting) {
+            R.string.exporting_conversations
+        } else {
+            R.string.export_conversations
+        }
+    )
+    val barModifier = Modifier
+        .fillMaxWidth()
+        .padding(horizontal = 14.dp, vertical = 10.dp)
+    if (stackButtons) {
+        Column(
+            modifier = barModifier,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            DrawerSelectionActionButton(
+                text = deleteText,
+                enabled = selection.bulkDeleteEnabled,
+                textColor = colors.textDestructive,
+                onClick = callbacks::onBulkDelete,
+                modifier = Modifier.fillMaxWidth().homeResourceId("btn_drawer_delete"),
+            )
+            DrawerSelectionActionButton(
+                text = exportText,
+                enabled = selection.bulkExportEnabled,
+                textColor = colors.textPrimary,
+                onClick = callbacks::onBulkExport,
+                modifier = Modifier.fillMaxWidth().homeResourceId("btn_drawer_export"),
+            )
+        }
+    } else {
+        Row(
+            modifier = barModifier,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            DrawerSelectionActionButton(
+                text = deleteText,
+                enabled = selection.bulkDeleteEnabled,
+                textColor = colors.textDestructive,
+                onClick = callbacks::onBulkDelete,
+                modifier = Modifier.weight(1f).homeResourceId("btn_drawer_delete"),
+            )
+            DrawerSelectionActionButton(
+                text = exportText,
+                enabled = selection.bulkExportEnabled,
+                textColor = colors.textPrimary,
+                onClick = callbacks::onBulkExport,
+                modifier = Modifier.weight(1f).homeResourceId("btn_drawer_export"),
+            )
+        }
+    }
+}
+
+@Composable
+private fun DrawerSelectionActionButton(
+    text: String,
+    enabled: Boolean,
+    textColor: Color,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = LocalMobiColors.current
+    val interaction = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .heightIn(min = 44.dp)
+            .background(colors.surfaceRaised, MobiShapes.Content)
+            .clipContentTo(MobiShapes.Content)
+            .clickable(
+                interactionSource = interaction,
+                indication = ripple(color = colors.textPrimary.copy(alpha = 0.10f)),
+                enabled = enabled,
+                role = Role.Button,
+                onClick = onClick,
+            )
+            .padding(horizontal = 12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = text,
+            color = if (enabled) textColor else colors.textTertiary,
+            style = MobiTypography.Title,
+            fontFamily = FontFamily.SansSerif,
+            textAlign = TextAlign.Center,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }

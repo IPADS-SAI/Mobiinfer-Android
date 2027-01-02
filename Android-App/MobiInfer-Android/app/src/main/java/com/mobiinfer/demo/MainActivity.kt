@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity() {
             advanceMessageIdCounter = { next -> messageIdCounter = maxOf(messageIdCounter, next) },
             onOpenConversation = { id -> openConversation(id, restoreContext = true) },
             onConfirmDeleteConversations = ::confirmDeleteConversations,
+            onExportConversations = ::exportConversationsZip,
         )
     }
 
@@ -147,6 +148,7 @@ class MainActivity : AppCompatActivity() {
     private var omniConversationId: String? = null
     private var conversationLoadJob: Job? = null
     private var exportConversationJob: Job? = null
+    private var exportConversationsJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
     private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
@@ -1517,14 +1519,18 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun confirmDeleteConversations(ids: Set<String>) {
-        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations) return
+        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations ||
+            conversationDrawerController.isExportingConversations
+        ) return
         ChatDialogs.showDeleteConversationDialog(this, ids.size) {
             executeConfirmedDeleteConversations(ids)
         }
     }
 
     internal fun executeConfirmedDeleteConversations(ids: Set<String>) {
-        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations) return
+        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations ||
+            conversationDrawerController.isExportingConversations
+        ) return
         // A closed call can still publish its final turn or recap during teardown.
         // Detach before drawer UI updates or async IO so late callbacks cannot recreate it.
         if (omniConversationId in ids) omniConversationId = null
@@ -1728,6 +1734,10 @@ class MainActivity : AppCompatActivity() {
                     conversationDrawerController.onBulkDeleteClick()
                 }
 
+                override fun onBulkExport() {
+                    conversationDrawerController.onBulkExportClick()
+                }
+
                 override fun onToggleConversationSelection(conversationId: String) {
                     conversationDrawerController.onConversationSelectionToggled(conversationId)
                 }
@@ -1821,7 +1831,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun exportConversation(conversationId: String) {
-        if (exportConversationJob?.isActive == true) return
+        if (exportConversationJob?.isActive == true ||
+            conversationDrawerController.isExportingConversations
+        ) return
         val isActiveConversation = currentConversationId == conversationId
         val activeMessagesSnapshot = if (isActiveConversation) {
             conversationDrawerController.currentConversationMessages()
@@ -1855,6 +1867,93 @@ class MainActivity : AppCompatActivity() {
                 modelName = modelName,
                 conversationTitle = exportTitle,
             )
+        }
+    }
+
+    private fun exportConversationsZip(ids: Set<String>) {
+        if (ids.isEmpty() || exportConversationJob?.isActive == true ||
+            exportConversationsJob?.isActive == true
+        ) {
+            conversationDrawerController.setExportingConversations(false)
+            return
+        }
+        val activeId = currentConversationId
+        val activeMessagesSnapshot = if (activeId != null && activeId in ids) {
+            conversationDrawerController.currentConversationMessages().toList()
+        } else {
+            emptyList()
+        }
+        val model = LlamaEngine.getSelectedModel(applicationContext)
+        val modelName = if (model.isLocal) {
+            ModelFamilyGroup.localizedDisplayName(this, model)
+        } else {
+            model.displayName
+        }
+        val exportedAt = ChatExportCoordinator.formatExportedAt()
+        val labels = chatExportCoordinator.exportLabels()
+        val defaultFileTitle = getString(R.string.export_chat_default_title)
+        val appCtx = applicationContext
+        exportConversationsJob = lifecycleScope.launch {
+            try {
+                val inputs = withContext(ConversationStore.ioDispatcher) {
+                    ids.map { id ->
+                        val meta = ConversationStore.findMeta(appCtx, id)
+                        val conversationMessages = if (id == activeId) {
+                            activeMessagesSnapshot
+                        } else {
+                            ConversationStore.loadForReplay(appCtx, id, loaded = null).orEmpty()
+                        }
+                        ConversationBatchExporter.ConversationExportInput(
+                            id = id,
+                            title = meta?.takeUnless { ConversationStore.isUntitled(it) }?.title,
+                            messages = conversationMessages,
+                        )
+                    }
+                }
+                if (isDestroyed || isFinishing) return@launch
+                val result = withContext(Dispatchers.Default) {
+                    ConversationBatchExporter.buildEntries(
+                        inputs = inputs,
+                        modelName = modelName,
+                        exportedAt = exportedAt,
+                        labels = labels,
+                        defaultFileTitle = defaultFileTitle,
+                    )
+                }
+                if (isDestroyed || isFinishing) return@launch
+                if (result.entries.isEmpty()) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.export_conversations_empty_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    return@launch
+                }
+                val zipFile = withContext(Dispatchers.IO) {
+                    ChatExportCoordinator.stageBatchZipFile(
+                        cacheDir = cacheDir,
+                        exportedAt = exportedAt,
+                        entries = result.entries,
+                    )
+                }
+                if (isDestroyed || isFinishing) return@launch
+                chatExportCoordinator.shareBatchZip(zipFile)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w(TAG, "Batch conversation export failed", e)
+                if (!isDestroyed && !isFinishing) {
+                    Toast.makeText(
+                        this@MainActivity,
+                        R.string.export_conversations_failed_toast,
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                }
+            } finally {
+                if (!isDestroyed && !isFinishing) {
+                    conversationDrawerController.setExportingConversations(false)
+                }
+            }
         }
     }
 

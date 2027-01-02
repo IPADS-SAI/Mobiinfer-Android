@@ -28,6 +28,7 @@ internal class ConversationDrawerAndPersistenceController(
     private val advanceMessageIdCounter: (Long) -> Unit,
     private val onOpenConversation: (id: String) -> Unit,
     private val onConfirmDeleteConversations: (ids: Set<String>) -> Unit,
+    private val onExportConversations: (ids: Set<String>) -> Unit,
 ) {
     private var uiPort: ConversationDrawerUiPort? = null
     private val items = mutableListOf<ConversationMeta>()
@@ -37,6 +38,8 @@ internal class ConversationDrawerAndPersistenceController(
     private var lastStreamPersistAt: Long = 0L
 
     var isDeletingConversations: Boolean = false
+    var isExportingConversations: Boolean = false
+        private set
     var isSelecting: Boolean = false
         private set
 
@@ -81,8 +84,27 @@ internal class ConversationDrawerAndPersistenceController(
     }
 
     fun onBulkDeleteClick() {
-        if (checkedIds.isEmpty() || isDeletingConversations) return
+        if (checkedIds.isEmpty() || isDeletingConversations || isExportingConversations) return
         onConfirmDeleteConversations(checkedIds.toSet())
+    }
+
+    fun onBulkExportClick() {
+        if (checkedIds.isEmpty() || isDeletingConversations || isExportingConversations) return
+        isExportingConversations = true
+        renderState()
+        try {
+            onExportConversations(checkedIds.toSet())
+        } catch (e: Exception) {
+            Log.w(TAG, "Batch export failed to start", e)
+            isExportingConversations = false
+            renderState()
+        }
+    }
+
+    fun setExportingConversations(exporting: Boolean) {
+        if (isExportingConversations == exporting) return
+        isExportingConversations = exporting
+        renderState()
     }
 
     fun onConversationClicked(id: String) {
@@ -144,12 +166,15 @@ internal class ConversationDrawerAndPersistenceController(
                 isChecked = meta.id in checkedIds,
             )
         }
+        val selectionBusy = isDeletingConversations || isExportingConversations
         val selection = HomeDrawerSelectionState(
             isSelecting = isSelecting,
             checkedCount = checkedIds.size,
             allChecked = allChecked,
             selectModeEnabled = items.isNotEmpty() && !isDeletingConversations,
-            bulkDeleteEnabled = checkedIds.isNotEmpty() && !isDeletingConversations,
+            bulkDeleteEnabled = checkedIds.isNotEmpty() && !selectionBusy,
+            bulkExportEnabled = checkedIds.isNotEmpty() && !selectionBusy,
+            isExporting = isExportingConversations,
         )
         port.render(ConversationDrawerContentState(conversations, selection))
     }

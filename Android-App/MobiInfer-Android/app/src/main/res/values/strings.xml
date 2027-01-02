@@ -162,7 +162,8 @@
     <string name="rename_conversation_hint">Chat name</string>
     <string name="delete_conversation_title">Delete chat</string>
     <string name="delete_conversation_confirm">Delete this chat and its messages?</string>
-    <string name="batch_delete_conversations">Batch delete</string>
+    <string name="batch_select_conversations">Select</string>
+    <string name="selected_conversations_count">%1$d selected</string>
     <string name="select_all_conversations">Select all</string>
     <string name="deselect_all_conversations">Deselect all</string>
     <string name="drawer_conversation_actions">Chat actions</string>
@@ -170,6 +171,11 @@
     <string name="drawer_multi_select">Select</string>
     <string name="delete_conversations_count">Delete (%1$d)</string>
     <string name="delete_conversations_confirm">Delete %1$d selected chats and their messages?</string>
+    <string name="export_conversations">Export</string>
+    <string name="exporting_conversations">Exporting…</string>
+    <string name="export_conversations_chooser_title">Share exported chats</string>
+    <string name="export_conversations_empty_toast">Selected chats have nothing to export</string>
+    <string name="export_conversations_failed_toast">Export failed</string>
     <string name="reply_stopped">Reply stopped</string>
     <string name="default_conversation_title">New chat</string>
 
