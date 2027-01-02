@@ -1,17 +1,46 @@
-// Host unit tests for vendored sdcpp Hexagon HTP data-cache line range &
-// dirty-range overlap helpers (PR #85 64-byte dcache port to sdcpp htp-core).
+// Host unit tests for vendored sdcpp Hexagon HTP data-cache line range,
+// dirty-range overlap helpers, and multi-thread flush / eviction paths in
+// htp-tensor.c (PR #85 64-byte dcache port to sdcpp htp-core).
 // Verifies that cache maintenance covers every 64-byte hardware cache line
 // (including odd 64-byte lines within 128-byte aligned spans) without uint32
-// wraparound, aligns shared-line tensors, filters extended-VA tensors, and
-// clips flush ranges to exact dirty intersections.
+// wraparound, aligns shared-line tensors, filters extended-VA tensors, clips
+// flush ranges to exact dirty intersections, avoids 32-bit VA wraparound in
+// l2flush_multi_worker(), and preserves all outputs on full-table eviction.
 #include "hex-common.h"
 #include "htp-dcache.h"
 
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <set>
+#include <vector>
+
+extern "C" {
+void host_htp_ctx_init(uint32_t n_threads);
+void host_htp_ctx_set_dirty_slot(uint32_t idx, uint32_t start, uint32_t end);
+void host_htp_ctx_get_dirty_slot(uint32_t idx, uint32_t * start_out, uint32_t * end_out);
+void host_htp_flush_dirty_ranges(void);
+void host_htp_tensor_dirty_all(const struct htp_tensor * const * tensors, uint32_t n);
+void host_htp_tensor_flush_all(const struct htp_tensor * const * tensors, uint32_t n);
+}
 
 static int failures = 0;
+
+static std::vector<uint32_t> g_flushed_lines;
+static uint32_t g_flush_all_count = 0;
+
+extern "C" void host_dcache_on_flush_line(uint32_t line_addr) {
+    g_flushed_lines.push_back(line_addr);
+}
+
+extern "C" void host_dcache_on_flush_all(void) {
+    ++g_flush_all_count;
+}
+
+static void reset_flush_log() {
+    g_flushed_lines.clear();
+    g_flush_all_count = 0;
+}
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -19,6 +48,38 @@ static int failures = 0;
         ++failures; \
     } \
 } while (0)
+
+static void verify_exact_flushed_ranges(
+        std::initializer_list<std::pair<uint32_t, uint32_t>> expected_ranges) {
+    std::set<uint32_t> expected_lines;
+    for (const auto & rg : expected_ranges) {
+        CHECK((rg.first & (HEX_DCACHE_LINE_SIZE - 1u)) == 0u);
+        CHECK((rg.second & (HEX_DCACHE_LINE_SIZE - 1u)) == 0u);
+        CHECK(rg.first < rg.second);
+        const uint32_t n_lines = (rg.second - rg.first) / HEX_DCACHE_LINE_SIZE;
+        for (uint32_t k = 0; k < n_lines; ++k) {
+            expected_lines.insert(rg.first + k * HEX_DCACHE_LINE_SIZE);
+        }
+    }
+
+    CHECK(g_flush_all_count == 0u);
+
+    std::set<uint32_t> actual_lines;
+    uint32_t oob_count = 0;
+    uint32_t dup_count = 0;
+    for (uint32_t addr : g_flushed_lines) {
+        if (expected_lines.find(addr) == expected_lines.end()) {
+            ++oob_count;
+        }
+        if (!actual_lines.insert(addr).second) {
+            ++dup_count;
+        }
+    }
+    CHECK(oob_count == 0u);
+    CHECK(dup_count == 0u);
+    CHECK(actual_lines.size() == expected_lines.size());
+    CHECK(actual_lines == expected_lines);
+}
 
 static void test_dcache_constants() {
     CHECK(HEX_DCACHE_LINE_SIZE == 64);
@@ -219,12 +280,128 @@ static void test_dcache_collect_overlaps() {
     CHECK(total_dirty == 64ULL);
 }
 
+static void test_l2flush_multi_worker_high_va_no_wraparound() {
+    // Regression for 32-bit VA wraparound in l2flush_multi_worker():
+    // htp_dcache_tensor_range() accepts high 32-bit ranges up to 0xffffffc0
+    // (e.g. [0xfffffc40, 0xffffffc0)). When flushed via the multi-thread
+    // work-queue path, computing `rg->start + (hi - rb_first) * HEX_L2_BLOCK_SIZE`
+    // overflows uint32_t, bypasses clamping against rg->end, and issues cache
+    // flushes past rg->end / at 0x00000000.
+    for (uint32_t n_threads : { 2u, 4u, 8u }) {
+        // Case 1: 8 KiB base range + high-VA partial-tail range [0xfffffc40, 0xffffffc0)
+        // where rg->start + 2 * 512 wraps around 2^32 to 0x00000040.
+        reset_flush_log();
+        host_htp_ctx_init(n_threads);
+        host_htp_ctx_set_dirty_slot(0, 0x20000000u, 0x20002000u);
+        host_htp_ctx_set_dirty_slot(1, 0xfffffc40u, 0xffffffc0u);
+        host_htp_flush_dirty_ranges();
+        verify_exact_flushed_ranges({
+            { 0x20000000u, 0x20002000u },
+            { 0xfffffc40u, 0xffffffc0u },
+        });
+
+        // Case 2: high-VA range whose block ceiling wraps exactly to 0x00000000
+        // (0xfffffe00 + 512 == 0x100000000 -> 0x00000000).
+        reset_flush_log();
+        host_htp_ctx_init(n_threads);
+        host_htp_ctx_set_dirty_slot(0, 0x20000000u, 0x20002000u);
+        host_htp_ctx_set_dirty_slot(1, 0xfffffe00u, 0xffffffc0u);
+        host_htp_flush_dirty_ranges();
+        verify_exact_flushed_ranges({
+            { 0x20000000u, 0x20002000u },
+            { 0xfffffe00u, 0xffffffc0u },
+        });
+
+        // Case 3: single multi-block high-VA range >= HEX_L2_FLUSH_WQ_THRESHOLD
+        // ending at 0xffffffc0 with odd-64B start.
+        reset_flush_log();
+        host_htp_ctx_init(n_threads);
+        host_htp_ctx_set_dirty_slot(0, 0xffffe040u, 0xffffffc0u);
+        host_htp_flush_dirty_ranges();
+        verify_exact_flushed_ranges({
+            { 0xffffe040u, 0xffffffc0u },
+        });
+    }
+
+    // Case 4: end-to-end htp_tensor_dirty_all() + htp_tensor_flush_all() with
+    // a high-VA tensor accepted by htp_dcache_tensor_range().
+    struct htp_tensor t_base;
+    struct htp_tensor t_high;
+    std::memset(&t_base, 0, sizeof(t_base));
+    std::memset(&t_high, 0, sizeof(t_high));
+    t_base.data = 0x20000000ULL;
+    t_base.size = 0x2000u;
+    t_high.data = 0xfffffc40ULL;
+    t_high.size = 0x380u; // [0xfffffc40, 0xffffffc0)
+
+    uint32_t s = 0, e = 0;
+    CHECK(htp_dcache_tensor_range(&t_high, &s, &e));
+    CHECK(s == 0xfffffc40u && e == 0xffffffc0u);
+
+    reset_flush_log();
+    host_htp_ctx_init(4u);
+    const struct htp_tensor * list[2] = { &t_base, &t_high };
+    host_htp_tensor_dirty_all(list, 2u);
+    host_htp_tensor_flush_all(list, 2u);
+    verify_exact_flushed_ranges({
+        { 0x20000000u, 0x20002000u },
+        { 0xfffffc40u, 0xffffffc0u },
+    });
+
+    for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; ++i) {
+        uint32_t ds = 0, de = 0;
+        host_htp_ctx_get_dirty_slot(i, &ds, &de);
+        CHECK(ds == 0u && de == 0u);
+    }
+}
+
+static void test_htp_tensor_dirty_all_full_table_eviction() {
+    reset_flush_log();
+    host_htp_ctx_init(4u);
+
+    // Fill all HTP_MAX_DIRTY_RANGES slots with disjoint 64B ranges.
+    for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; ++i) {
+        const uint32_t base = 0x10000000u + i * 0x1000u;
+        host_htp_ctx_set_dirty_slot(i, base, base + 0x40u);
+    }
+
+    // Insert 4 outputs where dst[0] overlaps slot 0 and dst[1..3] are disjoint.
+    struct htp_tensor dsts[4];
+    std::memset(dsts, 0, sizeof(dsts));
+    dsts[0].data = 0x10000000ULL; dsts[0].size = 0x80u;
+    dsts[1].data = 0x20000000ULL; dsts[1].size = 0x40u;
+    dsts[2].data = 0x20001000ULL; dsts[2].size = 0x40u;
+    dsts[3].data = 0x20002000ULL; dsts[3].size = 0x40u;
+    const struct htp_tensor * list[4] = { &dsts[0], &dsts[1], &dsts[2], &dsts[3] };
+
+    host_htp_tensor_dirty_all(list, 4u);
+    // Pre-insert eviction must have flushed 4 pre-existing slots.
+    verify_exact_flushed_ranges({
+        { 0x10000000u, 0x10000040u },
+        { 0x10001000u, 0x10001040u },
+        { 0x10002000u, 0x10002040u },
+        { 0x10003000u, 0x10003040u },
+    });
+
+    // All 4 newly inserted outputs must still be tracked and flushed on demand.
+    reset_flush_log();
+    host_htp_tensor_flush_all(list, 4u);
+    verify_exact_flushed_ranges({
+        { 0x10000000u, 0x10000080u },
+        { 0x20000000u, 0x20000040u },
+        { 0x20001000u, 0x20001040u },
+        { 0x20002000u, 0x20002040u },
+    });
+}
+
 int main() {
     test_dcache_constants();
     test_dcache_line_range_regression();
     test_dcache_line_range_exhaustive();
     test_dcache_tensor_range();
     test_dcache_collect_overlaps();
+    test_l2flush_multi_worker_high_va_no_wraparound();
+    test_htp_tensor_dirty_all_full_table_eviction();
 
     if (failures != 0) {
         std::fprintf(stderr, "test-sdcpp-htp-dcache: %d failure(s)\n", failures);

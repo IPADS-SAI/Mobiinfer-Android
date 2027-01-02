@@ -38,7 +38,7 @@
     },
     {
       "name": "hexagon-htp-dcache-64b-flush.patch",
-      "sha256": "cc10967eafe59fb4aa0a371b628c999a7d71d7deedba42c8e0ea73b3225b297f"
+      "sha256": "8756d1c7554ba1d1fbc58c7df9413a35d600c8a242b19fcdbc71e242b05b42af"
     }
   ],
   "overlays": [

@@ -187,7 +187,7 @@ index abb44da..9f710f0 100644
  
  static inline void hex_pause() {
 diff --git a/ggml/src/ggml-hexagon/htp/htp-ctx.h b/ggml/src/ggml-hexagon/htp/htp-ctx.h
-index 9a72fd0..2f07543 100644
+index 9a72fd0..86a4919 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-ctx.h
 +++ b/ggml/src/ggml-hexagon/htp/htp-ctx.h
 @@ -4,6 +4,7 @@
@@ -219,10 +219,35 @@ index 9a72fd0..2f07543 100644
  struct htp_spad {
      const struct htp_tensor * src;             // original src of the data (for reuse)
 diff --git a/ggml/src/ggml-hexagon/htp/htp-tensor.c b/ggml/src/ggml-hexagon/htp/htp-tensor.c
-index 9223b27..a6d9eca 100644
+index 9223b27..449d5cc 100644
 --- a/ggml/src/ggml-hexagon/htp/htp-tensor.c
 +++ b/ggml/src/ggml-hexagon/htp/htp-tensor.c
-@@ -94,45 +94,78 @@ static void merge_dirty_ranges(struct htp_context * ctx) {
+@@ -8,6 +8,7 @@
+ #include "hex-utils.h"
+ #include "hex-fastdiv.h"
+ #include "hex-profile.h"
++#include "htp-dcache.h"
+ #include "htp-ctx.h"
+ #include "work-queue.h"
+ 
+@@ -62,12 +63,10 @@ static void l2flush_multi_worker(unsigned int n, unsigned int i, void * data) {
+             continue;
+         }
+ 
+-        const uint32_t s = rg->start + (lo - rb_first) * HEX_L2_BLOCK_SIZE;
+-        uint32_t       e = rg->start + (hi - rb_first) * HEX_L2_BLOCK_SIZE;
+-        if (e > rg->end) {
+-            e = rg->end;
+-        }
+-        hex_l2flush((void *) (uintptr_t) s, e - s);
++        const uint32_t s         = rg->start + (lo - rb_first) * HEX_L2_BLOCK_SIZE;
++        const uint32_t rem       = rg->end - s;
++        const uint32_t blk_bytes = (hi - lo) * HEX_L2_BLOCK_SIZE;
++        hex_l2flush((void *) (uintptr_t) s, blk_bytes < rem ? blk_bytes : rem);
+     }
+ 
+     htp_trace_event_stop(tr, HTP_TRACE_EVT_L2FLUSH, gb_first);
+@@ -94,45 +93,78 @@ static void merge_dirty_ranges(struct htp_context * ctx) {
      }
  }
  
@@ -328,7 +353,7 @@ index 9223b27..a6d9eca 100644
      uint32_t active_indices[HTP_MAX_DIRTY_RANGES];
      uint32_t n_active = 0;
      uint32_t n_empty  = 0;
-@@ -140,99 +173,60 @@ void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * co
+@@ -140,99 +172,60 @@ void htp_tensor_dirty_all(struct htp_context * ctx, const struct htp_tensor * co
          if (ctx->dirty_ranges[j].start) {
              active_indices[n_active++] = j;
          } else {
@@ -347,7 +372,7 @@ index 9223b27..a6d9eca 100644
 +        // Free enough pre-existing slots to guarantee room for all incoming ranges
 +        // even if an evicted slot was the only range an earlier output overlapped.
 +        const uint32_t n_evict = MIN(n_incoming - n_empty, n_active);
-+        struct htp_dirty_range evict_ranges[HTP_MAX_DIRTY_RANGES];
++        struct htp_dirty_range evict_ranges[HTP_MAX_DIRTY_RANGES] = { 0 };
 +        uint64_t total_evict_size = 0;
 +        for (uint32_t i = 0; i < n_evict; i++) {
 +            const struct htp_dirty_range r = ctx->dirty_ranges[active_indices[i]];
@@ -374,7 +399,7 @@ index 9223b27..a6d9eca 100644
 -            r->end   = pending[i]->data + pending[i]->size;
 +        if (total_evict_size > HEX_L2_FLUSH_ALL_THRESHOLD) {
 +            flush_all_dcache(ctx);
-+        } else {
++        } else if (n_evict > 0) {
 +            flush_dirty_ranges(ctx, evict_ranges, n_evict, total_evict_size);
 +            for (uint32_t i = 0; i < n_evict; i++) {
 +                ctx->dirty_ranges[active_indices[i]].start = 0;
@@ -466,7 +491,7 @@ index 9223b27..a6d9eca 100644
      for (uint32_t i = 0; i < HTP_MAX_DIRTY_RANGES; i++) {
          struct htp_dirty_range * r = &ctx->dirty_ranges[i];
          if (!r->start) continue;
-@@ -250,57 +244,6 @@ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor
+@@ -250,57 +243,6 @@ static void make_tensor_clean(struct htp_context * ctx, const struct htp_tensor
      }
  }
  
@@ -524,7 +549,7 @@ index 9223b27..a6d9eca 100644
  void htp_flush_dirty_ranges(struct htp_context * ctx) {
      struct htp_dirty_range ranges[HTP_MAX_DIRTY_RANGES];
      uint32_t n_ranges = 0;
-@@ -329,22 +272,11 @@ void htp_flush_dirty_ranges(struct htp_context * ctx) {
+@@ -329,22 +271,11 @@ void htp_flush_dirty_ranges(struct htp_context * ctx) {
  }
  
  void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * const * tensors, uint32_t n) {
@@ -550,7 +575,7 @@ index 9223b27..a6d9eca 100644
          return;
      }
  
-@@ -355,6 +287,6 @@ void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * co
+@@ -355,6 +286,6 @@ void htp_tensor_flush_all(struct htp_context * ctx, const struct htp_tensor * co
  
      flush_dirty_ranges(ctx, ranges, n_dirty, total_dirty);
      for (uint32_t i = 0; i < n_dirty; i++) {
