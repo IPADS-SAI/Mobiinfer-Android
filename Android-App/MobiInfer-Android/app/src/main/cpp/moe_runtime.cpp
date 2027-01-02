@@ -41,10 +41,10 @@
 #ifdef __ANDROID__
 #include <dlfcn.h>
 #include <pthread.h>
+#endif
 
 // Defined in tools/server/server-context-kvsnap.cpp (moe_server_core).
 std::string server_kv_snapshot_experts_identity(const std::string & path);
-#endif
 
 static std::atomic<int64_t> last_moe_release_ms{0};
 
