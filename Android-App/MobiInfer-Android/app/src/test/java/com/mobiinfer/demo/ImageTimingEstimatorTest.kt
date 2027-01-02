@@ -270,4 +270,129 @@ class ImageTimingEstimatorTest {
         assertNull(ImageTimingEstimator.rgbToArgbPixels(rgb, width = 0, height = 1))
         assertNull(ImageTimingEstimator.rgbToArgbPixels(rgb, width = 1, height = -1))
     }
+
+    @Test
+    fun uploadBurstsDuringSamplingAndDecodingDoNotJumpProgressOrPoisonCalibration() {
+        val engine = ImageEngine.createForTest()
+        var uiState = StageProgress(ImageEngine.STAGE_LOADING, 0L)
+        var shownFraction = 0f
+
+        fun dispatch(pass: Int, stage: Int, step: Int, steps: Int, nowMs: Long, uploading: Boolean = false) {
+            engine.onNativeStep(pass, stage, step, steps, uploading = uploading, nowMs = nowMs)
+            ImageProgressUi.reduceStep(uiState, pass, stage, step, steps, nowMs, uploading = uploading)?.let {
+                uiState = it
+            }
+        }
+
+        // Encode for 3.5s, then enter sampling with (0, 0) and sampler start (0, 8).
+        dispatch(pass = 0, stage = ImageEngine.STAGE_ENCODING, step = 0, steps = 0, nowMs = 1_000L)
+        dispatch(pass = 0, stage = ImageEngine.STAGE_SAMPLING, step = 0, steps = 0, nowMs = 4_500L)
+        dispatch(pass = 1, stage = ImageEngine.STAGE_SAMPLING, step = 0, steps = 8, nowMs = 4_500L)
+        assertEquals(3_500L, engine.encodeMs)
+        assertEquals(8, uiState.steps.total)
+        assertEquals(0, uiState.steps.completed)
+
+        // 1. Explicit upload=true bursts (even slow ones) during SAMPLING must be ignored.
+        for (chunk in 1..8) {
+            dispatch(
+                pass = 1,
+                stage = ImageEngine.STAGE_SAMPLING,
+                step = chunk,
+                steps = 8,
+                nowMs = 4_500L + chunk * 200L,
+                uploading = true,
+            )
+        }
+        assertEquals(0, uiState.steps.completed)
+        assertEquals(0L, engine.stepMs)
+
+        // 2. Older-binary defense-in-depth: 68 ms burst of 1/8..8/8 (8.5 ms/step) with uploading=false
+        //    must NOT jump progress to ~89% or poison measuredPerStepMs.
+        for (chunk in 1..8) {
+            dispatch(
+                pass = 1,
+                stage = ImageEngine.STAGE_SAMPLING,
+                step = chunk,
+                steps = 8,
+                nowMs = 4_500L + (chunk * 68L) / 8L,
+                uploading = false,
+            )
+        }
+        assertEquals(0, uiState.steps.completed)
+        assertNull(uiState.steps.measuredPerStepMs(4_500L))
+        assertEquals(0L, engine.stepMs)
+        val afterUploadBurst = ImageTimingEstimator.progress(estimates, uiState, 4_568L, shownFraction)
+        shownFraction = afterUploadBurst.fraction
+        assertTrue(
+            "Upload burst must not jump sampling progress near 89% (got ${afterUploadBurst.fraction})",
+            afterUploadBurst.fraction < weights.encodeEnd + weights.sampleShare * 0.05f,
+        )
+
+        // 3. Mismatched tensor count (e.g. 426 tensors) during sampling must also be ignored.
+        dispatch(pass = 1, stage = ImageEngine.STAGE_SAMPLING, step = 1, steps = 426, nowMs = 5_000L)
+        dispatch(pass = 1, stage = ImageEngine.STAGE_SAMPLING, step = 426, steps = 426, nowMs = 5_500L)
+        assertEquals(8, uiState.steps.total)
+        assertEquals(0, uiState.steps.completed)
+
+        // 4. Real denoising steps (1.4s/step) calibrate cleanly and produce plausible saved timings.
+        for (step in 1..8) {
+            dispatch(
+                pass = 1,
+                stage = ImageEngine.STAGE_SAMPLING,
+                step = step,
+                steps = 8,
+                nowMs = 4_500L + step * 1_400L,
+            )
+        }
+        assertEquals(8, uiState.steps.completed)
+        assertEquals(1_400L, engine.stepMs)
+        shownFraction = ImageTimingEstimator.progress(estimates, uiState, 15_700L, shownFraction).fraction
+        assertEquals(weights.sampleEnd, shownFraction, 1e-6f)
+
+        // 5. Enter DECODING: both explicit upload=true and sub-plausible upload bursts must be ignored.
+        dispatch(pass = 0, stage = ImageEngine.STAGE_DECODING, step = 0, steps = 0, nowMs = 15_700L)
+        for (chunk in 1..8) {
+            dispatch(
+                pass = 0,
+                stage = ImageEngine.STAGE_DECODING,
+                step = chunk,
+                steps = 8,
+                nowMs = 15_700L + chunk * 100L,
+                uploading = true,
+            )
+            dispatch(
+                pass = 0,
+                stage = ImageEngine.STAGE_DECODING,
+                step = chunk,
+                steps = 8,
+                nowMs = 15_700L + chunk * 4L,
+                uploading = false,
+            )
+        }
+        assertEquals(0, uiState.steps.completed)
+        assertEquals(0, uiState.steps.total)
+        val afterDecodeUpload = ImageTimingEstimator.progress(estimates, uiState, 15_732L, shownFraction)
+        assertTrue(
+            "Decode upload burst must not jump to 99% (got ${afterDecodeUpload.fraction})",
+            afterDecodeUpload.fraction < ImageTimingEstimator.PROGRESS_MAX - 0.05f,
+        )
+
+        // Real decode tiles + STAGE_DONE complete cleanly and pass plausibility gate for saveTiming().
+        for (tile in 1..4) {
+            dispatch(
+                pass = 0,
+                stage = ImageEngine.STAGE_DECODING,
+                step = tile,
+                steps = 4,
+                nowMs = 15_700L + tile * 300L,
+            )
+        }
+        dispatch(pass = 0, stage = ImageEngine.STAGE_DONE, step = 0, steps = 0, nowMs = 17_000L)
+        assertEquals(4, uiState.steps.completed)
+        assertEquals(1_300L, engine.decodeMs)
+        assertTrue(
+            "Real timings must remain plausible so saveTiming() persists them",
+            ImageTimingEstimator.isPlausibleTiming(8, engine.encodeMs, engine.stepMs, engine.decodeMs),
+        )
+    }
 }

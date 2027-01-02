@@ -384,22 +384,35 @@ class ImageEngine private constructor(
     /** Wall time of the VAE decode; 0 until it has run. */
     val decodeMs: Long get() = lastDecodeMs
 
-    internal fun onNativeStep(pass: Int, stage: Int, step: Int, steps: Int) {
-        val now = SystemClock.elapsedRealtime()
+    internal fun onNativeStep(
+        pass: Int,
+        stage: Int,
+        step: Int,
+        steps: Int,
+        uploading: Boolean = false,
+        nowMs: Long = SystemClock.elapsedRealtime(),
+    ) {
+        if (uploading && (stage == STAGE_SAMPLING || stage == STAGE_DECODING)) return
         when (stage) {
-            STAGE_ENCODING -> if (step == 0 && steps == 0) encodeStartedAt = now
+            STAGE_ENCODING -> if (step == 0 && steps == 0) encodeStartedAt = nowMs
             STAGE_SAMPLING -> {
                 if (samplingStartedAt == 0L) {
-                    samplingStartedAt = now
-                    if (encodeStartedAt > 0L) lastEncodeMs = now - encodeStartedAt
+                    samplingStartedAt = nowMs
+                    if (encodeStartedAt > 0L) lastEncodeMs = nowMs - encodeStartedAt
                 }
                 if (pass <= 1) {
-                    samplingSteps = samplingSteps.record(step, steps, now)
+                    samplingSteps = samplingSteps.record(
+                        step = step,
+                        steps = steps,
+                        nowMs = nowMs,
+                        startedAtMs = samplingStartedAt,
+                        minStepMs = ImageTimingEstimator.MIN_PLAUSIBLE_STEP_MS,
+                    )
                     lastStepMs = samplingSteps.measuredPerStepMs(samplingStartedAt)?.toLong() ?: 0L
                 }
             }
-            STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = now
-            STAGE_DONE -> if (decodeStartedAt > 0L) lastDecodeMs = now - decodeStartedAt
+            STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = nowMs
+            STAGE_DONE -> if (decodeStartedAt > 0L) lastDecodeMs = nowMs - decodeStartedAt
         }
     }
 

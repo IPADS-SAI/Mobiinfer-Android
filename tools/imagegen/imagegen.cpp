@@ -257,6 +257,15 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
                 announce_stage(IMAGEGEN_STAGE_SAMPLING);
             }
 
+            if (uploading && (tls_stage == IMAGEGEN_STAGE_SAMPLING || tls_stage == IMAGEGEN_STAGE_DECODING)) {
+                // Lazy DiT/VAE weight uploads run after sampling or decode starts and
+                // report chunk counts through the same progress hook. Suppress them so
+                // they cannot advance step/tile counters or skew per-step timing.
+                imagegen_trace("progress stage=%s pass=%d step=%d/%d upload=1 ignored",
+                               stage_name(tls_stage), pass, step, steps);
+                return;
+            }
+
             const bool sampling_start = tls_stage == IMAGEGEN_STAGE_SAMPLING && step == 0 && steps > 0;
             const double elapsed = !sampling_start && tls_last_step_us > 0 ? (t - tls_last_step_us) / 1000.0 : 0.0;
             if (sampling_start || step > 0) {

@@ -55,9 +55,11 @@ object ImageTimingEstimator {
     const val DEFAULT_PER_STEP_MS: Long = 900L
     const val DEFAULT_DECODE_MS: Long = 400L
 
-    // Plausibility floors preventing partial/corrupted timings from polluting prefs.
+    // Plausibility floors preventing partial/corrupted timings or upload bursts
+    // from polluting step calibration or prefs.
     const val MIN_PLAUSIBLE_ENCODE_MS: Long = 1_000L
     const val MIN_PLAUSIBLE_STEP_MS: Long = 50L
+    const val MIN_PLAUSIBLE_DECODE_TILE_MS: Long = 20L
 
     fun isPlausibleTiming(steps: Int, encodeMs: Long, perStepMs: Long, decodeMs: Long): Boolean =
         steps > 0 &&
@@ -197,8 +199,22 @@ object ImageTimingEstimator {
         val total: Int = 0,
         val lastStepAtMs: Long? = null,
     ) {
-        fun record(step: Int, steps: Int, nowMs: Long): StepProgress {
-            if (steps <= 0 || step !in 0..steps || step < completed) return this
+        fun record(
+            step: Int,
+            steps: Int,
+            nowMs: Long,
+            startedAtMs: Long? = null,
+            minStepMs: Long = 0L,
+            uploading: Boolean = false,
+        ): StepProgress {
+            if (uploading || steps <= 0 || step !in 0..steps || step < completed) return this
+            if (total > 0 && steps != total) return this
+            if (step > completed && minStepMs > 0L) {
+                val baselineMs = lastStepAtMs ?: startedAtMs
+                if (baselineMs != null && nowMs - baselineMs < minStepMs * (step - completed)) {
+                    return this
+                }
+            }
             return StepProgress(step, steps, if (step > completed) nowMs else lastStepAtMs)
         }
 

@@ -54,25 +54,12 @@ internal class ImageProgressUi(
         elapsedMs: Double,
     ): Boolean {
         val current = progressState
-        if (stageOrder(stage) < stageOrder(current.stage)) return true
-        if (current.stage == ImageEngine.STAGE_RELOADING && stage == ImageEngine.STAGE_LOADING) return true
-        val now = SystemClock.elapsedRealtime()
-        val entered = stage != current.stage
-        var next = if (entered) ImageTimingEstimator.StageProgress(stage, now) else current
-        if (stage == ImageEngine.STAGE_DECODING || (stage == ImageEngine.STAGE_SAMPLING && samplePass <= 1)) {
-            next = next.copy(steps = next.steps.record(step, steps, now))
-        }
+        val next = reduceStep(current, samplePass, stage, step, steps, SystemClock.elapsedRealtime())
+            ?: return true
+        val entered = next.stage != current.stage
         progressState = next
         if (entered) runOnUi { publish() }
         return true
-    }
-
-    private fun stageOrder(stage: Int): Int = when (stage) {
-        ImageEngine.STAGE_LOADING, ImageEngine.STAGE_RELOADING -> 0
-        ImageEngine.STAGE_ENCODING -> 1
-        ImageEngine.STAGE_SAMPLING -> 2
-        ImageEngine.STAGE_DECODING -> 3
-        else -> -1
     }
 
     override fun onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) {
@@ -162,6 +149,49 @@ internal class ImageProgressUi(
         private const val PREVIEW_FIRST_STEP = 2
         private const val PREVIEW_INTERVAL_MS = 500L
         private const val TICK_INTERVAL_MS = 250L
+
+        internal fun stageOrder(stage: Int): Int = when (stage) {
+            ImageEngine.STAGE_LOADING, ImageEngine.STAGE_RELOADING -> 0
+            ImageEngine.STAGE_ENCODING -> 1
+            ImageEngine.STAGE_SAMPLING -> 2
+            ImageEngine.STAGE_DECODING -> 3
+            else -> -1
+        }
+
+        internal fun reduceStep(
+            current: ImageTimingEstimator.StageProgress,
+            samplePass: Int,
+            stage: Int,
+            step: Int,
+            steps: Int,
+            nowMs: Long,
+            uploading: Boolean = false,
+        ): ImageTimingEstimator.StageProgress? {
+            if (uploading && (stage == ImageEngine.STAGE_SAMPLING || stage == ImageEngine.STAGE_DECODING)) {
+                return null
+            }
+            if (stageOrder(stage) < stageOrder(current.stage)) return null
+            if (current.stage == ImageEngine.STAGE_RELOADING && stage == ImageEngine.STAGE_LOADING) return null
+            val entered = stage != current.stage
+            var next = if (entered) ImageTimingEstimator.StageProgress(stage, nowMs) else current
+            if (stage == ImageEngine.STAGE_DECODING || (stage == ImageEngine.STAGE_SAMPLING && samplePass <= 1)) {
+                val minStepMs = if (stage == ImageEngine.STAGE_SAMPLING) {
+                    ImageTimingEstimator.MIN_PLAUSIBLE_STEP_MS
+                } else {
+                    ImageTimingEstimator.MIN_PLAUSIBLE_DECODE_TILE_MS
+                }
+                next = next.copy(
+                    steps = next.steps.record(
+                        step = step,
+                        steps = steps,
+                        nowMs = nowMs,
+                        startedAtMs = next.startedAtMs,
+                        minStepMs = minStepMs,
+                    ),
+                )
+            }
+            return next
+        }
 
         internal fun stageTitleResFor(stage: Int): Int = when (stage) {
             ImageEngine.STAGE_ENCODING -> R.string.image_stage_encoding_title
