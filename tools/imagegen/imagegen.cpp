@@ -776,7 +776,26 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             if (params->max_vram != nullptr && params->max_vram[0] != '\0') {
                 sp.max_vram = params->max_vram;
             }
-            sp.disable_prefetch = params->disable_prefetch;
+            const bool h3_video =
+                params->audio_vae_path != nullptr && params->audio_vae_path[0] != '\0';
+            const char * prefetch_env = h3_video ? getenv("SD_H3_DISABLE_PREFETCH") : nullptr;
+            const auto prefetch_dec = imagegen_policy::resolve_h3_prefetch_policy(
+                h3_video, params->disable_prefetch, prefetch_env);
+            if (h3_video) {
+                if (prefetch_dec.invalid_env) {
+                    imagegen_trace("h3 prefetch: ignoring invalid SD_H3_DISABLE_PREFETCH='%s'",
+                                   prefetch_env ? prefetch_env : "");
+                }
+                if (prefetch_dec.overrode_legacy) {
+                    imagegen_trace("h3 prefetch: legacy disable_prefetch=1 overridden -> enabled "
+                                   "(source=%s; set SD_H3_DISABLE_PREFETCH=1 to disable)",
+                                   prefetch_dec.source);
+                } else {
+                    imagegen_trace("h3 prefetch: disable_prefetch=%d source=%s",
+                                   prefetch_dec.disable_prefetch ? 1 : 0, prefetch_dec.source);
+                }
+            }
+            sp.disable_prefetch = prefetch_dec.disable_prefetch;
 
             if (params->n_threads > 0) {
                 sp.n_threads = params->n_threads;

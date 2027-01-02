@@ -137,7 +137,10 @@ internal data class ImageModelSession(
             weightsOverridePath = ModelStorage.imageWeightsOverridePath(context, model),
             paramsBackend = if (model.isH3Video) "diffusion=disk,te=cpu,vae=disk" else null,
             maxVram = maxVramOverride ?: if (model.isH3Video) "2" else null,
-            disablePrefetch = model.isH3Video,
+            // Streamed segments overlap the next segment's weight staging with
+            // compute inside the capacity-checked HTP budget instead of
+            // blocking wstart.
+            disablePrefetch = false,
             h3Video = model.isH3Video,
             backend = if (model.isH3Video) "diffusion=HTP0,te=cpu,vae=HTP0" else ImageEngine.DEFAULT_BACKEND,
         )

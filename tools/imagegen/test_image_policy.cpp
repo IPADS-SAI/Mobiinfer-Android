@@ -1313,6 +1313,57 @@ static void test_android_image_runtime() {
 }
 #endif
 
+static void test_h3_prefetch_policy() {
+    using namespace imagegen_policy;
+    // Non-H3 models preserve the legacy disable_prefetch switch regardless of env.
+    {
+        const auto d = resolve_h3_prefetch_policy(false, true, "0");
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "legacy_param") == 0);
+        CHECK(!d.overrode_legacy && !d.invalid_env);
+    }
+    {
+        const auto d = resolve_h3_prefetch_policy(false, false, "1");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "legacy_param") == 0);
+        CHECK(!d.overrode_legacy && !d.invalid_env);
+    }
+    // H3 video defaults prefetch ON even when legacy callers pass disable_prefetch=true.
+    {
+        const auto d = resolve_h3_prefetch_policy(true, true, nullptr);
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "h3_default") == 0);
+        CHECK(d.overrode_legacy && !d.invalid_env);
+    }
+    {
+        const auto d = resolve_h3_prefetch_policy(true, false, "");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "h3_default") == 0);
+        CHECK(!d.overrode_legacy && !d.invalid_env);
+    }
+    // Explicit env opt-out values.
+    for (const char * v : {"1", "true", "TRUE", " on ", "Yes"}) {
+        const auto d = resolve_h3_prefetch_policy(true, true, v);
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "env") == 0);
+        CHECK(!d.overrode_legacy && !d.invalid_env);
+    }
+    // Explicit env opt-in values.
+    for (const char * v : {"0", "false", "OFF", " no "}) {
+        const auto d = resolve_h3_prefetch_policy(true, true, v);
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "env") == 0);
+        CHECK(d.overrode_legacy && !d.invalid_env);
+    }
+    // Invalid env value falls back to H3 default (enabled) and flags invalid_env.
+    {
+        const auto d = resolve_h3_prefetch_policy(true, false, "maybe");
+        CHECK(d.disable_prefetch == false);
+        CHECK(std::strcmp(d.source, "h3_default") == 0);
+        CHECK(!d.overrode_legacy && d.invalid_env);
+    }
+}
+
 int main() {
     test_arch_parsing();
     test_size_token_parsing();
@@ -1329,6 +1380,7 @@ int main() {
     test_capability_config_validation_and_version_evolution();
     test_capability_v68_v69_rejection_and_vmem_tiers();
     test_apply_capability_config_transaction_and_overrides();
+    test_h3_prefetch_policy();
     std::printf("test_image_policy: ALL PASS\n");
     return 0;
 }
