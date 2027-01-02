@@ -7544,7 +7544,9 @@ void omni_reset_session_for_reuse(omni_context * ctx_omni) {
     omni_prepare_for_reuse(ctx_omni);
 
     ctx_omni->audio_generation.fetch_add(1);
-    ctx_omni->current_turn_ended = false;
+    // Start like a fresh context: not inside a turn. A stale "mid-turn" state
+    // forces SPEAK at the first binary listen/speak decision of the next call.
+    ctx_omni->current_turn_ended = true;
     ctx_omni->llm_generation_done = false;
     ctx_omni->ended_with_listen = false;
     ctx_omni->slide_last_was_listen = true;

@@ -2547,6 +2547,107 @@ static int test_audition_streaming(ggml_backend_dev_t device, const char * dump_
     return 0;
 }
 
+// A reused duplex call (warm engine, prefix hit or miss) must make the same first
+// listen/speak decision as the first call on a fresh engine. With ls_binary_mode a
+// stale current_turn_ended == false locks step 0 to SPEAK.
+static omni_context * g_reuse_turn_ctx = nullptr;
+static std::atomic<int> g_reuse_turn_ended_at_encode{-1};
+
+static int test_duplex_reuse_first_unit_not_locked() {
+    auto model = make_duplex_hybrid_model();
+    CHECK(model);
+    auto cparams = llama_context_default_params();
+    cparams.n_ctx = 4096;
+    cparams.n_batch = cparams.n_ubatch = 32;
+    cparams.n_threads = cparams.n_threads_batch = 1;
+    cparams.no_perf = false;
+    llama_context_ptr llm(llama_init_from_model(model.get(), cparams));
+    CHECK(llm);
+    common_params config;
+    config.n_ctx = 4096;
+    config.n_batch = 32;
+    config.n_predict = 4;
+    config.cpuparams.n_threads = 1;
+    config.sampling.temp = 0;
+    auto ctx = std::unique_ptr<omni_context, decltype(&omni_free)>(new omni_context, omni_free);
+    ctx->owns_model = false;
+    ctx->params = &config;
+    ctx->ctx_llama = llm.get();
+    ctx->model = model.get();
+    ctx->ctx_sampler = common_sampler_init(model.get(), config.sampling);
+    CHECK(ctx->ctx_sampler);
+    // MiniCPM-o 5.5 duplex as configured by omni_init and nativeDuplexBegin.
+    ctx->duplex_mode = ctx->duplex_slot_protocol = ctx->ls_binary_mode = ctx->async = true;
+    ctx->retain_duplex_prefix = true;
+    ctx->media_type = 1;
+    ctx->audio_assistant_prompt = "<|im_end|>";
+    ctx->special_token_listen = 4;  // fixture token "a"
+    ctx->special_token_speak = 5;   // fixture token "b"
+    ctx->force_listen_count = 0;    // the app passes forceListenCount = 0
+    // p_speak never exceeds 1.0, so step 0 can only choose SPEAK through the mid-turn lock.
+    ctx->ls_speak_threshold = 1.0f;
+    g_reuse_turn_ctx = ctx.get();
+    omni_duplex_set_encoder_hooks(ctx.get(), nullptr,
+        [](const std::string &, int h, std::vector<float> & out) -> bool {
+            g_reuse_turn_ended_at_encode = g_reuse_turn_ctx->current_turn_ended.load();
+            out.assign(static_cast<size_t>(h) * 2, 0.125f);
+            return true;
+        });
+    const auto rows = [&] {
+        llama_synchronize(llm.get());
+        const auto perf = llama_perf_context(llm.get());
+        return perf.n_p_eval + perf.n_eval;
+    };
+    struct call_result { int prefill_rows; int turn_ended_at_first_unit; bool speak; };
+    // One call as the JNI makes it: reset if used, begin, one unit, end.
+    const auto call = [&](const char * sys, int seq, call_result & res) -> int {
+        if (ctx->duplex_session != nullptr || ctx->system_prompt_initialized || ctx->n_past != 0) {
+            omni_reset_session_for_reuse(ctx.get());
+        }
+        ctx->audio_voice_clone_prompt = ctx->omni_voice_clone_prompt = sys;
+        ctx->audio_assistant_prompt = ctx->omni_assistant_prompt = "<|im_end|>";
+        ctx->force_listen_used = 0;
+        ctx->break_event.store(false);
+        ctx->system_prompt_initialized = false;
+        ctx->retain_duplex_prefix = true;
+        const int before = rows();
+        CHECK(omni_duplex_session_begin(ctx.get(), "", ""));
+        res.prefill_rows = rows() - before;
+        g_reuse_turn_ended_at_encode = -1;
+        OmniDuplexFrame frame;
+        frame.aud_fname = "unit.wav";  // served by the encoder hook
+        frame.user_seq = 100 + seq;
+        const int64_t fid = omni_duplex_push_frame(ctx.get(), frame);
+        CHECK(fid > 0);
+        OmniDuplexFrameResult r{};
+        CHECK(omni_duplex_wait_next_frame(ctx.get(), &r, 10000));
+        CHECK(r.frame_id == fid && r.ok);
+        res.turn_ended_at_first_unit = g_reuse_turn_ended_at_encode.load();
+        res.speak = r.is_speak;
+        omni_request_stop(ctx.get());
+        omni_prepare_for_reuse(ctx.get());
+        return 0;
+    };
+    const char * sys_a = "<|im_start|>system\nabc abc abc";
+    const char * sys_b = "<|im_start|>system\nabc cab";
+    call_result fresh{}, hit{}, miss{}, hit2{};
+    CHECK(call(sys_a, 1, fresh) == 0);
+    CHECK(call(sys_a, 2, hit) == 0);   // warm, same prompt: prefix hit
+    CHECK(call(sys_b, 3, miss) == 0);  // warm, changed prompt: prefix miss
+    CHECK(call(sys_b, 4, hit2) == 0);  // warm hit again
+    omni_duplex_set_encoder_hooks(ctx.get(), nullptr, nullptr);
+    g_reuse_turn_ctx = nullptr;
+    CHECK(fresh.prefill_rows > 0 && fresh.turn_ended_at_first_unit == 1 && !fresh.speak);
+    CHECK(hit.prefill_rows == 0 && miss.prefill_rows > 0 && hit2.prefill_rows == 0);
+    for (const call_result * c : { &hit, &miss, &hit2 }) {
+        CHECK(c->turn_ended_at_first_unit == fresh.turn_ended_at_first_unit);
+        CHECK(c->speak == fresh.speak);
+    }
+    std::printf("  [PASS] duplex reuse: first unit not locked to SPEAK (hit and miss)\n");
+    return 0;
+}
+
+
 static int test_canvas_mrope_1d() {
     // 1D mode (n_pos_per_embd == 1)
     {
@@ -3949,6 +4050,8 @@ static int test_duplex_warm_prefix() {
     CHECK(!ctx->duplex_session && !ctx->system_prompt_initialized && ctx->duplex_prefix_key);
     CHECK(ctx->n_past == 0 && ctx->n_keep == 0 && ctx->force_listen_used == 0);
     CHECK(ctx->slide_last_was_listen && !ctx->tts_barge_reset && !ctx->t2w_barge_reset);
+    // A reused call must not start mid-turn: that forces SPEAK at binary step 0.
+    CHECK(ctx->current_turn_ended);
     CHECK(ctx->text_queue.empty() && ctx->live_duplex_spoken_text.empty());
     CHECK(ctx->tts_n_past_accumulated == 0 && !ctx->tts_condition_saved && ctx->tts_condition_embeddings.empty());
     CHECK(llama_memory_seq_pos_max(llama_get_memory(tts.get()), 0) == -1);
@@ -7147,6 +7250,7 @@ int main(int argc, char ** argv) {
     if (test_tool_call_speech_across_ticks() != 0) return 1;
     if (test_tool_call_speech_quoted_close() != 0) return 1;
     if (test_canvas_mrope_1d() != 0) return 1;
+    if (test_duplex_reuse_first_unit_not_locked() != 0) return 1;
     if (test_canvas_mrope_image_single() != 0) return 1;
     if (test_canvas_mrope_image_2x2_sliced() != 0) return 1;
     if (test_binary_listen_speak() != 0) return 1;
