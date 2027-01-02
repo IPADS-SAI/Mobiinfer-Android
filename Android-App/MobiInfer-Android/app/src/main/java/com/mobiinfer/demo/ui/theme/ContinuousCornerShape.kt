@@ -110,7 +110,7 @@ internal fun Shape.toPath(
 
 private const val CORNER_SMOOTHING = 0.6f
 
-private fun smoothCornerPath(
+internal fun smoothCornerPath(
     left: Float,
     top: Float,
     right: Float,
