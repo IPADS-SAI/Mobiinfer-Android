@@ -35,7 +35,7 @@ internal object VideoFrameHistory {
         for ((idx, frame) in frames.withIndex()) {
             val encodedFrame = prefillFrame(idx, frame)
             if (retain) {
-                val prepared = runCatching { prepareFrame(encodedFrame) }.getOrNull()
+                val prepared = runCatchingNonCancellation { prepareFrame(encodedFrame) }.getOrNull()
                 if (prepared != null) {
                     bridgeFrames.add(prepared)
                 } else {
