@@ -108,6 +108,9 @@ jobs:
       - name: Run Hexagon image unmasked FlashAttention AliasSP layout test
         run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-fa-unmasked-layout-test.sh
 
+      - name: Run Hexagon image 64B dcache range & dirty-overlap test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-htp-dcache-test.sh
+
       - name: Run physical core detection test against patched sdcpp
         run: bash tools/imagegen/run-physical-cores-test.sh
 
