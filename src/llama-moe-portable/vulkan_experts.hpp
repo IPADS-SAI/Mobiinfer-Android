@@ -20,7 +20,7 @@ namespace portable_moe {
 class VulkanExperts {
     static constexpr size_t default_staging_mib = 32;
     static constexpr size_t large_staging_mib = 64;
-    static constexpr size_t max_routed = 256;
+    static constexpr size_t max_routed_cap = 256;
     static constexpr size_t q8k_block_bytes = 292;
     static constexpr size_t q80_aligned_block_bytes = 320; // 8 * (float d + 32 int8 + int32 bsum)
 
@@ -53,18 +53,21 @@ class VulkanExperts {
     std::vector<uint32_t> input_;
     std::vector<uint8_t> raw_q8_0_;
     std::vector<float> output_;
-    std::array<int32_t, max_routed> ids_{};
+    std::array<int32_t, max_routed_cap> ids_{};
     std::vector<int64_t> usage_;
     Shape shape_{};
     uint32_t max_dim_ = 0;
     uint32_t max_n_ = 0;
+    uint32_t default_routed_ = 0;
     size_t staging_bytes_ = default_staging_mib << 20;
     std::set<std::tuple<QuantType, QuantType, bool>> checked_;
     std::atomic<VulkanMode> mode_{VulkanMode::disabled};
+    std::atomic<bool> zero_copy_{false};
     std::atomic<size_t> allocated_bytes_{0};
     mutable std::mutex stats_mu_;
     Counters::Vulkan stats_;
     uint64_t retired_submissions_ = 0, retired_waits_ = 0, retired_bytes_ = 0;
+    uint64_t retired_zero_copy_dispatches_ = 0;
 
     static bool map_quant(ggml_type t, QuantType & out) noexcept {
         switch (t) {
@@ -183,6 +186,15 @@ class VulkanExperts {
     }
 
 public:
+    static constexpr size_t max_routed = max_routed_cap;
+
+    VulkanExperts() = default;
+    VulkanExperts(const VulkanExperts &) = delete;
+    VulkanExperts & operator=(const VulkanExperts &) = delete;
+    ~VulkanExperts() {
+        if (alloc_proxy_) alloc_proxy_->set(nullptr);
+    }
+
     // Keep staging buffers inside the original expert memory budget when needed.
     ProviderOptions configure(const ExpertIndex & index, ProviderOptions options) {
         if (options.vulkan == VulkanMode::disabled) return options;
@@ -206,6 +218,7 @@ public:
         }
         staging_bytes_ = smib << 20;
         max_dim_ = max_d;
+        default_routed_ = uint32_t(std::min<size_t>(std::max<size_t>(index.max_experts, 1), 32));
         mode_.store(options.vulkan, std::memory_order_release);
         options.cache_mib -= smib;
         return options;
@@ -214,7 +227,37 @@ public:
     std::shared_ptr<BlockAllocator> allocator_proxy() const noexcept { return alloc_proxy_; }
 
     bool enabled() const noexcept { return mode_.load(std::memory_order_acquire) != VulkanMode::disabled; }
-    bool zero_copy_enabled() const noexcept { return device_ && device_->zero_copy_enabled(); }
+    bool has_device() const noexcept { return device_ != nullptr; }
+    bool zero_copy_enabled() const noexcept { return zero_copy_.load(std::memory_order_acquire); }
+
+    // Eagerly initialize VulkanDot and publish the UMA BDA BlockAllocator to
+    // alloc_proxy_ before Cache allocates any slots (e.g., during multi-token
+    // prefill prior to the first decode fuse_cb, or on re-warm after reclaim()).
+    bool ensure_device(uint32_t routed_hint = 0, uint32_t min_dim = 0) noexcept {
+        if (!enabled()) return false;
+        if (routed_hint > 0 && routed_hint <= max_routed) {
+            default_routed_ = routed_hint;
+        }
+        if (device_) return true;
+        const uint32_t width = std::max(max_dim_, min_dim);
+        const uint32_t routed = (routed_hint > 0 && routed_hint <= max_routed)
+            ? routed_hint
+            : default_routed_;
+        if (width == 0 || routed == 0 || routed > max_routed) return false;
+        try {
+            device_ = std::make_unique<VulkanDot>(
+                Limits{width, width, routed, staging_bytes_}, kAutoSelectGpu);
+            max_dim_ = width;
+            max_n_ = routed;
+            alloc_proxy_->set(device_->block_allocator());
+            zero_copy_.store(device_->zero_copy_enabled(), std::memory_order_release);
+            allocated_bytes_.store(device_->allocated_bytes(), std::memory_order_release);
+            return true;
+        } catch (...) {
+            disable();
+            return false;
+        }
+    }
     void decline() noexcept {
         std::lock_guard<std::mutex> lock(stats_mu_);
         ++stats_.declined;
@@ -236,9 +279,10 @@ public:
     }
 
     // Release all Vulkan staging memory and VkDevice under memory pressure while
-    // preserving mode_ so later inference may lazily re-initialize if memory recovers.
+    // preserving mode_ so later inference may re-initialize if memory recovers.
     size_t reclaim() noexcept {
         alloc_proxy_->set(nullptr);
+        zero_copy_.store(false, std::memory_order_release);
         size_t before = 0;
         if (device_) {
             before = device_->allocated_bytes();
@@ -247,6 +291,7 @@ public:
             retired_submissions_ += u.submissions;
             retired_waits_ += u.waits;
             retired_bytes_ += u.bytes;
+            retired_zero_copy_dispatches_ += u.zero_copy_dispatches;
         }
         device_.reset();
         allocated_bytes_.store(0, std::memory_order_release);
@@ -264,6 +309,7 @@ public:
     void disable() noexcept {
         mode_.store(VulkanMode::disabled, std::memory_order_release);
         alloc_proxy_->set(nullptr);
+        zero_copy_.store(false, std::memory_order_release);
         {
             std::lock_guard<std::mutex> lock(stats_mu_);
             if (device_) {
@@ -271,6 +317,7 @@ public:
                 retired_submissions_ += u.submissions;
                 retired_waits_ += u.waits;
                 retired_bytes_ += u.bytes;
+                retired_zero_copy_dispatches_ += u.zero_copy_dispatches;
             }
             ++stats_.errors;
         }
@@ -278,6 +325,7 @@ public:
         allocated_bytes_.store(0, std::memory_order_release);
         shape_ = {};
         max_n_ = 0;
+        default_routed_ = 0;
         checked_.clear();
         std::vector<Matrix>().swap(matrices_);
         std::vector<uint32_t>().swap(input_);
@@ -310,19 +358,8 @@ public:
             ggml_type_size(GGML_TYPE_Q8_0) != 34) {
             return nullptr;
         }
-        if (!device_) {
-            const uint32_t width = std::max({max_dim_, s.rows, s.columns});
-            try {
-                device_ = std::make_unique<VulkanDot>(
-                    Limits{width, width, s.n, staging_bytes_}, kAutoSelectGpu);
-                max_dim_ = width;
-                max_n_ = s.n;
-                alloc_proxy_->set(device_->block_allocator());
-                allocated_bytes_.store(device_->allocated_bytes(), std::memory_order_release);
-            } catch (...) {
-                disable();
-                return nullptr;
-            }
+        if (!device_ && !ensure_device(s.n, std::max(s.rows, s.columns))) {
+            return nullptr;
         }
         if (s.rows > max_dim_ || s.columns > max_dim_ || s.n > max_n_) return nullptr;
         // Without UMA zero-copy BDA, the wave staging buffer must fit all routed experts.
@@ -394,6 +431,7 @@ public:
             stats_.submissions = retired_submissions_ + u.submissions;
             stats_.waits = retired_waits_ + u.waits;
             stats_.bytes = retired_bytes_ + u.bytes;
+            stats_.zero_copy_dispatches = retired_zero_copy_dispatches_ + u.zero_copy_dispatches;
             ++stats_.fused;
             if (early) {
                 ++stats_.split;

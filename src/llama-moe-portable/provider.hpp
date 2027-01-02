@@ -48,6 +48,7 @@ struct Counters {
     struct Vulkan {
         uint64_t fused = 0, split = 0, early_experts = 0, checks = 0;
         uint64_t declined = 0, errors = 0, submissions = 0, waits = 0, bytes = 0;
+        uint64_t zero_copy_dispatches = 0;
         double max_relative_l2 = 0;
     } gpu;
 };
@@ -63,6 +64,7 @@ public:
 
     size_t bind(const llama_model * model);
     Counters counters() const;
+    bool vulkan_zero_copy_enabled() const noexcept;
 
     // Pressure-reclamation APIs: thread-safe, idempotent, and noexcept.
     size_t    allocated_bytes() const noexcept;

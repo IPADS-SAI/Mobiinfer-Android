@@ -398,6 +398,98 @@ void test_vulkan(const std::string & path, ggml_type up_type, ggml_type down_typ
               << " upload_bytes=" << stats.bytes
               << " median/worst relative L2=" << median << "/" << worst << '\n';
 }
+
+// Regression test: eager VulkanDot + UMA BDA init before prefill warms Cache::slots_
+// prevents CPU-heap slot poisoning on subsequent decode fuse dispatches.
+void test_vulkan_prefill_then_decode_uma(const std::string & path) {
+    constexpr int cols = 512, rows = 256, experts = 4, n = 3;
+    std::mt19937 rng(9876);
+    auto sample = [&] { return (int(rng() % 10001) - 5000) * 0.00002f; };
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+        ggml_init({32u << 20, nullptr, false}), ggml_free);
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_empty(), gguf_free);
+    require(ctx && file, "cannot create prefill-then-decode Vulkan fixture");
+    auto weight = [&](const char * name, int in, int out, ggml_type type) {
+        auto * w = ggml_new_tensor_3d(ctx.get(), type, in, out, experts);
+        ggml_set_name(w, name);
+        std::vector<float> values(size_t(in) * size_t(out) * size_t(experts));
+        std::generate(values.begin(), values.end(), sample);
+        require(ggml_quantize_chunk(type, values.data(), w->data, 0, out * experts, in, nullptr) ==
+                ggml_nbytes(w), "invalid quantized extent");
+        gguf_add_tensor(file.get(), w);
+        return w;
+    };
+    auto * up = weight("blk.0.ffn_up_exps.weight", cols, rows, GGML_TYPE_Q2_K);
+    auto * gate = weight("blk.0.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q2_K);
+    auto * down = weight("blk.0.ffn_down_exps.weight", rows, cols, GGML_TYPE_Q2_K);
+    require(gguf_write_to_file(file.get(), path.c_str(), false), "cannot write prefill-then-decode fixture");
+
+    auto * x = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, cols);
+    auto * ids = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, n);
+    std::generate_n(static_cast<float *>(x->data), cols, sample);
+    static_cast<int32_t *>(ids->data)[0] = 0;
+    static_cast<int32_t *>(ids->data)[1] = 1;
+    static_cast<int32_t *>(ids->data)[2] = 2;
+
+    auto * u = ggml_mul_mat_id(ctx.get(), up, x, ids);
+    auto * g = ggml_mul_mat_id(ctx.get(), gate, x, ids);
+    auto * y = ggml_mul_mat_id(ctx.get(), down, ggml_swiglu_split(ctx.get(), g, u), ids);
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, y);
+    auto plan = ggml_graph_plan(graph, 2, nullptr);
+    std::vector<uint8_t> work(plan.work_size);
+    plan.work_data = work.data();
+    require(ggml_graph_compute(graph, &plan) == GGML_STATUS_SUCCESS, "CPU reference failed");
+    std::vector<float> expected(static_cast<float *>(y->data), static_cast<float *>(y->data) + n * cols);
+
+    const ExpertIndex idx(path.c_str());
+    const auto & layer = idx.layers.front();
+    portable_moe::VulkanExperts gpu;
+    auto opt = gpu.configure(idx, {64, 2, 0, false, portable_moe::VulkanMode::fused});
+    require(gpu.enabled(), "VulkanExperts should enable fused mode");
+    portable_moe::Cache cache(idx, opt, gpu.allocator_proxy());
+    require(gpu.ensure_device(n), "eager VulkanDot initialization failed");
+
+    // Simulate multi-token prefill warming Cache::slots_ BEFORE first decode plan().
+    std::vector<int64_t> prefill_usage{4, 3, 2, 0};
+    cache.prepare(0, {0, 1, 2}, prefill_usage.data(), /*decode=*/false);
+    for (uint32_t e : {0u, 1u, 2u}) {
+        require(cache.get(e) != nullptr, "prefill slot read failed");
+    }
+    require(cache.counters().prefill_admitted == 3, "prefill must warm all 3 repeated experts");
+
+    // Now run first decode hitting the exact prefill-warmed slots.
+    ggml_set_f32(y, -1.f);
+    const auto * usage = gpu.plan(layer, u, g, y);
+    require(usage != nullptr, "decode plan rejected");
+    std::vector<uint32_t> routed;
+    for (int i = 0; i < experts; ++i) if (usage[i]) routed.push_back(i);
+    cache.prepare(0, routed, usage, /*decode=*/true);
+    require(cache.counters().prefill_hits == 3, "decode must reuse prefill-warmed slots");
+    require(gpu.execute(layer, cache, x, y), "decode execute failed");
+
+    double err = 0, ref = 0;
+    const auto * got = static_cast<const float *>(y->data);
+    for (int i = 0; i < n * cols; ++i) {
+        const double d = double(expected[i]) - got[i];
+        err += d * d;
+        ref += double(expected[i]) * expected[i];
+    }
+    const double rel = std::sqrt(err / std::max(ref, 1e-12));
+    require(std::isfinite(rel) && rel < 5e-3, "prefill-then-decode Vulkan parity failed");
+
+    const auto stats = gpu.counters();
+    require(stats.fused == 1 && stats.errors == 0, "expected 1 clean fused dispatch");
+    if (gpu.zero_copy_enabled()) {
+        require(stats.bytes == 0 && stats.zero_copy_dispatches >= 1,
+                "UMA BDA prefill-then-decode must upload 0 bytes");
+    }
+    std::cout << "prefill-then-decode Q2_K+Q2_K [UMA=" << gpu.zero_copy_enabled()
+              << "] prefill_hits=" << cache.counters().prefill_hits
+              << " fused=" << stats.fused << " upload_bytes=" << stats.bytes
+              << " zero_copy_dispatches=" << stats.zero_copy_dispatches
+              << " relL2=" << rel << '\n';
+}
 #endif
 
 struct Fixture {
@@ -443,6 +535,7 @@ int main() {
         test_vulkan(path, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, 1536, 512, false);
         test_vulkan(path, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, 1536, 512, true);
         test_vulkan(path, GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, 1536, 512, true);
+        test_vulkan_prefill_then_decode_uma(path);
 #endif
         std::cout << "PASS decode overlap, split+fused, F32/F16/Q4_0/Q2_K, 8 readers x 32 rounds, "
                      "768 mixed cache plans, 6 invalid files\n";
