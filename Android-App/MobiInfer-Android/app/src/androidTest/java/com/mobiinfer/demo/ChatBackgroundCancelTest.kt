@@ -271,7 +271,9 @@ class ChatBackgroundCancelTest {
             scenario!!.close()
             scenario = null
             waitFor(15_000L, "engine destroyed with finishing activity") {
-                engine.state.value is LlamaState.Uninitialized && !GenerationForegroundService.isActive()
+                destroyCompletions.get() >= 1 &&
+                    engine.state.value is LlamaState.Uninitialized &&
+                    !GenerationForegroundService.isActive()
             }
             assertEquals(1, destroyCompletions.get())
             engine.destroy()
