@@ -299,6 +299,7 @@ void llama_memory_recurrent::clear(bool data) {
 
     std::fill(rs_idx.begin(), rs_idx.end(), 0);
     clear_pending_gdn_commit();
+    ubatch_tx_discard();
     ++clear_gen;
 }
 
@@ -1143,6 +1144,53 @@ bool llama_memory_recurrent::find_slot(const llama_ubatch & ubatch) {
     return n >= n_seqs;
 }
 
+void llama_memory_recurrent::ubatch_tx_begin() {
+    ubatch_tx.active = true;
+    ubatch_tx.cells  = cells;
+    ubatch_tx.rs_idx = rs_idx;
+    ubatch_tx.head   = head;
+    ubatch_tx.used   = used;
+    ubatch_tx.n      = n;
+    ubatch_tx.rs_z   = rs_z;
+    ubatch_tx.pending_gdn_commit        = pending_gdn_commit;
+    ubatch_tx.pending_gdn_total_tokens  = pending_gdn_total_tokens;
+    ubatch_tx.pending_gdn_commit_tokens = pending_gdn_commit_tokens;
+}
+
+bool llama_memory_recurrent::ubatch_tx_rollback(bool data_written, std::vector<llama_seq_id> & lost) {
+    if (!ubatch_tx.active) {
+        return false;
+    }
+    ubatch_tx.active = false;
+
+    // the graph of this ubatch writes only rows [head, head + n) (in every plane)
+    const uint32_t w0 = head;
+    const uint32_t w1 = head + n;
+
+    cells  = std::move(ubatch_tx.cells);
+    rs_idx = std::move(ubatch_tx.rs_idx);
+    head   = ubatch_tx.head;
+    used   = ubatch_tx.used;
+    n      = ubatch_tx.n;
+    rs_z   = ubatch_tx.rs_z;
+    pending_gdn_commit        = ubatch_tx.pending_gdn_commit;
+    pending_gdn_total_tokens  = ubatch_tx.pending_gdn_total_tokens;
+    pending_gdn_commit_tokens = ubatch_tx.pending_gdn_commit_tokens;
+
+    if (data_written) {
+        // States are updated in place, so a pre-ubatch state row inside the written range
+        // may be partially overwritten. Its sequences cannot be restored.
+        for (uint32_t s = 0; s < size; ++s) {
+            const int32_t tail = cells[s].tail;
+            if (tail >= 0 && (uint32_t) tail >= w0 && (uint32_t) tail < w1) {
+                lost.push_back((llama_seq_id) s);
+            }
+        }
+    }
+
+    return true;
+}
+
 bool llama_memory_recurrent::get_can_shift() const {
     // shifting the pos is trivial for recurrent models
     return true;
@@ -1833,6 +1881,7 @@ bool llama_memory_recurrent_context::apply() {
         return true;
     }
 
+    mem->ubatch_tx_begin();
     mem->find_slot(ubatches[i_next]);
 
     return true;

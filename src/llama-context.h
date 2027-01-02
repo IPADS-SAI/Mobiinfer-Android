@@ -819,6 +819,7 @@ private:
     // sets llm_graph_result::t_h_pre_norm
     buffer_view<float> embd_pre_norm = {nullptr, 0};
     bool embd_pre_norm_valid = false; // this decode actually wrote the pre-norm channel
+    bool ubatch_graph_submitted = false; // process_ubatch() reached graph_compute() for the current ubatch
 
     // host buffers for output layer input embeddings, per layer
     // populated when cparams.output_layer_inp[il] is true

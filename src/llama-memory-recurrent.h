@@ -93,6 +93,18 @@ public:
     bool deferred_gdn_commit = false;
     bool a4_gdn_dbg_enabled  = false;
 
+    // Per-ubatch transaction for llama_decode failure semantics.
+    // The batch context's apply() opens it right before find_slot(). The llama_context
+    // discards it once the ubatch succeeds, or rolls it back when the ubatch fails.
+    void ubatch_tx_begin();
+    void ubatch_tx_discard() { ubatch_tx.active = false; }
+    // Restore the metadata (cells, head, used, rs_idx, pending GDN commit) captured by
+    // ubatch_tx_begin(). If the graph may already have written state rows (data_written),
+    // sequences whose pre-ubatch state lived in the rows the ubatch writes can no longer
+    // be restored. They are appended to `lost`, and the caller must remove them entirely.
+    // Returns false if no transaction was open (the failure happened before apply()).
+    bool ubatch_tx_rollback(bool data_written, std::vector<llama_seq_id> & lost);
+
     bool is_deferred_gdn_commit() const { return deferred_gdn_commit; }
     bool has_pending_gdn_commit() const { return deferred_gdn_commit && pending_gdn_commit && pending_gdn_commit_tokens > 0; }
     uint32_t get_pending_gdn_commit_tokens() const { return pending_gdn_commit_tokens; }
@@ -186,6 +198,19 @@ public:
     std::vector<ggml_tensor *> p_l;
 
 private:
+    struct ubatch_tx_state {
+        bool                  active = false;
+        std::vector<mem_cell> cells;
+        std::vector<uint32_t> rs_idx;
+        uint32_t              head = 0;
+        uint32_t              used = 0;
+        uint32_t              n    = 0;
+        int32_t               rs_z = -1;
+        bool                  pending_gdn_commit        = false;
+        uint32_t              pending_gdn_total_tokens  = 0;
+        uint32_t              pending_gdn_commit_tokens = 0;
+    } ubatch_tx;
+
     bool     state_read_rejected_without_mutation_ = false;
     bool     pending_gdn_commit        = false;
     uint32_t pending_gdn_total_tokens  = 0;
