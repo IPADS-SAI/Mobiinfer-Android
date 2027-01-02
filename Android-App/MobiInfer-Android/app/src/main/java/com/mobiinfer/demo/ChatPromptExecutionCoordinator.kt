@@ -54,6 +54,7 @@ internal class ChatPromptExecutionCoordinator(
     private val contextRefreshJobProvider: () -> Job?,
     private val capturePendingRestore: () -> Pair<Boolean, Long>,
     private val onClearPendingRestoreIfGenerationMatches: (Long) -> Boolean,
+    private val onMarkPendingRestore: () -> Unit,
     private val isImageMode: () -> Boolean,
     private val isH3VideoMode: () -> Boolean,
     private val isOmniDuplexMode: () -> Boolean = { false },
@@ -108,6 +109,18 @@ internal class ChatPromptExecutionCoordinator(
 
         internal fun shouldExcludeUserOnError(responseEmpty: Boolean, error: Throwable): Boolean =
             responseEmpty || ServerFirstChatBridge.isContextOverflowError(error)
+
+        internal fun excludeReplyUserFromHistory(
+            messages: MutableList<ChatMessage>,
+            userMessageId: Long?,
+            needsDenseHistoryRestore: () -> Boolean,
+            onMarkPendingRestore: () -> Unit,
+        ) {
+            val index = messages.indexOfFirst { it.id == userMessageId }
+            val user = messages.getOrNull(index) as? ChatMessage.UserMessage ?: return
+            messages[index] = user.copy(excludeFromHistory = true)
+            if (needsDenseHistoryRestore()) onMarkPendingRestore()
+        }
 
         internal data class FollowUpFinalization(
             val status: String?,
@@ -285,9 +298,12 @@ internal class ChatPromptExecutionCoordinator(
     ) {
         if (activeReplyMessageId != id) return
         if (excludeUserFromHistory) {
-            val index = messages.indexOfFirst { it.id == activeReplyUserMessageId }
-            val user = messages.getOrNull(index) as? ChatMessage.UserMessage
-            if (user != null) messages[index] = user.copy(excludeFromHistory = true)
+            excludeReplyUserFromHistory(
+                messages = messages,
+                userMessageId = activeReplyUserMessageId,
+                needsDenseHistoryRestore = { isEngineInitialized() && engineProvider().needsDenseHistoryRestore },
+                onMarkPendingRestore = onMarkPendingRestore,
+            )
         }
         activeReplyMessageId = null
         activeReplyUserMessageId = null

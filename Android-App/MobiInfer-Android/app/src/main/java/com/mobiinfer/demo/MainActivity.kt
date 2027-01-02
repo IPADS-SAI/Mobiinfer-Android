@@ -590,6 +590,7 @@ class MainActivity : AppCompatActivity() {
             onClearPendingRestoreIfGenerationMatches = { gen ->
                 pendingRestoreState.clearIfGenerationMatches(gen)
             },
+            onMarkPendingRestore = { pendingRestoreState.markPending() },
             isImageMode = ::isImageMode,
             isH3VideoMode = ::isH3VideoMode,
             isOmniDuplexMode = { isOmniDuplexMode() },

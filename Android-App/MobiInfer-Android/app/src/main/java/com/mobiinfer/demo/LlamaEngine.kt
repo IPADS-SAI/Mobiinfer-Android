@@ -1761,6 +1761,9 @@ class LlamaEngine private constructor(
     /** True when the currently loaded dense model is hosted on the embedded `MoeRuntime` server. */
     val isDenseUsingEmbeddedServer: Boolean get() = loadedDenseUsingEmbeddedServer
 
+    internal val needsDenseHistoryRestore: Boolean
+        get() = generationCoordinator.needsDenseHistoryRestore
+
     /** True when a native LLM context is resident or actively transitioning (for dual-stack arbitration). */
     internal fun isLoadedForImageArbitration(): Boolean {
         val state = _state.value
