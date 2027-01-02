@@ -1,5 +1,6 @@
 package com.mobiinfer.demo
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -9,8 +10,11 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -63,30 +67,45 @@ class ModelDownloadService : Service() {
     private val downloads = linkedMapOf<String, Download>()
     private var wakeLock: PowerManager.WakeLock? = null
     private var foregroundId: Int? = null
-    private var lastStartId = 0
-    private var closing = false
+    private val lifetime = DownloadServiceLifetime(
+        budget,
+        removeForeground = ::removeForeground,
+        stopSelf = { stopSelf(it) },
+        cleanup = ::abandonDownloads,
+    )
+    private val deadline = Runnable { lifetime.onTimeout(lifetime.lastStartId) }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onCreate() {
-        super.onCreate()
-        ensureNotificationChannel(this)
-    }
-
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        lastStartId = startId
+        lifetime.lastStartId = startId
         val action = intent?.action
         val modelId = intent?.getStringExtra(EXTRA_MODEL_ID)
+        val ticket = intent?.getIntExtra(EXTRA_TICKET, -1) ?: -1
+        val staleStart = action == ACTION_START && !budget.accepts(ticket)
+        val blockedDiscard = action == ACTION_DISCARD && budget.blocked && modelId !in downloads
+        if (lifetime.closing || staleStart || blockedDiscard) {
+            if (lifetime.closing || downloads.isEmpty()) stopSelfResult(startId)
+            if (action == ACTION_START && modelId != null && modelId !in downloads) {
+                // A fresh user command can reach the old instance between stopSelf and
+                // onDestroy. Keep its reservation, but never reuse the retiring scope.
+                val deferred = lifetime.deferStart(ticket, intent.getIntExtra(EXTRA_FORWARDED, 0) != 0) {
+                    if (budget.accepts(ticket)) {
+                        dispatch(applicationContext, modelId, intent, forwarded = true)
+                    } else {
+                        reportStartFailure(applicationContext, modelId, R.string.model_download_time_limit)
+                    }
+                }
+                if (!deferred) {
+                    val reason = if (staleStart) R.string.model_download_time_limit else R.string.update_download_failed
+                    reportStartFailure(this, modelId, reason)
+                }
+            }
+            return START_NOT_STICKY
+        }
         val backend = intent?.getStringExtra(EXTRA_BACKEND)?.let { name ->
             RuntimeBackend.entries.firstOrNull { it.name == name }
         } ?: LlamaEngine.getActiveBackend()
-        if (closing) {
-            if (action == ACTION_START && modelId != null && modelId !in downloads) {
-                ModelDownloadController.markFailed(modelId, getString(R.string.update_download_failed))
-            }
-            stopSelfResult(startId)
-            return START_NOT_STICKY
-        }
         if (action == ACTION_PAUSE || action == ACTION_CANCEL || action == ACTION_DISCARD) {
             val download = modelId?.let(downloads::get)
             val notificationId = intent?.getIntExtra(EXTRA_NOTIFICATION_ID, 0) ?: 0
@@ -99,39 +118,47 @@ class ModelDownloadService : Service() {
                     val paused = Download(modelId, backend, nextNotificationId.getAndIncrement())
                     paused.stopRequested = StopMode.DISCARD
                     paused.progress = paused.progress.copy(message = message)
-                    startForegroundDownload(paused)
+                    if (!startForegroundDownload(paused)) return START_NOT_STICKY
                     paused.job = scope.launch { finishDownload(paused, discardDownload(paused)) }
                 }
             }
             if (downloads.isEmpty()) stopSelfResult(startId)
             return START_NOT_STICKY
         }
-        if (modelId == null) {
+        if (action != ACTION_START || modelId == null) {
             if (downloads.isEmpty()) stopSelfResult(startId)
             return START_NOT_STICKY
         }
         if (downloads.containsKey(modelId)) return START_NOT_STICKY
 
         val download = Download(modelId, backend, nextNotificationId.getAndIncrement())
+        if (!startForegroundDownload(download)) return START_NOT_STICKY
         LlamaEngine.resumeRequested(modelId)
         ModelDownloadController.markStarted(modelId)
-        startForegroundDownload(download)
         download.job = scope.launch { runDownload(download) }
         return START_NOT_STICKY
     }
 
-    private fun startForegroundDownload(download: Download) {
-        downloads[download.modelId] = download
+    private fun startForegroundDownload(download: Download): Boolean {
         val first = foregroundId == null
+        if (first && !promoteToForeground(download)) {
+            // No worker, wake lock or notification owner was published.
+            val reason = if (budget.blocked) R.string.model_download_time_limit else R.string.update_download_failed
+            reportStartFailure(this, download.modelId, reason)
+            return false
+        }
+        downloads[download.modelId] = download
         download.notifications.start(download.notificationId) {
             if (first) notificationManager()?.cancel(RESULT_NOTIFICATION_ID)
         }
-        if (first) {
-            promoteToForeground(download)
-        } else {
-            postProgress(download)
+        if (!first) postProgress(download)
+        try {
+            acquireWakeLock()
+        } catch (e: RuntimeException) {
+            releaseWakeLock()
+            Log.w(TAG, "Continuing download without a wake lock", e)
         }
-        acquireWakeLock()
+        return true
     }
 
     private suspend fun runDownload(download: Download) {
@@ -152,7 +179,9 @@ class ModelDownloadService : Service() {
                         }
                     }) { progress ->
                         scope.launch {
-                            if (downloads[modelId] !== download || download.stopRequested != null || download.installing) {
+                            if (lifetime.closing || downloads[modelId] !== download ||
+                                download.stopRequested != null || download.installing
+                            ) {
                                 return@launch
                             }
                             download.progress = progress
@@ -200,10 +229,8 @@ class ModelDownloadService : Service() {
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
+        lifetime.onTimeout(startId)
         Log.w(TAG, "Download service timed out (startId=$startId, type=$fgsType)")
-        // Android requires the foreground service to stop within its grace period.
-        abandonDownloads()
-        stopSelf()
     }
 
     private fun requestStop(download: Download, stop: StopMode) {
@@ -223,7 +250,7 @@ class ModelDownloadService : Service() {
     private fun markFinalizing(download: Download, message: String) {
         download.progress = download.progress.copy(message = message)
         ModelDownloadController.markFinalizing(download.modelId, message)
-        if (!closing) postProgress(download)
+        if (!lifetime.closing) postProgress(download)
     }
 
     private fun markPaused(download: Download) {
@@ -255,39 +282,55 @@ class ModelDownloadService : Service() {
 
     private fun finishDownload(download: Download, result: String?) {
         downloads.remove(download.modelId)
-        if (closing) return
+        if (lifetime.closing) return
         if (foregroundId == download.notificationId) {
             val next = downloads.values.firstOrNull()
             if (next == null) {
-                foregroundId = null
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            } else {
-                promoteToForeground(next)
+                removeForeground()
+                budget.stopped(deadline)
+            } else if (!promoteToForeground(next)) {
+                // Don't overwrite the pause notice from the failed handoff.
+                removeNotification(download, if (budget.blocked) null else result)
+                return
             }
         }
         removeNotification(download, result)
         if (downloads.isEmpty()) {
             releaseWakeLock()
-            stopSelfResult(lastStartId)
+            stopSelfResult(lifetime.lastStartId)
+        }
+    }
+
+    private fun removeForeground() {
+        foregroundId = null
+        try {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Could not remove download foreground notification", e)
         }
     }
 
     private fun abandonDownloads() {
-        if (closing) return
-        closing = true
-        downloads.values.toList().forEach { download ->
-            if (download.stopRequested == null) requestStop(download, StopMode.KEEP)
-            removeNotification(download, null)
+        budget.stopped(deadline)
+        var notifyPause = budget.blocked
+        try {
+            downloads.values.toList().forEach { download ->
+                val interrupt = download.stopRequested == null && !download.installing && !download.cleaning
+                if (interrupt) requestStop(download, StopMode.KEEP)
+                val result = if (notifyPause && interrupt) {
+                    notifyPause = false
+                    getString(R.string.model_download_time_limit)
+                } else null
+                removeNotification(download, result)
+            }
+        } finally {
+            releaseWakeLock()
         }
-        if (foregroundId != null) {
-            foregroundId = null
-            stopForeground(STOP_FOREGROUND_REMOVE)
-        }
-        releaseWakeLock()
     }
 
     override fun onDestroy() {
-        abandonDownloads()
+        if (foregroundId != null) removeForeground()
+        lifetime.onDestroy()
         scope.coroutineContext[Job]?.cancel()
         super.onDestroy()
     }
@@ -303,15 +346,28 @@ class ModelDownloadService : Service() {
         )
     }
 
-    private fun promoteToForeground(download: Download) {
+    private fun promoteToForeground(download: Download): Boolean {
         val id = download.notificationId
-        val notification = notificationFor(download)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-        } else {
-            startForeground(id, notification)
+        try {
+            ensureNotificationChannel(this)
+            val notification = notificationFor(download)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(id, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+            } else {
+                startForeground(id, notification)
+            }
+        } catch (e: RuntimeException) {
+            recordStartDenial(e)
+            lifetime.stop(lifetime.lastStartId)
+            Log.e(TAG, "Could not promote model download", e)
+            return false
+        }
+        if (foregroundId == null && Build.VERSION.SDK_INT >= 35 && !budget.started(deadline)) {
+            lifetime.onTimeout(lifetime.lastStartId)
+            return false
         }
         foregroundId = id
+        return true
     }
 
     private fun postProgress(download: Download) {
@@ -437,6 +493,21 @@ class ModelDownloadService : Service() {
         internal const val EXTRA_NOTIFICATION_ID = "download_notification_id"
         internal const val EXTRA_STOP_MODEL_ID = "stop_model_id"
         private const val EXTRA_BACKEND = "backend"
+        private const val EXTRA_TICKET = "download_ticket"
+        private const val EXTRA_FORWARDED = "download_forwarded"
+        private val handler by lazy { Handler(Looper.getMainLooper()) }
+        internal val budget = DownloadForegroundBudget(
+            now = SystemClock::elapsedRealtime,
+            schedule = { task, delay -> handler.postDelayed(task, delay) },
+            cancel = { handler.removeCallbacks(it) },
+        )
+
+        private fun recordStartDenial(error: RuntimeException) {
+            if (Build.VERSION.SDK_INT >= 35 && error is ForegroundServiceStartNotAllowedException) {
+                budget.exhaust()
+            }
+        }
+
         // Unique across service recreation. Keep progress IDs separate from
         // the reusable, dismissible completion/failure notification.
         private val nextNotificationId = AtomicInteger(kotlin.random.Random.nextInt(0x2000_0000, 0x4000_0000))
@@ -457,22 +528,61 @@ class ModelDownloadService : Service() {
         private const val ACTION_DISCARD = "com.mobiinfer.demo.action.DOWNLOAD_DISCARD"
         const val EXTRA_MODEL_ID = "model_id"
 
-        fun start(context: Context, modelId: String, backend: RuntimeBackend = LlamaEngine.getActiveBackend()) {
-            if (ModelInfo.findModelFor(modelId, backend)?.isLocal == true) return
-            if (!ModelDownloadController.reserveStart(modelId, context.getString(R.string.toast_please_wait_model))) return
-            val intent = Intent(context, ModelDownloadService::class.java).apply {
-                action = ACTION_START
-                putExtra(EXTRA_MODEL_ID, modelId)
-                putExtra(EXTRA_BACKEND, backend.name)
+        // All callers run on the main thread, as do service and process lifecycle callbacks.
+        fun start(
+            context: Context,
+            modelId: String,
+            backend: RuntimeBackend = LlamaEngine.getActiveBackend(),
+        ): Boolean {
+            if (ModelInfo.findModelFor(modelId, backend)?.isLocal == true) return false
+            if (budget.blocked) {
+                Toast.makeText(context, R.string.model_download_time_limit, Toast.LENGTH_LONG).show()
+                return false
             }
-            try {
-                ensureNotificationChannel(context)
-                ContextCompat.startForegroundService(context, intent)
+            if (ModelDownloadController.isRunning(modelId)) return true
+            return budget.submit { ticket ->
+                val intent = Intent(context, ModelDownloadService::class.java).apply {
+                    action = ACTION_START
+                    putExtra(EXTRA_MODEL_ID, modelId)
+                    putExtra(EXTRA_BACKEND, backend.name)
+                    putExtra(EXTRA_TICKET, ticket)
+                }
+                dispatch(context, modelId, intent)
+            }
+        }
+
+        // These commands originate in the UI. A regular service start lets us
+        // validate the ticket before promotion. A foreground-service start
+        // would require promotion even for a stale or closing command.
+        private fun dispatch(context: Context, modelId: String, intent: Intent, forwarded: Boolean = false): Boolean {
+            fun submit() {
+                checkNotNull(context.startService(intent)) { "Model download service unavailable" }
+            }
+            return try {
+                if (forwarded) {
+                    // The original submission still owns the reservation.
+                    intent.putExtra(EXTRA_FORWARDED, 1)
+                    submit()
+                    true
+                } else {
+                    val accepted = ModelDownloadController.reserveStart(modelId, ::submit)
+                    if (!accepted) Toast.makeText(context, R.string.toast_please_wait_model, Toast.LENGTH_SHORT).show()
+                    accepted
+                }
             } catch (e: RuntimeException) {
+                recordStartDenial(e)
                 Log.e(TAG, "Could not start model download: $modelId", e)
-                val message = e.localizedMessage ?: context.getString(R.string.update_download_failed)
-                ModelDownloadController.markFailed(modelId, message, AppError.DownloadFailed(message))
+                val reason = if (budget.blocked) R.string.model_download_time_limit else R.string.update_download_failed
+                reportStartFailure(context, modelId, reason)
+                false
             }
+        }
+
+        private fun reportStartFailure(context: Context, modelId: String, reason: Int) {
+            // A StateFlow can conflate repeated failures or run after the click
+            // handler returns. Report this attempt directly, even for a resume.
+            ModelDownloadController.rejectStart(modelId, context.getString(reason))
+            Toast.makeText(context, reason, Toast.LENGTH_LONG).show()
         }
 
         fun pause(context: Context, modelId: String, expectedNotificationId: Int = 0) {
@@ -493,6 +603,10 @@ class ModelDownloadService : Service() {
             expectedNotificationId: Int,
             backend: RuntimeBackend? = null,
         ): Boolean {
+            if (command == ACTION_DISCARD && budget.blocked && !ModelDownloadController.isRunning(modelId)) {
+                Toast.makeText(context, R.string.model_download_time_limit, Toast.LENGTH_LONG).show()
+                return false
+            }
             val intent = Intent(context, ModelDownloadService::class.java).apply {
                 action = command
                 putExtra(EXTRA_MODEL_ID, modelId)
@@ -500,7 +614,7 @@ class ModelDownloadService : Service() {
                 backend?.let { putExtra(EXTRA_BACKEND, it.name) }
             }
             return try {
-                context.startService(intent)
+                checkNotNull(context.startService(intent)) { "Model download service unavailable" }
                 true
             } catch (e: RuntimeException) {
                 Log.e(TAG, "Could not send download stop command for $modelId", e)
@@ -546,14 +660,21 @@ object ModelDownloadController {
             val message: String,
             val fraction: Float,
             val canStop: Boolean = true,
+            // Only retained until the service successfully promotes the transfer.
+            val resumePoint: LlamaEngine.Companion.DownloadProgress? = null,
         ) : Status()
-        data class Paused(val modelId: String, val progress: LlamaEngine.Companion.DownloadProgress) : Status()
+        data class Paused(
+            val modelId: String,
+            val progress: LlamaEngine.Companion.DownloadProgress,
+            val resumeRejected: Boolean = false,
+        ) : Status()
         data class Completed(val modelId: String) : Status()
         data class Cancelled(val modelId: String, val discardedFiles: Boolean = true) : Status()
         data class Failed(
             val modelId: String,
             val message: String,
             val error: AppError? = null,
+            val alreadyReported: Boolean = false,
         ) : Status()
 
     }
@@ -561,6 +682,7 @@ object ModelDownloadController {
     private val _statuses = MutableStateFlow<Map<String, Status>>(emptyMap())
     val statuses: StateFlow<Map<String, Status>> = _statuses.asStateFlow()
     private val deleting = hashSetOf<String>()
+    private val submitting = hashSetOf<String>()
 
     val isRunning: Boolean
         get() = _statuses.value.values.any { it is Status.Running }
@@ -570,25 +692,34 @@ object ModelDownloadController {
     fun isRunning(modelId: String): Boolean = statusFor(modelId) is Status.Running
 
     @Synchronized
-    internal fun isChangingModelFiles(modelId: String): Boolean = isRunning(modelId) || modelId in deleting
+    internal fun isChangingModelFiles(modelId: String): Boolean =
+        isRunning(modelId) || modelId in deleting || modelId in submitting
 
-    @Synchronized
-    internal fun reserveStart(modelId: String, blockedMessage: String? = null): Boolean {
-        if (modelId in deleting) {
-            if (blockedMessage != null) markFailed(modelId, blockedMessage)
-            return false
+    internal fun reserveStart(
+        modelId: String,
+        submit: () -> Unit = {},
+    ): Boolean {
+        synchronized(this) {
+            if (modelId in deleting || isRunning(modelId) || !submitting.add(modelId)) return false
         }
-        if (isRunning(modelId)) return false
-        markStarted(modelId)
-        return true
+        // Keep the file reservation across Binder IPC without holding the
+        // controller monitor or publishing Running before dispatch succeeds.
+        try {
+            submit()
+            val resume = (statusFor(modelId) as? Status.Paused)?.progress
+            setStatus(modelId, Status.Running(modelId, "", 0f, resumePoint = resume))
+            return true
+        } finally {
+            synchronized(this) { submitting.remove(modelId) }
+        }
     }
 
     @Synchronized
-    internal fun reserveDelete(modelId: String): Boolean = !isRunning(modelId) && deleting.add(modelId)
+    internal fun reserveDelete(modelId: String): Boolean = !isChangingModelFiles(modelId) && deleting.add(modelId)
 
     @Synchronized
     internal fun reserveDiscard(modelId: String, message: String): Boolean {
-        if (modelId in deleting || isRunning(modelId)) return false
+        if (isChangingModelFiles(modelId)) return false
         setStatus(modelId, Status.Running(modelId, message, 0f, canStop = false))
         return true
     }
@@ -596,6 +727,17 @@ object ModelDownloadController {
     @Synchronized
     internal fun releaseDelete(modelId: String) {
         deleting.remove(modelId)
+    }
+
+    internal fun rejectStart(modelId: String, message: String) {
+        val current = statusFor(modelId)
+        if (current is Status.Paused) return
+        val resume = (current as? Status.Running)?.resumePoint
+        if (resume != null) {
+            setStatus(modelId, Status.Paused(modelId, resume, resumeRejected = true))
+        } else {
+            setStatus(modelId, Status.Failed(modelId, message, alreadyReported = true))
+        }
     }
 
     internal fun markStarted(modelId: String) {

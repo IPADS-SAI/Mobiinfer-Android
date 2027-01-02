@@ -7,6 +7,7 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -23,6 +24,66 @@ class ModelDownloadControllerTest {
             }
             ModelDownloadController.clearTerminal(id)
         }
+    }
+
+    @Test
+    fun rejectedServiceSubmissionDoesNotPublishRunningOrConsumeTheResumePoint() {
+        val id = modelId()
+        val other = modelId()
+        val resume = LlamaEngine.Companion.DownloadProgress("partial", 11L, 25L)
+        ModelDownloadController.markPaused(id, resume)
+        val calls = mutableListOf<String>()
+        assertTrue(ModelDownloadController.reserveStart(other) { calls.add(other) })
+        assertThrows(SecurityException::class.java) {
+            ModelDownloadController.reserveStart(id) {
+                calls.add(id)
+                assertFalse(ModelDownloadController.isRunning(id))
+                assertTrue(ModelDownloadController.isChangingModelFiles(id))
+                assertFalse(ModelDownloadController.reserveDelete(id))
+                assertFalse(ModelDownloadController.reserveDiscard(id, "discard"))
+                assertFalse(ModelDownloadController.reserveStart(id))
+                throw SecurityException("service denied")
+            }
+        }
+        ModelDownloadController.rejectStart(id, "service denied")
+        assertEquals(ModelDownloadController.Status.Paused(id, resume), ModelDownloadController.statusFor(id))
+        assertTrue(ModelDownloadController.isRunning(other))
+        assertTrue(ModelDownloadController.reserveStart(id) { calls.add(id) })
+        assertFalse(ModelDownloadController.reserveStart(id) { calls.add("duplicate") })
+        assertEquals(listOf(other, id, id), calls)
+    }
+
+    @Test
+    fun failedPromotionRestoresOnlyThePendingResumeAndReleasesItsReservation() {
+        val id = modelId()
+        val resume = LlamaEngine.Companion.DownloadProgress("partial", 11L, 25L)
+        ModelDownloadController.markPaused(id, resume)
+        assertTrue(ModelDownloadController.reserveStart(id))
+        assertFalse(ModelDownloadController.reserveDelete(id))
+        ModelDownloadController.rejectStart(id, "promotion denied")
+        assertEquals(
+            ModelDownloadController.Status.Paused(id, resume, resumeRejected = true),
+            ModelDownloadController.statusFor(id),
+        )
+        assertFalse(ModelDownloadController.isChangingModelFiles(id))
+        assertTrue(ModelDownloadController.reserveStart(id))
+        ModelDownloadController.markStarted(id)
+        assertEquals(ModelDownloadController.Status.Running(id, "", 0f), ModelDownloadController.statusFor(id))
+        ModelDownloadController.markFailed(id, "network")
+        assertEquals(ModelDownloadController.Status.Failed(id, "network"), ModelDownloadController.statusFor(id))
+    }
+
+    @Test
+    fun startupFailuresAreReportedDirectlyAndAllowRetry() {
+        val id = modelId()
+        repeat(2) {
+            ModelDownloadController.rejectStart(id, "service unavailable")
+            assertEquals(
+                ModelDownloadController.Status.Failed(id, "service unavailable", alreadyReported = true),
+                ModelDownloadController.statusFor(id),
+            )
+        }
+        assertTrue(ModelDownloadController.reserveStart(id))
     }
 
     @Test

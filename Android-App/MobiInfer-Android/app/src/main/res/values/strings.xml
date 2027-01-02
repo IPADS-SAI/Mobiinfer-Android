@@ -266,6 +266,7 @@
     <string name="model_download_discarding">Deleting files from this download…</string>
     <string name="model_download_installing">Installing model files…</string>
     <string name="model_download_stopping">Stopping download…</string>
+    <string name="model_download_time_limit">Background download limit reached. Reopen the app to resume.</string>
     <string name="model_download_discard_failed">Could not delete all files from this download</string>
     <string name="model_download_discarded">Files from this download deleted</string>
     <string name="model_delete_residual_files">Some model files could not be deleted</string>
