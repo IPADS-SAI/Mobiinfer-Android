@@ -337,6 +337,7 @@ int DenseSession::load_mmproj(const std::string & mmproj_path, int image_max_sli
          architecture, tight_vmem ? 1 : 0, hyperos_cap ? 1 : 0,
          runtime_backend_code(active_backend), mparams.use_gpu ? 1 : 0);
     mparams.print_timings = false;
+    mparams.media_marker = media_marker_ = dense_media_marker();
 
     image_max_slice_nums_        = (image_max_slice_nums > 0)
         ? image_max_slice_nums
@@ -593,6 +594,7 @@ int DenseSession::prepare() {
                 mparams.use_gpu = false;
                 cpu_mtmd_guard.unset("MTMD_BACKEND_DEVICE");
                 mparams.print_timings = false;
+                mparams.media_marker = media_marker_ = dense_media_marker();
                 mparams.image_max_slice_nums = image_max_slice_nums_;
                 mparams.n_threads = kNumThreads;
                 if (image_max_tokens_ > 0) mparams.image_max_tokens = image_max_tokens_;

@@ -187,6 +187,8 @@ private:
     llama_model              * model_                = nullptr;
     llama_context            * context_              = nullptr;
     mtmd_context             * ctx_vision_           = nullptr;
+    // The marker ctx_vision_ was created with; image prompts must insert the same one.
+    const char               * media_marker_         = mtmd_default_marker();
     common_sampler           * sampler_              = nullptr;
     llama_batch                batch_                = {};
     common_chat_templates_ptr  chat_templates_;
