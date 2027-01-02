@@ -260,6 +260,14 @@ static bool isReadableRegularFile(const std::string & path) {
     return ::stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
 }
 
+static bool isWritableDirectory(const std::string & path) {
+    if (path.empty() || ::access(path.c_str(), W_OK | X_OK) != 0) {
+        return false;
+    }
+    struct stat st {};
+    return ::stat(path.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+
 static std::string discoverOmniDraftGguf(
         const std::string & llm_path, const std::string & model_dir, bool isolate_search) {
     std::vector<std::string> search_dirs;
@@ -753,6 +761,40 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     !set_moe_env("LLAMA_MOE_PREFILL_WARM_ROWS", "64")) {
                     return 0L;
                 }
+                // Align standalone Omni with chat MoeRuntime: synchronously pre-fill empty
+                // decode window slots at load (static -> persisted hot-expert history ->
+                // sequential, PIN=0 evictable) and persist per-layer hot-expert history.
+                if (!mobiinfer::android_env_is_set("LLAMA_MOE_PREWARM_PIN") &&
+                    !set_moe_env("LLAMA_MOE_PREWARM_PIN", "0")) {
+                    return 0L;
+                }
+                mobiinfer::android_apply_prop_override(
+                    handle->env_guard, mobiinfer::prop_keys::kPrewarmPin, "LLAMA_MOE_PREWARM_PIN");
+                if (!mobiinfer::android_env_is_set("LLAMA_MOE_PREWARM_FILL_EMPTY") &&
+                    !set_moe_env("LLAMA_MOE_PREWARM_FILL_EMPTY", "1")) {
+                    return 0L;
+                }
+                mobiinfer::android_apply_prop_override(
+                    handle->env_guard, mobiinfer::prop_keys::kPrewarmFillEmpty, "LLAMA_MOE_PREWARM_FILL_EMPTY");
+                if (!mobiinfer::android_env_is_set("LLAMA_MOE_HOT_CACHE_PATH")) {
+                    const std::string hot_cache_path = omni_resolve_hot_cache_path(
+                        llm_path, model_dir, cache_dir, isWritableDirectory);
+                    if (!hot_cache_path.empty() && !set_moe_env("LLAMA_MOE_HOT_CACHE_PATH", hot_cache_path)) {
+                        return 0L;
+                    }
+                }
+                mobiinfer::android_apply_prop_override(
+                    handle->env_guard, mobiinfer::prop_keys::kHotCachePath, "LLAMA_MOE_HOT_CACHE_PATH");
+                const std::string eff_hc = mobiinfer::android_env_get_string("LLAMA_MOE_HOT_CACHE_PATH");
+                const bool hc_enabled = !eff_hc.empty() &&
+                    eff_hc != "0" &&
+                    strcasecmp(eff_hc.c_str(), "false") != 0 &&
+                    strcasecmp(eff_hc.c_str(), "off") != 0 &&
+                    strcasecmp(eff_hc.c_str(), "no") != 0 &&
+                    strcasecmp(eff_hc.c_str(), "none") != 0;
+                LOG_I("nativeInit: MoE prewarm fill_empty=%s hot_cache=%s",
+                      mobiinfer::android_env_get_string("LLAMA_MOE_PREWARM_FILL_EMPTY").c_str(),
+                      hc_enabled ? "on" : "off");
 
                 // The monolithic rpcmem fallback is unsafe on SM8975. Check the
                 // platform independently of the DMA64 probe, which can be disabled.
@@ -826,10 +868,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                     draft_max = profile.draft_max;
                     enable_dspark = draft_max > 0;
                     handle->env_guard.unset("LLAMA_MOE_CHUNK_BUDGET_CHUNKS");
-                    const char * default_layer_windows = omni_fixed_window_layer_windows(
+                    const std::string default_layer_windows = omni_fixed_window_layer_windows(
                         profile.window, draft_max, probe.n_active_layers, probe.n_expert, probe.n_expert_used);
                     const bool apply_layer_windows =
-                        default_layer_windows != nullptr &&
+                        !default_layer_windows.empty() &&
                         !mobiinfer::android_env_is_set("LLAMA_MOE_LAYER_WINDOWS");
                     if (!set_moe_env("LLAMA_MOE_CHUNK_PAGING", "0") ||
                         !set_moe_env("LLAMA_MOE_DECODE_WINDOW", std::to_string(profile.window)) ||

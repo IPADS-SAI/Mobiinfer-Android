@@ -6510,12 +6510,13 @@ static int test_fixed_window_moe_profile() {
     // Invalid/zero expert_slot_mib stays conservative W=16, K=0.
     CHECK(omni_fixed_window_moe_profile(17600, reserve_iq3_8k, draft_1g, 0, phone_24gb, true).window == 16);
 
-    // Zero-extra-RAM non-uniform per-layer decode window profiles for 40-layer W=48 fixed-window LES.
-    auto check_layer_windows = [](const char * spec, int base_w, int draft_k) {
-        CHECK(spec != nullptr && *spec != '\0');
+    // Zero-extra-RAM non-uniform per-layer decode window profiles for 40-layer fixed-window LES
+    // across W=32/48/56/64/80/96/120/160 and arbitrary valid window budgets.
+    auto check_layer_windows = [](const std::string & spec, int base_w, int draft_k) {
+        CHECK(!spec.empty());
         std::vector<int> widths(40, base_w);
         std::vector<bool> seen(40, false);
-        const char * p = spec;
+        const char * p = spec.c_str();
         while (*p) {
             char * end = nullptr;
             const long layer = std::strtol(p, &end, 10);
@@ -6535,25 +6536,68 @@ static int test_fixed_window_moe_profile() {
             CHECK(widths[(size_t) i] <= 248);
         }
         CHECK(total == 40 * base_w);
-        CHECK(min_w >= std::max(16, (draft_k + 1) * 8));
+        CHECK(min_w >= std::max(24, (draft_k + 1) * 8));
+        CHECK(min_w >= base_w - 16);
         for (int i = 0; i < 4; ++i) {
             CHECK(widths[(size_t) i] > base_w);
         }
         return 0;
     };
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(32, 0, 40, 256, 8), 32, 0) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(32, 2, 40, 256, 8), 32, 2) == 0);
     CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 0, 40, 256, 8), 48, 0) == 0);
     CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 2, 40, 256, 8), 48, 2) == 0);
     CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 3, 40, 256, 8), 48, 3) == 0);
     CHECK(check_layer_windows(omni_fixed_window_layer_windows(48, 4, 40, 256, 8), 48, 4) == 0);
-    // Out-of-scope windows, draft depths, or model geometries stay uniform (nullptr).
-    CHECK(omni_fixed_window_layer_windows(16, 0, 40, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(32, 0, 40, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(64, 2, 40, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(48, 5, 40, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(48, -1, 40, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(48, 2, 28, 256, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 128, 8) == nullptr);
-    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 256, 4) == nullptr);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(56, 4, 40, 256, 8), 56, 4) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(64, 2, 40, 256, 8), 64, 2) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(64, 4, 40, 256, 8), 64, 4) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(80, 4, 40, 256, 8), 80, 4) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(120, 4, 40, 256, 8), 120, 4) == 0);
+    CHECK(check_layer_windows(omni_fixed_window_layer_windows(35, 0, 40, 256, 8), 35, 0) == 0);
+    // Out-of-scope windows, insufficient slack (W <= 24 avoids the 16-slot cliff),
+    // draft depths, or model geometries stay uniform ("").
+    CHECK(omni_fixed_window_layer_windows(0, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(1, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(16, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(24, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(32, 3, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, 5, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(248, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(256, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(INT_MAX, 0, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, -1, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, INT_MAX, 40, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, 2, 28, 256, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 128, 8).empty());
+    CHECK(omni_fixed_window_layer_windows(48, 2, 40, 256, 4).empty());
+
+    // Hot-expert history path resolution matches MoeRuntime in writable model dirs
+    // and falls back cleanly to model_dir / cache_dir when llm_path is read-only.
+    {
+        auto only_dir = [](const std::string & allow) {
+            return [allow](const std::string & dir) { return dir == allow; };
+        };
+        CHECK(omni_resolve_hot_cache_path(
+                  "/data/models/minicpm-o55-les-hexagon.gguf", "/data/omni", "/data/cache",
+                  only_dir("/data/models")) ==
+              "/data/models/minicpm-o55-les-hexagon.moe_hot_experts.v1.prewarm");
+        CHECK(omni_resolve_hot_cache_path(
+                  "/ro/models/minicpm-o55-les-hexagon.gguf", "/data/omni/", "/data/cache/",
+                  only_dir("/data/omni")) ==
+              "/data/omni/minicpm-o55-les-hexagon.moe_hot_experts.v1.prewarm");
+        const std::string c1 = omni_resolve_hot_cache_path(
+            "/ro/v1/minicpm-o55-les-hexagon.gguf", "/ro/omni", "/data/cache/",
+            only_dir("/data/cache"));
+        const std::string c2 = omni_resolve_hot_cache_path(
+            "/ro/v2/minicpm-o55-les-hexagon.gguf", "/ro/omni", "/data/cache/",
+            only_dir("/data/cache"));
+        CHECK(!c1.empty() && !c2.empty() && c1 != c2);
+        CHECK(c1.rfind("/data/cache/minicpm-o55-les-hexagon.", 0) == 0);
+        CHECK(omni_resolve_hot_cache_path(
+                  "/ro/models/minicpm-o55-les-hexagon.gguf", "/ro/omni", "/ro/cache",
+                  [](const std::string &) { return false; }).empty());
+    }
     return 0;
 }
 
