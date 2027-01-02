@@ -122,18 +122,25 @@ class InferenceBackendPolicyTest {
     )
 
     @Test
-    fun verifiedAllowlistRecognizesAllAdaptedSocsAndExcludesSm8735() {
+    fun verifiedAllowlistRecognizesFlagshipsOnlyAndExcludesMidRangeV73UnlistedAndBlankSocs() {
         val verifiedSocs = listOf(
             "SM8975", "SM8975P", "SM8850", "SM8850-AC", "SM8845",
-            "SM8750", "SM8750-AB", "SM8650", "SM8635", "SM8550",
-            "SM7675", "SM7550",
+            "SM8750", "SM8750-AB", "SM8650", "SM8550",
         )
         for (soc in verifiedSocs) {
             assertTrue("Expected $soc to be verified", HexagonArch.isVerifiedNpuSoc(soc))
         }
+        val midRangeV73Socs = listOf(
+            "SM8735", "SM8735P", "QTI SM8735",
+            "SM8635", "SM7675", "SM7550", "SM7750", "SM7635", "SM6650",
+        )
+        for (soc in midRangeV73Socs) {
+            assertEquals("Layer 1 must recognize $soc as V73", HexagonArch.V73, HexagonArch.fromSocModel(soc))
+            assertFalse("Layer 3 must keep mid-range v73 $soc unverified", HexagonArch.isVerifiedNpuSoc(soc))
+        }
         val unverifiedOrUnsupported = listOf(
-            "SM8735", "QTI SM8735", "SM8450", "SM8475", "SM8350",
-            "MT6991", "Exynos 2400", "Tensor G4", "",
+            "SM9999", "QTI SM7999-AB", "SM8450", "SM8475", "SM8350",
+            "MT6991", "Exynos 2400", "Tensor G4", "", "   ",
         )
         for (soc in unverifiedOrUnsupported) {
             assertFalse("Expected $soc not to be verified", HexagonArch.isVerifiedNpuSoc(soc))
@@ -552,5 +559,156 @@ class InferenceBackendPolicyTest {
             "AUTO on unverified SM8735 defaults to Vulkan and must not require restart for HTP",
             (sm8735AutoResult as CapabilityCardBinder.ReprobeState.Succeeded).restartRequired,
         )
+    }
+
+    @Test
+    fun threeLayerGatingFailsClosedForBlankUnlistedMidRangeV73AndFailedVerifiedSocs() {
+        // Negative group 1: Empty / blank SoC identifiers MUST fail closed under AUTO
+        // (never auto-select NPU, never write empty native pref, never show "✓ NPU supported").
+        for (blankSoc in listOf("", "   ")) {
+            val blankWithVk = makeProfile(socModel = blankSoc, hex = readyHex(73), vk = readyVk)
+            assertFalse("Blank SoC must not be verified", HexagonArch.isVerifiedNpuSoc(blankSoc))
+            assertTrue(
+                "Blank SoC with READY HTP must be flagged unverified NPU hardware",
+                InferenceBackendPolicy.hasUnverifiedNpuHardware(blankWithVk, blankSoc),
+            )
+            assertEquals(
+                RuntimeBackend.GPU_VULKAN,
+                InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, blankWithVk, blankSoc),
+            )
+            assertEquals(
+                "vulkan",
+                InferenceBackendPolicy.resolveNativeBackendPrefToken(InferenceBackendPreference.AUTO, blankSoc),
+            )
+            assertFalse(
+                "Blank SoC under AUTO must not attempt in-process HTP fallback",
+                CapabilityProbePolicy.shouldAttemptInProcessHtpFallback(
+                    profile = blankWithVk.withBackends(
+                        mapOf(
+                            ProbeBackend.HEXAGON to BackendCapability(status = CapabilityStatus.FAILED, reasonCode = "probe_timeout"),
+                            ProbeBackend.VULKAN to readyVk,
+                        ),
+                    ),
+                    initAllowHtp = true,
+                    mediaTek = false,
+                    preference = InferenceBackendPreference.AUTO,
+                    socModel = blankSoc,
+                ),
+            )
+            val blankNoVk = makeProfile(socModel = blankSoc, hex = readyHex(73), vk = absentVk)
+            assertEquals(
+                RuntimeBackend.CPU,
+                InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, blankNoVk, blankSoc),
+            )
+            // Manual NPU opt-in remains possible when HTP is READY, but banner still warns unverified.
+            assertEquals(
+                RuntimeBackend.NPU_HEXAGON,
+                InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.NPU, blankWithVk, blankSoc),
+            )
+            val manualBanner = InferenceBackendPolicy.resolveChipsetBanner(
+                probing = false,
+                htpProbeCrashed = false,
+                htpRejected = false,
+                activeBackend = RuntimeBackend.NPU_HEXAGON,
+                preference = InferenceBackendPreference.NPU,
+                unverifiedNpuHardware = true,
+                willRetryHtpOnRestart = false,
+            )
+            assertNotEquals(R.string.home_chipset_htp, manualBanner.statusRes)
+            // When HTP is NOT_PRESENT on a blank SoC, do not falsely claim unverified NPU hardware.
+            val blankNoHtp = makeProfile(
+                socModel = blankSoc,
+                hex = BackendCapability(status = CapabilityStatus.NOT_PRESENT, reasonCode = "fastrpc_library_missing"),
+                vk = readyVk,
+            )
+            assertFalse(InferenceBackendPolicy.hasUnverifiedNpuHardware(blankNoHtp, blankSoc))
+        }
+
+        // Negative group 2: Unlisted SoC (Layer 1 unknown, Layer 2 HTP READY) fails closed to Vulkan/CPU.
+        val unlisted = makeProfile(socModel = "SM9999", hex = readyHex(73), vk = readyVk)
+        assertEquals(null, HexagonArch.fromSocModel("SM9999"))
+        assertFalse(HexagonArch.isVerifiedNpuSoc("SM9999"))
+        assertTrue(InferenceBackendPolicy.hasUnverifiedNpuHardware(unlisted))
+        assertEquals(
+            RuntimeBackend.GPU_VULKAN,
+            InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, unlisted),
+        )
+        assertEquals(
+            "vulkan",
+            InferenceBackendPolicy.resolveNativeBackendPrefToken(InferenceBackendPreference.AUTO, "SM9999"),
+        )
+        val unlistedNoVk = makeProfile(socModel = "SM9999", hex = readyHex(73), vk = absentVk)
+        assertEquals(
+            RuntimeBackend.CPU,
+            InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, unlistedNoVk),
+        )
+
+        // Negative group 3a: Listed silicon arch (v73) that is NOT on the verified allowlist
+        // (SM8635 / SM7675 / SM7550 / SM8735P / SM7750 / SM7635 / SM6650) defaults safely
+        // to Vulkan under AUTO, blocks ImageGen policy, and never shows "✓ NPU supported".
+        for (soc in listOf("SM8635", "SM7675", "SM7550", "SM8735P", "SM7750", "SM7635", "SM6650")) {
+            val prof = makeProfile(socModel = soc, hex = readyHex(73), vk = readyVk)
+            assertEquals(HexagonArch.V73, HexagonArch.fromSocModel(soc))
+            assertTrue("$soc must be flagged unverified NPU hardware", InferenceBackendPolicy.hasUnverifiedNpuHardware(prof))
+            assertEquals(
+                RuntimeBackend.GPU_VULKAN,
+                InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, prof),
+            )
+            assertEquals(
+                "vulkan",
+                InferenceBackendPolicy.resolveNativeBackendPrefToken(InferenceBackendPreference.AUTO, soc),
+            )
+            val rt = RuntimeCapabilities(
+                profile = prof,
+                enabledMask = CapabilityProbePolicy.VULKAN,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                temporaryFallback = false,
+                retryHtpOnRestart = false,
+                imageSkels = setOf(73),
+                hyperOsDmaBufCapped = false,
+            )
+            assertEquals(null, rt.imagePolicy(lowMemory = false))
+            val banner = InferenceBackendPolicy.resolveChipsetBanner(
+                probing = false,
+                htpProbeCrashed = false,
+                htpRejected = false,
+                activeBackend = RuntimeBackend.GPU_VULKAN,
+                preference = InferenceBackendPreference.AUTO,
+                unverifiedNpuHardware = true,
+                willRetryHtpOnRestart = false,
+            )
+            assertEquals(R.string.home_chipset_unverified_npu_vulkan, banner.statusRes)
+            assertNotEquals(R.string.home_chipset_htp, banner.statusRes)
+        }
+
+        // Negative group 3b: Listed verified SoC (SM8550) whose Layer 2 probe failed or
+        // whose Layer 3 image pipeline lacks a matching skel/is quarantined degrades cleanly.
+        val failedHtp = makeProfile(
+            socModel = "SM8550",
+            hex = BackendCapability(
+                status = CapabilityStatus.FAILED,
+                rawArch = 73,
+                selectedSkel = 73,
+                failedOps = listOf("ADD_F32_64x64"),
+                reasonCode = "ADD_F32_64x64_failed",
+            ),
+            vk = readyVk,
+        )
+        assertTrue(HexagonArch.isVerifiedNpuSoc("SM8550"))
+        assertEquals(
+            RuntimeBackend.GPU_VULKAN,
+            InferenceBackendPolicy.resolveEffectiveBackend(InferenceBackendPreference.AUTO, failedHtp),
+        )
+        val sm8550Ready = makeProfile(socModel = "SM8550", hex = readyHex(73), vk = readyVk)
+        val sm8550NoImageSkel = RuntimeCapabilities(
+            profile = sm8550Ready,
+            enabledMask = CapabilityProbePolicy.ALL,
+            activeBackend = RuntimeBackend.NPU_HEXAGON,
+            temporaryFallback = false,
+            retryHtpOnRestart = false,
+            imageSkels = setOf(79, 81),
+            hyperOsDmaBufCapped = false,
+        )
+        assertEquals(null, sm8550NoImageSkel.imagePolicy(lowMemory = false))
     }
 }

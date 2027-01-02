@@ -127,7 +127,6 @@ internal object CapabilityProbePolicy {
             return false
         }
         if (preference == InferenceBackendPreference.AUTO &&
-            effectiveSoc.isNotEmpty() &&
             !HexagonArch.isVerifiedNpuSoc(effectiveSoc)
         ) {
             return false

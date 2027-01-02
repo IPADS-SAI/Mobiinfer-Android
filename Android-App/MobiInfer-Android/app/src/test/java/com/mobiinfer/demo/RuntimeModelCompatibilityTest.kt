@@ -29,7 +29,7 @@ class RuntimeModelCompatibilityTest {
         vk: BackendCapability = gpu,
         gb: Long = 16,
         sdk: Int = 35,
-        socModel: String = "",
+        socModel: String = "SM8750",
     ): RuntimeCapabilities {
         val device = DeviceCapabilityProfile(
             cacheFingerprint = "active", sdkInt = sdk, abi = "arm64-v8a", socModel = socModel,

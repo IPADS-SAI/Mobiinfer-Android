@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "c8586b9df2566d846be8d0c3391f4426323b2421324813218076269f8c2aa98d",
+  "series_sha256": "a9bd72ac6cea56996ba731a53281207bc821efd2dbb41958c744df70822b0ea6",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -43,6 +43,10 @@
     {
       "name": "hexagon-htp-fa-exp2-oscale-vk-pipeline.patch",
       "sha256": "24ecf66ab9470903d72fdb3a7a628a68fdd310fe54a2c2476b14024476ad63cc"
+    },
+    {
+      "name": "hexagon-v73-vtcm-hmx-probe-and-resilience.patch",
+      "sha256": "d55ebb2b7eac5e0274e3e0bc05e4590d30beb42c5ecd799591223f3639f7cf44"
     }
   ],
   "overlays": [
@@ -105,6 +109,11 @@
       "path": "ggml/src/ggml-hexagon/htp/htp-dcache.h",
       "mode": "100644",
       "sha256": "ae8bcee9efab46aad4ba4959908ca1dc01ed4117729b50119ea1598113fe02e9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/htp-v73-resilience.h",
+      "mode": "100644",
+      "sha256": "f1f256b981e69755346bbdce23b1d2223178f2784a0e43ce6e459935b123a45b"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",
