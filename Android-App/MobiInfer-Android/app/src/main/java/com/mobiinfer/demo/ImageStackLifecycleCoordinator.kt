@@ -58,7 +58,6 @@ internal suspend fun ensureImageWeights(
 internal class ImageStackLifecycleCoordinator(
     private val activity: AppCompatActivity,
     private val isImageJobActive: () -> Boolean,
-    private val createLoadProgressUi: (statusMessageId: Long, isCurrent: () -> Boolean) -> ImageProgressUi,
     private val updateAiStatus: (messageId: Long, status: String?) -> Unit,
     private val showInsufficientStorageDialog: (modelName: String, decision: StoragePreflight.SpaceDecision) -> Unit,
     private val isDownloadNotificationBusy: () -> Boolean,
@@ -208,6 +207,7 @@ internal class ImageStackLifecycleCoordinator(
         height: Int,
         statusMessageId: Long,
         loadToken: Long,
+        progressListener: ImageEngine.ProgressListener,
         isReseed: Boolean = false,
         allowDownload: Boolean = false,
         isCurrent: () -> Boolean,
@@ -340,7 +340,7 @@ internal class ImageStackLifecycleCoordinator(
             ) {
                 if (!isCurrent()) throw CancellationException("Image request detached")
                 val prepared = loadImageModelUnderLease(
-                    engine, imageModel, session, statusMessageId, loadToken, isCurrent, onPreparationStatus,
+                    engine, imageModel, session, loadToken, progressListener, isCurrent, onPreparationStatus,
                 ) ?: throw PreparationAbortedException(
                     lastImagePreparationError ?: activity.getString(R.string.image_load_failed),
                 )
@@ -358,8 +358,8 @@ internal class ImageStackLifecycleCoordinator(
         engine: ImageEngine,
         imageModel: ModelInfo,
         session: ImageModelSession,
-        statusMessageId: Long,
         loadToken: Long,
+        progressListener: ImageEngine.ProgressListener,
         isCurrent: () -> Boolean,
         onPreparationStatus: (String) -> Unit,
     ): ImageEngine? {
@@ -368,6 +368,7 @@ internal class ImageStackLifecycleCoordinator(
         if (isImageModelLoaded && engine.canReuse(session)) return engine
         if (isImageModelLoaded && engine.isLoaded && loadedImageModelId == imageModel.id && inError) {
             CriticalLog.log("image", "previous draw left the context in an error state: reloading")
+            progressListener.onStep(0, ImageEngine.STAGE_RELOADING, 0, 0, 0.0)
         }
 
         if (engine.isLoaded) {
@@ -383,8 +384,7 @@ internal class ImageStackLifecycleCoordinator(
         )
         if (!isCurrent()) return null
         onPreparationStatus(activity.getString(R.string.tool_load_image_model, imageModel.displayName))
-        val loadUi = createLoadProgressUi(statusMessageId, isCurrent).also { it.onStart() }
-        engine.setProgressListener(loadToken, loadUi)
+        engine.setProgressListener(loadToken, progressListener)
 
         val loadStart = SystemClock.elapsedRealtime()
         ImageLocalApiController.beginInteractiveEngineSession()
@@ -395,7 +395,6 @@ internal class ImageStackLifecycleCoordinator(
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
             engine.setProgressListener(loadToken, null)
-            loadUi.stop()
         }
         CriticalLog.log(
             "image",

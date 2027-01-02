@@ -215,10 +215,6 @@ class ImageEngine private constructor(
 
         private const val INIT_TIMEOUT_MS = 30_000L
 
-        // A text encode never finishes this fast on a phone; anything shorter is
-        // a phase announcement mistaken for the end of the encode.
-        private const val MIN_ENCODE_MS = 100L
-
         // One bridge for the whole process; rebuilt engines re-point it.
         private val sharedBridge = Bridge(null)
 
@@ -377,45 +373,33 @@ class ImageEngine private constructor(
     @Volatile private var lastEncodeMs = 0L
     @Volatile private var lastDecodeMs = 0L
     @Volatile private var lastStepMs = 0L
+    private var samplingSteps = ImageTimingEstimator.StepProgress()
 
-    /** Wall time from the draw's start to its first denoising step. */
+    /** Wall time from the start of encoding to the start of denoising. */
     val encodeMs: Long get() = lastEncodeMs
 
-    /** Wall time of the last denoising step; 0 before the first one. */
+    /** Mean wall time of completed denoising steps in the first pass. */
     val stepMs: Long get() = lastStepMs
 
     /** Wall time of the VAE decode; 0 until it has run. */
     val decodeMs: Long get() = lastDecodeMs
 
-    /**
-     * Called by the progress bridge; [elapsed] is the step's own duration.
-     *
-     * [step] matters: the wrapper announces every phase change as a step-less
-     * event, so the first SAMPLING event is "denoising is starting", not "the
-     * first step is done". Measuring the encode phase on that event produced a
-     * ~1 ms encode time (the announcement lands as the encoder exits), which
-     * was then saved and made every later estimate jump straight to the end of
-     * the encoding band.
-     */
-    internal fun onNativeStep(stage: Int, step: Int, elapsedMs: Double) {
+    internal fun onNativeStep(pass: Int, stage: Int, step: Int, steps: Int) {
         val now = SystemClock.elapsedRealtime()
         when (stage) {
+            STAGE_ENCODING -> if (step == 0 && steps == 0) encodeStartedAt = now
             STAGE_SAMPLING -> {
-                if (samplingStartedAt == 0L) samplingStartedAt = now
-                // Only a real step finishes the encode phase.
-                if (step > 0 && lastEncodeMs == 0L && encodeStartedAt > 0L) {
-                    val measured = now - encodeStartedAt
-                    // A sub-100 ms reading cannot be a real text encode on this
-                    // hardware; keep the previous value instead of poisoning the
-                    // stored one.
-                    if (measured >= MIN_ENCODE_MS) lastEncodeMs = measured
+                if (samplingStartedAt == 0L) {
+                    samplingStartedAt = now
+                    if (encodeStartedAt > 0L) lastEncodeMs = now - encodeStartedAt
                 }
-                if (elapsedMs > 0.0) lastStepMs = elapsedMs.toLong()
+                if (pass <= 1) {
+                    samplingSteps = samplingSteps.record(step, steps, now)
+                    lastStepMs = samplingSteps.measuredPerStepMs(samplingStartedAt)?.toLong() ?: 0L
+                }
             }
-            STAGE_DECODING -> {
-                if (decodeStartedAt == 0L) decodeStartedAt = now
-            }
-            STAGE_RELOADING -> Unit
+            STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = now
+            STAGE_DONE -> if (decodeStartedAt > 0L) lastDecodeMs = now - decodeStartedAt
         }
     }
 
@@ -598,7 +582,7 @@ class ImageEngine private constructor(
             // Timings are recorded even when no UI is listening: they belong
             // to the engine, and the listener is installed late (after a model
             // load) or removed right after a draw.
-            current.onNativeStep(stage, step, elapsedMs)
+            current.onNativeStep(pass, stage, step, steps)
             return current.progressListener?.onStep(pass, stage, step, steps, elapsedMs) ?: true
         }
 
@@ -978,6 +962,7 @@ class ImageEngine private constructor(
             lastEncodeMs = 0L
             lastDecodeMs = 0L
             lastStepMs = 0L
+            samplingSteps = ImageTimingEstimator.StepProgress()
             samplingStartedAt = 0L
             decodeStartedAt = 0L
             encodeStartedAt = SystemClock.elapsedRealtime()
@@ -997,12 +982,8 @@ class ImageEngine private constructor(
                 return null
             }
             outcome = "ok seed=$usedSeed"
-            // Settle the decode timer: the draw ends inside it and is never
-            // "left" the way the other phases are. Guarded, because the native
-            // side only announces the decode through the listener: if that
-            // listener was replaced mid-draw the start is still 0 and the
-            // subtraction would report the whole run as decode time.
-            if (decodeStartedAt > 0L) {
+            // Older native libraries finish the draw without a DONE event.
+            if (lastDecodeMs == 0L && decodeStartedAt > 0L) {
                 lastDecodeMs = SystemClock.elapsedRealtime() - decodeStartedAt
             }
             _state.value = ImageState.Ready

@@ -2,6 +2,7 @@ package com.mobiinfer.demo
 
 import kotlin.math.abs
 import kotlin.math.ceil
+import kotlin.math.expm1
 import kotlin.math.floor
 import kotlin.math.pow
 
@@ -35,7 +36,8 @@ object ImageTimingEstimator {
     const val PROGRESS_MAX: Float = 0.99f
     // Floor for countdown once estimate elapses while the draw is still finishing.
     const val MIN_REMAINING_MS: Long = 1_000L
-    const val MIN_TOTAL_ESTIMATE_MS: Long = 3_000L
+    const val LOAD_FLOOR: Float = 0.03f
+    private const val LOAD_CRAWL_MS = 5_000.0
 
     // Reference settings used for default checkpoint timings and area/CFG scaling.
     const val REFERENCE_SIDE: Int = 256
@@ -45,18 +47,13 @@ object ImageTimingEstimator {
     // Additive encoder cost per prompt character beyond reference length.
     const val PROMPT_MS_PER_CHAR: Double = 18.6
 
-    // Affine VAE decode cost: fixed setup plus constant per tile.
-    const val DECODE_SETUP_MS: Long = 287L
-    const val DECODE_MS_PER_TILE: Long = 2_554L
-
     // VAE tiling geometry in latent units (pixels / 8).
     const val VAE_TILE_LATENT: Int = 32
     const val VAE_TILE_OVERLAP: Double = 0.5
 
-    // Default fallback timings when no draw spec is attached yet (weight load).
-    const val DEFAULT_ENCODE_MS: Long = 11_500L
-    const val DEFAULT_PER_STEP_MS: Long = 1_060L
-    const val DEFAULT_DECODE_MS: Long = 2_800L
+    const val DEFAULT_ENCODE_MS: Long = 3_500L
+    const val DEFAULT_PER_STEP_MS: Long = 900L
+    const val DEFAULT_DECODE_MS: Long = 400L
 
     // Plausibility floors preventing partial/corrupted timings from polluting prefs.
     const val MIN_PLAUSIBLE_ENCODE_MS: Long = 1_000L
@@ -68,22 +65,29 @@ object ImageTimingEstimator {
             encodeMs >= MIN_PLAUSIBLE_ENCODE_MS &&
             decodeMs > 0L
 
-    /**
-     * Estimates total draw duration in ms by scaling either the last plausible
-     * measurement for the same checkpoint or [defaultsFor] across area, step
-     * count, CFG mode, prompt length, and VAE tile grid count.
-     */
+    data class StageEstimates(val encodeMs: Long, val perStepMs: Long, val steps: Int, val decodeMs: Long) {
+        val samplingMs: Long get() = perStepMs * steps
+        val totalMs: Long get() = encodeMs + samplingMs + decodeMs
+    }
+
     fun totalEstimateMs(
         spec: ImageDrawSpec?,
         stored: LlamaEngine.Companion.ImageTiming?,
         expectedSteps: Int = 1,
-    ): Long {
+    ): Long = stageEstimates(spec, stored, expectedSteps).totalMs
+
+    /** Scale a same-checkpoint measurement or first-run defaults to this draw. */
+    fun stageEstimates(
+        spec: ImageDrawSpec?,
+        stored: LlamaEngine.Companion.ImageTiming?,
+        expectedSteps: Int = 1,
+    ): StageEstimates {
         if (spec == null) {
-            return DEFAULT_ENCODE_MS + DEFAULT_DECODE_MS +
-                DEFAULT_PER_STEP_MS * expectedSteps.coerceAtLeast(1)
+            return StageEstimates(
+                DEFAULT_ENCODE_MS, DEFAULT_PER_STEP_MS, expectedSteps.coerceAtLeast(1), DEFAULT_DECODE_MS,
+            )
         }
         val modelId = spec.modelId
-        val isFp16 = !modelId.contains("q4", ignoreCase = true)
         val base: BaseTiming = if (
             stored != null &&
             stored.modelId.isNotEmpty() &&
@@ -108,7 +112,7 @@ object ImageTimingEstimator {
 
         val areaScale = areaThis.toDouble() / areaRef.toDouble()
         val encodeArea = 1.0 + (areaScale - 1.0) * 0.03
-        val stepArea = areaScale.pow(if (isFp16) 0.20 else 0.62)
+        val stepArea = areaScale.pow(0.89)
 
         fun cfgFactor(cfg: Float) = if (cfg > 1.05f) 2.3 else 1.0
         fun cfgEncodeFactor(cfg: Float) = if (cfg > 1.05f) 1.7 else 1.0
@@ -119,17 +123,26 @@ object ImageTimingEstimator {
 
         val encode = (base.encodeMs * encodeArea * cfgEncodeScale).toLong() + promptExtraMs.toLong()
         val perStep = (base.perStepMs * stepArea * cfgScale).toLong()
-        val decode = (DECODE_SETUP_MS + DECODE_MS_PER_TILE * vaeTileCount(spec.width, spec.height)).toLong()
-        return (encode + perStep * stepsThis + decode).coerceAtLeast(MIN_TOTAL_ESTIMATE_MS)
+        val decode = (base.decodeMs * areaScale.pow(0.85)).toLong()
+        return StageEstimates(encode.coerceAtLeast(1L), perStep.coerceAtLeast(1L), stepsThis, decode.coerceAtLeast(1L))
     }
 
-    /** First-run reference timings for a checkpoint (256x256, 4 steps, CFG 1.0). */
-    fun defaultsFor(modelId: String): BaseTiming {
-        val isFp16 = !modelId.contains("q4", ignoreCase = true)
-        return BaseTiming(
-            encodeMs = if (isFp16) 9_500L else 10_600L,
-            perStepMs = if (isFp16) 4_180L else 991L,
-            decodeMs = 2_790L,
+    private val checkpointTimings = mapOf(
+        "sd-moss-image-q4" to referenceTiming(3_500L, 480L, 350L),
+        "sd-moss-image-fp16" to referenceTiming(3_500L, 1_800L, 350L),
+        "sd-krea2-turbo-q4" to referenceTiming(2_500L, 900L, 400L),
+        "sd-krea2-raw-q4" to referenceTiming(2_500L, 900L, 400L, cfg = 4.0f),
+    )
+    private val fallbackTiming = referenceTiming(DEFAULT_ENCODE_MS, DEFAULT_PER_STEP_MS, DEFAULT_DECODE_MS)
+
+    /** First-run reference timings at 256x256 and the checkpoint's default CFG. */
+    fun defaultsFor(modelId: String): BaseTiming = checkpointTimings[modelId] ?: fallbackTiming
+
+    private fun referenceTiming(encodeMs: Long, perStepMs: Long, decodeMs: Long, cfg: Float = 1.0f): BaseTiming =
+        BaseTiming(
+            encodeMs = encodeMs,
+            perStepMs = perStepMs,
+            decodeMs = decodeMs,
             recorded = LlamaEngine.Companion.ImageTiming(
                 encodeMs = 0L,
                 perStepMs = 0L,
@@ -137,11 +150,10 @@ object ImageTimingEstimator {
                 steps = REFERENCE_STEPS,
                 width = REFERENCE_SIDE,
                 height = REFERENCE_SIDE,
-                cfg = 1.0f,
+                cfg = cfg,
                 promptChars = REFERENCE_PROMPT_CHARS,
             ),
         )
-    }
 
     /**
      * Number of VAE tiles for an image of [width]x[height] pixels, mirroring
@@ -167,19 +179,92 @@ object ImageTimingEstimator {
         return intervals + 1
     }
 
-    fun remainingMs(totalEstimateMs: Long, elapsedMs: Long): Long =
-        (totalEstimateMs - elapsedMs.coerceAtLeast(0L)).coerceAtLeast(MIN_REMAINING_MS)
-
-    fun progressFraction(
-        totalEstimateMs: Long,
-        elapsedMs: Long,
-        shownFraction: Float,
-        tickStarted: Boolean,
-    ): Float {
-        if (!tickStarted) return shownFraction.coerceIn(0f, PROGRESS_MAX)
-        val raw = elapsedMs.coerceAtLeast(0L).toFloat() / totalEstimateMs.coerceAtLeast(1L)
-        return maxOf(shownFraction, raw).coerceIn(0f, PROGRESS_MAX)
+    data class StageWeights(val encodeShare: Float, val sampleShare: Float, val decodeShare: Float) {
+        val encodeEnd: Float get() = LOAD_FLOOR + encodeShare
+        val sampleEnd: Float get() = PROGRESS_MAX - decodeShare
     }
+
+    fun stageWeights(est: StageEstimates): StageWeights {
+        val total = est.totalMs.toFloat()
+        val encodeShare = (est.encodeMs / total).coerceIn(0.06f, 0.35f)
+        val decodeShare = (est.decodeMs / total).coerceIn(0.05f, 0.25f)
+        return StageWeights(encodeShare, PROGRESS_MAX - LOAD_FLOOR - encodeShare - decodeShare, decodeShare)
+    }
+
+    /** Step 0 announces the stage; positive indices count completed steps or tiles. */
+    data class StepProgress(
+        val completed: Int = 0,
+        val total: Int = 0,
+        val lastStepAtMs: Long? = null,
+    ) {
+        fun record(step: Int, steps: Int, nowMs: Long): StepProgress {
+            if (steps <= 0 || step !in 0..steps || step < completed) return this
+            return StepProgress(step, steps, if (step > completed) nowMs else lastStepAtMs)
+        }
+
+        fun measuredPerStepMs(startedAtMs: Long): Double? {
+            val spentMs = (lastStepAtMs ?: return null) - startedAtMs
+            return if (completed > 0 && spentMs > 0) spentMs.toDouble() / completed else null
+        }
+
+        fun interpolatedSteps(startedAtMs: Long, nowMs: Long, perStepMs: Double, totalSteps: Int): Double {
+            val elapsedMs = (nowMs - (lastStepAtMs ?: startedAtMs)).coerceAtLeast(0L)
+            val subStep = (elapsedMs / perStepMs).coerceIn(0.0, 0.92)
+            return (completed + subStep).coerceAtMost(totalSteps.toDouble())
+        }
+    }
+
+    data class StageProgress(
+        val stage: Int,
+        val startedAtMs: Long,
+        val steps: StepProgress = StepProgress(),
+    )
+
+    data class ProgressEstimate(val fraction: Float, val remainingMs: Long)
+
+    fun progress(
+        est: StageEstimates,
+        state: StageProgress,
+        nowMs: Long,
+        previousFraction: Float,
+    ): ProgressEstimate {
+        val weights = stageWeights(est)
+        val elapsedMs = (nowMs - state.startedAtMs).coerceAtLeast(0L)
+        val (fraction, remainingMs) = when (state.stage) {
+            ImageEngine.STAGE_ENCODING -> {
+                val part = softProgress(elapsedMs, est.encodeMs.toDouble())
+                val encodeRemaining = (est.encodeMs - elapsedMs).coerceAtLeast(0L)
+                (LOAD_FLOOR + weights.encodeShare * 0.95f * part) to
+                    (encodeRemaining + est.samplingMs + est.decodeMs)
+            }
+            ImageEngine.STAGE_SAMPLING -> {
+                val steps = state.steps
+                val total = if (steps.total > 0) steps.total else est.steps
+                val speed = steps.measuredPerStepMs(state.startedAtMs) ?: est.perStepMs.toDouble()
+                val done = steps.interpolatedSteps(state.startedAtMs, nowMs, speed, total)
+                val fraction = weights.encodeEnd + weights.sampleShare * (done / total).toFloat()
+                fraction.coerceAtMost(weights.sampleEnd) to ((total - done) * speed + est.decodeMs).toLong()
+            }
+            ImageEngine.STAGE_DECODING -> {
+                val steps = state.steps
+                val part = if (steps.total > 0) {
+                    val speed = steps.measuredPerStepMs(state.startedAtMs) ?: est.decodeMs.toDouble() / steps.total
+                    (steps.interpolatedSteps(state.startedAtMs, nowMs, speed, steps.total) / steps.total).toFloat()
+                } else {
+                    softProgress(elapsedMs, est.decodeMs.toDouble()).coerceAtMost(0.98f)
+                }
+                (weights.sampleEnd + weights.decodeShare * part) to (est.decodeMs - elapsedMs)
+            }
+            else -> (LOAD_FLOOR * softProgress(elapsedMs, LOAD_CRAWL_MS)) to est.totalMs
+        }
+        return ProgressEstimate(
+            maxOf(previousFraction, fraction).coerceIn(0f, PROGRESS_MAX),
+            remainingMs.coerceAtLeast(MIN_REMAINING_MS),
+        )
+    }
+
+    private fun softProgress(elapsedMs: Long, estimateMs: Double): Float =
+        (-expm1(-elapsedMs / estimateMs)).toFloat()
 
     /**
      * Converts packed RGB24 preview bytes into an ARGB_8888 pixel array,

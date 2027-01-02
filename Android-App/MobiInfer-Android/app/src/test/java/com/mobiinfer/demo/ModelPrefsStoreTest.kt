@@ -782,6 +782,41 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun imageTimingIsIsolatedByModelAndPreservesTheLegacyMeasurement() {
+        val prefs = FakeSharedPreferences()
+        val q4 = LlamaEngine.Companion.ImageTiming(3_500, 480, 350, 8, 256, 256, 1f, 13, "sd-moss-image-q4")
+        val fp16 = q4.copy(perStepMs = 1_800, steps = 4, modelId = "sd-moss-image-fp16")
+        val turbo = q4.copy(encodeMs = 2_500, perStepMs = 900, decodeMs = 400, modelId = "sd-krea2-turbo-q4")
+        prefs.edit()
+            .putLong(ModelPrefsStore.KEY_IMAGE_ENCODE_MS, q4.encodeMs)
+            .putLong(ModelPrefsStore.KEY_IMAGE_PER_STEP_MS, q4.perStepMs)
+            .putLong(ModelPrefsStore.KEY_IMAGE_DECODE_MS, q4.decodeMs)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_STEPS, q4.steps)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_WIDTH, q4.width)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_HEIGHT, q4.height)
+            .putFloat(ModelPrefsStore.KEY_IMAGE_TIMING_CFG, q4.cfg)
+            .putInt(ModelPrefsStore.KEY_IMAGE_TIMING_PROMPT_CHARS, q4.promptChars)
+            .putString(ModelPrefsStore.KEY_IMAGE_TIMING_MODEL, q4.modelId)
+            .apply()
+
+        assertEquals(q4, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(0L, ModelPrefsStore.getImageTiming(prefs, fp16.modelId).perStepMs)
+        ModelPrefsStore.setImageTiming(prefs, fp16)
+        ModelPrefsStore.setImageTiming(prefs, turbo)
+        assertEquals(q4, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(fp16, ModelPrefsStore.getImageTiming(prefs, fp16.modelId))
+        assertEquals(turbo, ModelPrefsStore.getImageTiming(prefs, turbo.modelId))
+        assertEquals(turbo, ModelPrefsStore.getImageTiming(prefs))
+
+        val updated = q4.copy(width = 1024, height = 1024, perStepMs = 5_600)
+        ModelPrefsStore.setImageTiming(prefs, updated)
+        ModelPrefsStore.setImageTiming(prefs, updated.copy(decodeMs = 0))
+        assertEquals(updated, ModelPrefsStore.getImageTiming(prefs))
+        assertEquals(updated, ModelPrefsStore.getImageTiming(prefs, q4.modelId))
+        assertEquals(fp16, ModelPrefsStore.getImageTiming(prefs, fp16.modelId))
+    }
+
+    @Test
     fun localApiPortValidationAndPersistence() {
         val prefs = FakeSharedPreferences()
         assertEquals(ModelPrefsStore.DEFAULT_LOCAL_API_PORT, ModelPrefsStore.getLocalApiPort(prefs))

@@ -1280,36 +1280,67 @@ object ModelPrefsStore {
     fun getImageTiming(context: Context): LlamaEngine.Companion.ImageTiming =
         getImageTiming(prefs(context))
 
-    internal fun getImageTiming(preferences: SharedPreferences): LlamaEngine.Companion.ImageTiming =
-        LlamaEngine.Companion.ImageTiming(
-            encodeMs = preferences.getLong(KEY_IMAGE_ENCODE_MS, 0L),
-            perStepMs = preferences.getLong(KEY_IMAGE_PER_STEP_MS, 0L),
-            decodeMs = preferences.getLong(KEY_IMAGE_DECODE_MS, 0L),
-            steps = preferences.getInt(KEY_IMAGE_TIMING_STEPS, 0),
-            width = preferences.getInt(KEY_IMAGE_TIMING_WIDTH, 0),
-            height = preferences.getInt(KEY_IMAGE_TIMING_HEIGHT, 0),
-            cfg = preferences.getFloat(KEY_IMAGE_TIMING_CFG, 0f),
-            promptChars = preferences.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS, 0),
-            modelId = preferences.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty()
-        )
+    fun getImageTiming(context: Context, modelId: String): LlamaEngine.Companion.ImageTiming =
+        getImageTiming(prefs(context), modelId)
+
+    @Synchronized
+    internal fun getImageTiming(
+        preferences: SharedPreferences,
+        modelId: String = "",
+    ): LlamaEngine.Companion.ImageTiming {
+        val legacy = readImageTiming(preferences)
+        if (modelId.isEmpty()) return legacy
+        if (preferences.contains("$KEY_IMAGE_ENCODE_MS.$modelId")) {
+            return readImageTiming(preferences, suffix = ".$modelId").copy(modelId = modelId)
+        }
+        return if (legacy.modelId == modelId) legacy else LlamaEngine.Companion.ImageTiming(0L, 0L, 0L)
+    }
+
+    private fun readImageTiming(
+        preferences: SharedPreferences,
+        suffix: String = "",
+    ): LlamaEngine.Companion.ImageTiming = LlamaEngine.Companion.ImageTiming(
+        encodeMs = preferences.getLong(KEY_IMAGE_ENCODE_MS + suffix, 0L),
+        perStepMs = preferences.getLong(KEY_IMAGE_PER_STEP_MS + suffix, 0L),
+        decodeMs = preferences.getLong(KEY_IMAGE_DECODE_MS + suffix, 0L),
+        steps = preferences.getInt(KEY_IMAGE_TIMING_STEPS + suffix, 0),
+        width = preferences.getInt(KEY_IMAGE_TIMING_WIDTH + suffix, 0),
+        height = preferences.getInt(KEY_IMAGE_TIMING_HEIGHT + suffix, 0),
+        cfg = preferences.getFloat(KEY_IMAGE_TIMING_CFG + suffix, 0f),
+        promptChars = preferences.getInt(KEY_IMAGE_TIMING_PROMPT_CHARS + suffix, 0),
+        modelId = if (suffix.isEmpty()) preferences.getString(KEY_IMAGE_TIMING_MODEL, "").orEmpty() else "",
+    )
 
     fun setImageTiming(context: Context, timing: LlamaEngine.Companion.ImageTiming) =
         setImageTiming(prefs(context), timing)
 
+    @Synchronized
     internal fun setImageTiming(preferences: SharedPreferences, timing: LlamaEngine.Companion.ImageTiming) {
         if (timing.encodeMs <= 0 || timing.perStepMs <= 0 || timing.decodeMs <= 0) return
-        preferences.edit()
-            .putLong(KEY_IMAGE_ENCODE_MS, timing.encodeMs)
-            .putLong(KEY_IMAGE_PER_STEP_MS, timing.perStepMs)
-            .putLong(KEY_IMAGE_DECODE_MS, timing.decodeMs)
-            .putInt(KEY_IMAGE_TIMING_STEPS, timing.steps)
-            .putInt(KEY_IMAGE_TIMING_WIDTH, timing.width)
-            .putInt(KEY_IMAGE_TIMING_HEIGHT, timing.height)
-            .putFloat(KEY_IMAGE_TIMING_CFG, timing.cfg)
-            .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS, timing.promptChars)
+        val legacy = readImageTiming(preferences)
+        val editor = preferences.edit()
+        // Keep the previous checkpoint's measurement when replacing the legacy slot.
+        if (legacy.modelId.isNotEmpty() && !preferences.contains("$KEY_IMAGE_ENCODE_MS.${legacy.modelId}")) {
+            editor.putImageTiming(legacy, suffix = ".${legacy.modelId}")
+        }
+        if (timing.modelId.isNotEmpty()) editor.putImageTiming(timing, suffix = ".${timing.modelId}")
+        editor.putImageTiming(timing, suffix = "")
             .putString(KEY_IMAGE_TIMING_MODEL, timing.modelId)
             .apply()
     }
+
+    private fun SharedPreferences.Editor.putImageTiming(
+        timing: LlamaEngine.Companion.ImageTiming,
+        suffix: String,
+    ): SharedPreferences.Editor =
+        putLong(KEY_IMAGE_ENCODE_MS + suffix, timing.encodeMs)
+            .putLong(KEY_IMAGE_PER_STEP_MS + suffix, timing.perStepMs)
+            .putLong(KEY_IMAGE_DECODE_MS + suffix, timing.decodeMs)
+            .putInt(KEY_IMAGE_TIMING_STEPS + suffix, timing.steps)
+            .putInt(KEY_IMAGE_TIMING_WIDTH + suffix, timing.width)
+            .putInt(KEY_IMAGE_TIMING_HEIGHT + suffix, timing.height)
+            .putFloat(KEY_IMAGE_TIMING_CFG + suffix, timing.cfg)
+            .putInt(KEY_IMAGE_TIMING_PROMPT_CHARS + suffix, timing.promptChars)
 
     fun getImageGenSeed(context: Context): Long =
         getImageGenSeed(prefs(context))

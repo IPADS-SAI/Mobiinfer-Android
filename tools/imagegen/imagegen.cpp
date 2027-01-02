@@ -46,14 +46,8 @@ thread_local imagegen_ctx * g_active_ctx = nullptr;
 // callbacks are process-global function pointers, so they need a way back to
 // the call that installed them.
 thread_local const imagegen_gen_params * tls_params = nullptr;
-// Which phase the current generate_image() call is in. Set by the wrapper
-// itself (not guessed from step numbers): the same process-global callback
-// reports text encoding, denoising and tiled VAE decoding with unrelated
-// step/total pairs (8 denoising steps vs 426 decode tiles).
+// Last phase announced to the listener for the current draw.
 thread_local imagegen_stage_t tls_stage = IMAGEGEN_STAGE_LOADING;
-// Set at the first preview of the sampling pass, so nothing before it can be
-// mistaken for denoising.
-thread_local bool tls_sampling_seen = false;
 // Set only while imagegen_init() builds the context; the step callback uses it
 // to forward weight-loading progress through imagegen_params::on_load_step.
 thread_local const imagegen_params * tls_load_params = nullptr;
@@ -207,27 +201,10 @@ void preview_cb(int step, int frame_count, sd_image_t * frames, bool /*is_noisy*
             ++g_preview_calls;
             const sd_preview_info_t info = sd_get_preview_info();
             const int pass               = info.sample_pass;
-            // A preview only exists once the denoising pass runs, so this is the most
-            // reliable end-of-encoding signal even when nobody wants the frames.
-            if (pass == 1 && !tls_sampling_seen) {
-                tls_sampling_seen = true;
-                imagegen_trace("first preview: encoding -> sampling (pass=%d step=%d/%d)",
-                               pass, step, info.total_steps);
-                announce_stage(IMAGEGEN_STAGE_SAMPLING);
-            }
             const imagegen_gen_params * p = tls_params;
             if (p == nullptr) {
                 return;
             }
-            // sdcpp's progress callback only fires for steps it considers "complete",
-            // which for MOSS is about one in eight - useless for a progress bar. The
-            // preview fires on every step, so it reports the step count as well; the
-            // Android side drives both the bar and the ETA from it.
-            // It honours the same contract as step_cb: false means "stop".
-            // sdcpp's own progress callback now fires for every denoising step, so this
-            // path no longer has to synthesise one: reporting both made every step
-            // arrive twice and skewed the per-step timing.
-            (void) 0;
             // Pass 1 only: later passes start from noise again and the thumbnail would
             // jump back to an unreadable blur.
             if (pass != 1 || p->on_preview == nullptr || frame_count <= 0 || frames == nullptr) {
@@ -246,68 +223,48 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
     c_abi_guard::c_abi_catch_all_void(
         [&]() {
             ++g_step_calls;
-            const imagegen_gen_params * p = tls_params;
-            if (p == nullptr || p->on_step == nullptr) {
-                return;
-            }
-            const int64_t t      = now_us();
-            const double elapsed = tls_last_step_us > 0 ? (t - tls_last_step_us) / 1000.0 : 0.0;
-
-            // The wrapper owns the phase; this callback only carries step numbers that
-            // are meaningful inside it (denoising steps, or decode tiles). Weight
-            // loading reports through the same callback with tensor counts (426 of
-            // 426!), so it is tagged as its own stage instead of being mistaken for a
-            // sampling step.
-            const int pass       = std::max(0, sd_get_preview_info().sample_pass);
-            const bool uploading = sd_progress_is_uploading();
-            // sdcpp knows when denoising ends and the tiled VAE decode begins; the
-            // wrapper only sees the two as one call. Trust sdcpp for that split, and
-            // keep the byte-progress flag for the lazily (re)loaded text encoder,
-            // which also reports through this channel during a draw.
-            // Weight loading during imagegen_init(): forward through the load hook.
+            const int64_t t = now_us();
+            const int pass  = std::max(0, sd_get_preview_info().sample_pass);
             if (tls_load_params != nullptr) {
                 if (tls_load_params->on_load_step != nullptr) {
-                    tls_load_params->on_load_step(std::max(0, sd_get_preview_info().sample_pass),
-                                                  static_cast<int>(IMAGEGEN_STAGE_LOADING),
+                    const double elapsed = tls_last_step_us > 0 ? (t - tls_last_step_us) / 1000.0 : 0.0;
+                    tls_last_step_us = t;
+                    tls_load_params->on_load_step(pass, static_cast<int>(IMAGEGEN_STAGE_LOADING),
                                                   step, steps, elapsed, tls_load_params->on_load_step_user_data);
                 }
                 return;
             }
-            const bool decoding = sd_progress_get_stage() == SD_PROGRESS_STAGE_DECODING;
-            // The decode announces itself here, on its first tile, because the line
-            // below the generate_image() call runs only after the whole decode is
-            // done - announcing there made the phase look 11 ms long and dumped all of
-            // its real cost into denoising.
-            if (decoding) {
-                announce_stage(IMAGEGEN_STAGE_DECODING);
+            const imagegen_gen_params * p = tls_params;
+            if (p == nullptr || p->on_step == nullptr) {
+                return;
             }
-            // The real weight load happens in imagegen_init() and is forwarded through
-            // on_load_step, so it never reaches this point. By the time a draw runs,
-            // "uploading" only means the text encoder is lazily (re)loading its own
-            // weights, which happens *during* encoding - reporting that as LOADING made
-            // the label flicker loading -> encoding -> loading -> ... and hid the real
-            // phase. The phase the wrapper declared (ENCODING from the start of the
-            // draw, SAMPLING at the first preview, DECODING at the first tile) is the
-            // answer, and `uploading` no longer overrides it.
-            //
-            // A previous version kept `uploading && tls_stage == LOADING` as a safety
-            // net "so the first draw of a process still says loading weights". That arm
-            // was unreachable: imagegen_generate() sets tls_stage = ENCODING before
-            // calling generate_image(), and LOADING is never announced - the initial
-            // weight load is reported through on_load_step instead.
-            const int stage = decoding
-                                  ? static_cast<int>(IMAGEGEN_STAGE_DECODING)
-                                  : static_cast<int>(tls_stage);
-            imagegen_trace("progress stage=%s pass=%d step=%d/%d upload=%d tls=%d",
-                           stage_name(static_cast<imagegen_stage_t>(stage)),
-                           pass, step, steps, uploading ? 1 : 0, static_cast<int>(tls_stage));
-            // Advance the per-step clock only for events that actually are steps. The
-            // wrapper's phase announcements arrive here with step == 0; resetting the
-            // clock on those made the first real step report ~1 ms, which was then
-            // stored as the per-step time and made every later estimate nonsense.
-            if (step > 0) {
+
+            const bool uploading = sd_progress_is_uploading();
+            const auto sd_stage  = sd_progress_get_stage();
+            if (sd_stage == SD_PROGRESS_STAGE_DECODING) {
+                announce_stage(IMAGEGEN_STAGE_DECODING);
+                // sdcpp signals decode start even when tiling is disabled.
+                if (step == 0 && steps == 0) {
+                    return;
+                }
+            } else if (tls_stage == IMAGEGEN_STAGE_DECODING) {
+                // Cleanup can report progress after sdcpp leaves the decode phase.
+                return;
+            } else if (tls_stage == IMAGEGEN_STAGE_ENCODING && sd_stage == SD_PROGRESS_STAGE_SAMPLING &&
+                       !uploading && steps > 0) {
+                // The sampler emits (0, steps) before its first denoise. A preview
+                // arrives after denoising and would omit the first step's duration.
+                announce_stage(IMAGEGEN_STAGE_SAMPLING);
+            }
+
+            const bool sampling_start = tls_stage == IMAGEGEN_STAGE_SAMPLING && step == 0 && steps > 0;
+            const double elapsed = !sampling_start && tls_last_step_us > 0 ? (t - tls_last_step_us) / 1000.0 : 0.0;
+            if (sampling_start || step > 0) {
                 tls_last_step_us = t;
             }
+            const int stage = static_cast<int>(tls_stage);
+            imagegen_trace("progress stage=%s pass=%d step=%d/%d upload=%d",
+                           stage_name(tls_stage), pass, step, steps, uploading ? 1 : 0);
             if (!p->on_step(pass, stage, step, steps, elapsed, p->on_step_user_data)) {
                 if (g_active_ctx != nullptr && g_active_ctx->sd != nullptr) {
                     sd_cancel_generation(g_active_ctx->sd, SD_CANCEL_ALL);
@@ -317,9 +274,7 @@ void step_cb(int step, int steps, float /*secs*/, void * /*data*/) {
         [](const char * msg) { imagegen_trace("step_cb exception: %s", msg); });
 }
 
-// The preview callback always fires so the phase transition is still observed,
-// but the pixel projection only runs when the current draw has a listener that
-// will display pass-1 thumbnails.
+// Pixel projection only runs when the draw has a listener for pass-1 thumbnails.
 bool preview_pixels_needed(void *) {
     return c_abi_guard::c_abi_catch_all(
         []() -> bool {
@@ -876,14 +831,19 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
             struct InitTlsGuard {
                 const imagegen_gen_params * prev_params;
                 const imagegen_params *     prev_load_params;
+                int64_t                     prev_last_step_us;
                 explicit InitTlsGuard(const imagegen_params * load_params)
-                    : prev_params(tls_params), prev_load_params(tls_load_params) {
-                    tls_params      = nullptr;  // no generate-level callbacks yet
-                    tls_load_params = load_params;
+                    : prev_params(tls_params),
+                      prev_load_params(tls_load_params),
+                      prev_last_step_us(tls_last_step_us) {
+                    tls_params       = nullptr;  // no generate-level callbacks yet
+                    tls_load_params  = load_params;
+                    tls_last_step_us = now_us();
                 }
                 ~InitTlsGuard() {
-                    tls_load_params = prev_load_params;
-                    tls_params      = prev_params;
+                    tls_load_params  = prev_load_params;
+                    tls_params       = prev_params;
+                    tls_last_step_us = prev_last_step_us;
                 }
             } init_tls_guard(params);
             install_callbacks();
@@ -1200,17 +1160,13 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 const imagegen_gen_params * prev_params;
                 imagegen_ctx *              prev_ctx;
                 imagegen_stage_t            prev_stage;
-                bool                        prev_sampling_seen;
                 int64_t                     prev_last_step_us;
-                bool                        completed = false;
                 GenTlsGuard(const imagegen_gen_params * p, imagegen_ctx * c)
                     : prev_params(tls_params),
                       prev_ctx(g_active_ctx),
                       prev_stage(tls_stage),
-                      prev_sampling_seen(tls_sampling_seen),
                       prev_last_step_us(tls_last_step_us) {
-                    tls_stage         = IMAGEGEN_STAGE_ENCODING;
-                    tls_sampling_seen = false;
+                    tls_stage         = IMAGEGEN_STAGE_LOADING;
                     tls_params        = p;
                     tls_last_step_us  = now_us();
                     g_active_ctx      = c;
@@ -1218,23 +1174,16 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 ~GenTlsGuard() {
                     tls_params        = prev_params;
                     g_active_ctx      = prev_ctx;
-                    tls_sampling_seen = prev_sampling_seen;
                     tls_last_step_us  = prev_last_step_us;
-                    tls_stage         = completed ? IMAGEGEN_STAGE_DONE : prev_stage;
+                    tls_stage         = prev_stage;
                 }
             } gen_tls_guard(params, ctx);
 
-            // Text encoding happens inside generate_image() before the first preview;
-            // the tiled VAE decode happens inside it after the last one. The wrapper
-            // announces ENCODING now, SAMPLING on the first preview, DECODING after
-            // the call returns, so every step number lands in the right phase.
             announce_stage(IMAGEGEN_STAGE_ENCODING);
             sd_image_generation_result_t * raw_result = nullptr;
             const bool generated = generate_image(ctx->sd, &gp, &raw_result);
             std::unique_ptr<sd_image_generation_result_t, decltype(&free_sd_image_generation_result)>
                 result_guard(raw_result, &free_sd_image_generation_result);
-            announce_stage(IMAGEGEN_STAGE_DECODING);
-            gen_tls_guard.completed = true;
             if (!generated || raw_result == nullptr || raw_result->count <= 0) {
                 char detail[384];
                 char tail[220] = "";
@@ -1248,6 +1197,9 @@ IMAGEGEN_API bool imagegen_generate(imagegen_ctx * ctx,
                 if (err != nullptr) { *err = tls_last_failure.c_str(); }
                 return false;
             }
+
+            // Finish VAE timing before PNG encoding and filesystem I/O.
+            announce_stage(IMAGEGEN_STAGE_DONE);
 
             bool ok = false;
             const sd_image_t & img = raw_result->items[0].image;

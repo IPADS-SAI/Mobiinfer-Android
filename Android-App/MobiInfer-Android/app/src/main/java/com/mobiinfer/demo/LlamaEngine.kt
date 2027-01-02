@@ -428,6 +428,7 @@ class LlamaEngine private constructor(
         fun getLastImageSeed(context: Context): Long = ModelPrefsStore.getLastImageSeed(context)
         fun setLastImageSeed(context: Context, seed: Long) = ModelPrefsStore.setLastImageSeed(context, seed)
         fun getImageTiming(context: Context): ImageTiming = ModelPrefsStore.getImageTiming(context)
+        fun getImageTiming(context: Context, modelId: String): ImageTiming = ModelPrefsStore.getImageTiming(context, modelId)
         fun setImageTiming(context: Context, timing: ImageTiming) = ModelPrefsStore.setImageTiming(context, timing)
         fun getImageGenSeed(context: Context): Long = ModelPrefsStore.getImageGenSeed(context)
         fun setImageGenSeed(context: Context, seed: Long) = ModelPrefsStore.setImageGenSeed(context, seed)

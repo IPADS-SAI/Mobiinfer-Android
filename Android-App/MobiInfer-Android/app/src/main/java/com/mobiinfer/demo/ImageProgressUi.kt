@@ -11,7 +11,7 @@ import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
 
 /**
- * Tracks native image-generation stages, drives the smooth 1-second progress
+ * Tracks native image-generation stages, drives the smooth progress
  * bar + countdown timer, converts throttled RGB preview frames into Bitmaps,
  * and persists measured per-checkpoint timings on completion.
  *
@@ -20,12 +20,11 @@ import kotlin.math.roundToInt
  */
 internal class ImageProgressUi(
     private val resultId: Long,
-    private val spec: ImageDrawSpec? = null,
+    private val spec: ImageDrawSpec,
     context: Context,
     private val scope: CoroutineScope,
     private val isHostActive: () -> Boolean,
     private val runOnUi: (() -> Unit) -> Unit,
-    private val imageEngineProvider: () -> ImageEngine?,
     private val isMessageGenerating: (Long) -> Boolean,
     private val onPreviewBitmap: (resultId: Long, bitmap: Bitmap) -> Boolean,
     private val onProgressLabel: (resultId: Long, fraction: Float, label: String) -> Unit,
@@ -34,33 +33,18 @@ internal class ImageProgressUi(
 
     private val appContext = context.applicationContext
 
-    private val startedAt = SystemClock.elapsedRealtime()
-    @Volatile private var currentStage = ImageEngine.STAGE_LOADING
-    @Volatile private var samplingStartedAt = 0L
-    @Volatile private var decodeStartedAt = 0L
-    @Volatile private var encodingStartedAt = 0L
-    private var expectedSteps = 0
-    private var reloadLabelSeen = false
+    private val estimates = ImageTimingEstimator.stageEstimates(
+        spec = spec,
+        stored = LlamaEngine.getImageTiming(appContext, spec.modelId),
+    )
+    @Volatile private var progressState =
+        ImageTimingEstimator.StageProgress(ImageEngine.STAGE_LOADING, SystemClock.elapsedRealtime())
 
     private var lastPreviewStep = -1
     private var lastPreviewMs = 0L
-    @Volatile private var loadStepSeen = 0
-    @Volatile private var decodeStepSeen = 0
-    @Volatile private var lastStepSeen = 0
-    @Volatile private var totalSteps = 0
-    private var shownPercent = 0
-    private var lastStageTitle = 0
     @Volatile private var preparationLabel: String? = null
-
-    private var cachedEta = ""
-    private var cachedEtaStage = -1
     private var shownFraction = 0f
     private var tickJob: Job? = null
-    private var tickStarted = false
-
-    fun expectSteps(steps: Int) {
-        if (steps > 0) expectedSteps = steps
-    }
 
     override fun onStep(
         samplePass: Int,
@@ -69,29 +53,26 @@ internal class ImageProgressUi(
         steps: Int,
         elapsedMs: Double,
     ): Boolean {
-        when (stage) {
-            ImageEngine.STAGE_LOADING -> {
-                if (steps > 0 && step > loadStepSeen) loadStepSeen = step
-                if (currentStage == ImageEngine.STAGE_LOADING ||
-                    (!reloadLabelSeen && encodingStartedAt > 0L && samplingStartedAt == 0L)
-                ) {
-                    enterStage(ImageEngine.STAGE_LOADING)
-                    reloadLabelSeen = true
-                }
-            }
-            ImageEngine.STAGE_SAMPLING -> {
-                if (step > lastStepSeen) lastStepSeen = step
-                if (steps > 0) totalSteps = steps
-                enterStage(ImageEngine.STAGE_SAMPLING)
-            }
-            ImageEngine.STAGE_DECODING -> {
-                if (steps > 0 && step > decodeStepSeen) decodeStepSeen = step
-                enterStage(ImageEngine.STAGE_DECODING)
-            }
-            ImageEngine.STAGE_ENCODING -> enterStage(ImageEngine.STAGE_ENCODING)
-            else -> Unit
+        val current = progressState
+        if (stageOrder(stage) < stageOrder(current.stage)) return true
+        if (current.stage == ImageEngine.STAGE_RELOADING && stage == ImageEngine.STAGE_LOADING) return true
+        val now = SystemClock.elapsedRealtime()
+        val entered = stage != current.stage
+        var next = if (entered) ImageTimingEstimator.StageProgress(stage, now) else current
+        if (stage == ImageEngine.STAGE_DECODING || (stage == ImageEngine.STAGE_SAMPLING && samplePass <= 1)) {
+            next = next.copy(steps = next.steps.record(step, steps, now))
         }
+        progressState = next
+        if (entered) runOnUi { publish() }
         return true
+    }
+
+    private fun stageOrder(stage: Int): Int = when (stage) {
+        ImageEngine.STAGE_LOADING, ImageEngine.STAGE_RELOADING -> 0
+        ImageEngine.STAGE_ENCODING -> 1
+        ImageEngine.STAGE_SAMPLING -> 2
+        ImageEngine.STAGE_DECODING -> 3
+        else -> -1
     }
 
     override fun onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray) {
@@ -112,52 +93,42 @@ internal class ImageProgressUi(
         }
     }
 
-    private fun enterStage(stage: Int) {
-        if (stage == currentStage) return
-        if (stage == ImageEngine.STAGE_LOADING && currentStage != ImageEngine.STAGE_LOADING) return
-        currentStage = stage
-        val now = SystemClock.elapsedRealtime()
-        when (stage) {
-            ImageEngine.STAGE_ENCODING -> if (encodingStartedAt == 0L) encodingStartedAt = now
-            ImageEngine.STAGE_RELOADING -> if (encodingStartedAt == 0L) encodingStartedAt = now
-            ImageEngine.STAGE_SAMPLING -> if (samplingStartedAt == 0L) samplingStartedAt = now
-            ImageEngine.STAGE_DECODING -> if (decodeStartedAt == 0L) decodeStartedAt = now
-        }
-        val title = stageTitleResFor(stage)
-        runOnUi { if (isHostActive()) publish(title) }
-    }
-
-    fun saveTiming(steps: Int) {
-        val stats = imageEngineProvider() ?: return
+    fun saveTiming(stats: ImageEngine) {
         val perStep = stats.stepMs
         val encode = stats.encodeMs
         val decode = stats.decodeMs
-        if (!ImageTimingEstimator.isPlausibleTiming(steps, encode, perStep, decode)) return
-        val req = spec ?: return
+        if (!ImageTimingEstimator.isPlausibleTiming(spec.steps, encode, perStep, decode)) return
         LlamaEngine.setImageTiming(
             appContext,
             LlamaEngine.Companion.ImageTiming(
                 encodeMs = encode,
                 perStepMs = perStep,
                 decodeMs = decode,
-                steps = steps,
-                width = req.width,
-                height = req.height,
-                cfg = req.cfg,
-                promptChars = req.promptChars,
-                modelId = req.modelId,
+                steps = spec.steps,
+                width = spec.width,
+                height = spec.height,
+                cfg = spec.cfg,
+                promptChars = spec.promptChars,
+                modelId = spec.modelId,
             ),
         )
     }
 
     fun setPreparationLabel(label: String?) {
         preparationLabel = label
-        runOnUi { if (isHostActive()) publish(stageTitleResFor(currentStage)) }
+        runOnUi { publish() }
     }
 
     fun onStart() {
-        publish(R.string.image_stage_loading_title)
-        startTicking()
+        publish()
+        if (tickJob?.isActive == true) return
+        tickJob = scope.launch {
+            while (isActive) {
+                delay(TICK_INTERVAL_MS)
+                if (!isHostActive() || !isMessageGenerating(resultId)) break
+                publish()
+            }
+        }
     }
 
     fun stop() {
@@ -165,63 +136,19 @@ internal class ImageProgressUi(
         tickJob = null
     }
 
-    fun onEncoding() {
-        enterStage(ImageEngine.STAGE_ENCODING)
-        startTicking()
-    }
-
-    private fun startTicking() {
-        if (tickJob?.isActive == true) return
-        tickStarted = true
-        tickJob = scope.launch {
-            while (isActive) {
-                delay(TICK_INTERVAL_MS)
-                if (!isHostActive()) break
-                if (!isMessageGenerating(resultId)) break
-                publish(stageTitleResFor(currentStage))
-            }
-            tickJob = null
-        }
-    }
-
-    private fun totalEstimateMs(): Long = ImageTimingEstimator.totalEstimateMs(
-        spec = spec,
-        stored = spec?.let { LlamaEngine.getImageTiming(appContext) },
-        expectedSteps = expectedSteps,
-    )
-
-    private fun publish(stageTitleRes: Int) {
+    private fun publish() {
         if (!isHostActive()) return
-        val elapsed = (SystemClock.elapsedRealtime() - startedAt).coerceAtLeast(0L)
-        val total = totalEstimateMs()
-        val fraction = ImageTimingEstimator.progressFraction(
-            totalEstimateMs = total,
-            elapsedMs = elapsed,
-            shownFraction = shownFraction,
-            tickStarted = tickStarted,
-        )
-        shownFraction = fraction
-        cachedEta = formatEtaText(ImageTimingEstimator.remainingMs(total, elapsed))
-        cachedEtaStage = currentStage
-        lastStageTitle = stageTitleRes
-        shownPercent = (fraction * 100f).roundToInt().coerceIn(0, 100)
-        postLabel(shownPercent)
-    }
-
-    private fun postLabel(percent: Int) {
-        val stageTitleRes = lastStageTitle
-        val stageTitle = formatLocalizedString(stageTitleRes, emptyArray())
-        val label = preparationLabel ?: if (cachedEta.isEmpty()) {
-            formatLocalizedString(R.string.image_progress_label_short, arrayOf<Any>(percent, stageTitle))
+        val state = progressState
+        val progress = ImageTimingEstimator.progress(estimates, state, SystemClock.elapsedRealtime(), shownFraction)
+        shownFraction = progress.fraction
+        val percent = (shownFraction * 100f).roundToInt()
+        val title = formatLocalizedString(stageTitleResFor(state.stage), emptyArray())
+        val label = preparationLabel ?: if (stageOrder(state.stage) == 0) {
+            formatLocalizedString(R.string.image_progress_label_short, arrayOf<Any>(percent, title))
         } else {
-            formatLocalizedString(R.string.image_progress_label, arrayOf<Any>(percent, stageTitle, cachedEta))
+            formatLocalizedString(R.string.image_progress_label, arrayOf<Any>(percent, title, formatEtaText(progress.remainingMs)))
         }
-        val fraction = shownFraction
-        runOnUi {
-            if (isHostActive()) {
-                onProgressLabel(resultId, fraction, label)
-            }
-        }
+        onProgressLabel(resultId, shownFraction, label)
     }
 
     private fun formatEtaText(remainingMs: Long): String =
@@ -234,7 +161,7 @@ internal class ImageProgressUi(
     companion object {
         private const val PREVIEW_FIRST_STEP = 2
         private const val PREVIEW_INTERVAL_MS = 500L
-        private const val TICK_INTERVAL_MS = 1_000L
+        private const val TICK_INTERVAL_MS = 250L
 
         internal fun stageTitleResFor(stage: Int): Int = when (stage) {
             ImageEngine.STAGE_ENCODING -> R.string.image_stage_encoding_title
