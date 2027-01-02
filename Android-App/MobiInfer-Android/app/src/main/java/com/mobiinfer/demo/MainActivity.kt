@@ -1492,55 +1492,63 @@ class MainActivity : AppCompatActivity() {
     private fun confirmDeleteConversations(ids: Set<String>) {
         if (ids.isEmpty() || conversationDrawerController.isDeletingConversations) return
         ChatDialogs.showDeleteConversationDialog(this, ids.size) {
-            conversationDrawerController.isDeletingConversations = true
-            conversationDrawerController.setSelecting(false)
+            executeConfirmedDeleteConversations(ids)
+        }
+    }
+
+    internal fun executeConfirmedDeleteConversations(ids: Set<String>) {
+        if (ids.isEmpty() || conversationDrawerController.isDeletingConversations) return
+        // A closed call can still publish its final turn or recap during teardown.
+        // Detach before drawer UI updates or async IO so late callbacks cannot recreate it.
+        if (omniConversationId in ids) omniConversationId = null
+        conversationDrawerController.isDeletingConversations = true
+        conversationDrawerController.setSelecting(false)
+        conversationDrawerController.updateSelectionControls()
+
+        val current = currentConversationId
+        val deleteToken = if (current in ids) {
+            // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
+            cancelBottomSettleAnchor()
+            detachInlineSend()
+            cancelOmniBackfill()
+            cancelActiveGeneration()
+            cancelActiveImagePrefill()
+            cancelImageJob()
+            resetManualCompactionState(cancelInFlight = true)
+            conversationLoadJob?.cancel()
+            persistCurrentConversation()
+            conversationDrawerController.forgetHiddenHistory()
+            currentConversationId = null
+            isLoadingConversation = true
+            clearAttachedDocument()
+            clearStagedImage()
+            messages.clear()
+            chatListPort.submitList(emptyList())
+            enableInput(false)
+            ++conversationLoadToken
+        } else null
+
+        val appCtx = applicationContext
+        lifecycleScope.launch {
+            val (failed, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
+                val failed = runCatchingNonCancellation { ConversationStore.deleteAll(appCtx, ids) }
+                    .getOrElse {
+                        Log.w(TAG, "Conversation deletion failed", it)
+                        ids
+                    }
+                val remaining = if (deleteToken != null) ConversationStore.list(appCtx) else emptyList()
+                val next = remaining.firstOrNull { it.id == current } ?: remaining.firstOrNull()
+                failed to next?.id
+            }
+            if (isDestroyed || isFinishing) return@launch
+            conversationDrawerController.isDeletingConversations = false
             conversationDrawerController.updateSelectionControls()
-
-            val current = currentConversationId
-            val deleteToken = if (current in ids) {
-                // Silence callbacks and detach so queued checkpoints cannot recreate the chat.
-                cancelBottomSettleAnchor()
-                detachInlineSend()
-                cancelOmniBackfill()
-                cancelActiveGeneration()
-                cancelActiveImagePrefill()
-                cancelImageJob()
-                resetManualCompactionState(cancelInFlight = true)
-                conversationLoadJob?.cancel()
-                persistCurrentConversation()
-                conversationDrawerController.forgetHiddenHistory()
-                currentConversationId = null
-                isLoadingConversation = true
-                clearAttachedDocument()
-                clearStagedImage()
-                messages.clear()
-                chatListPort.submitList(emptyList())
-                enableInput(false)
-                ++conversationLoadToken
-            } else null
-
-            val appCtx = applicationContext
-            lifecycleScope.launch {
-                val (failed, nextId) = withContext(ConversationStore.ioDispatcher + NonCancellable) {
-                    val failed = runCatchingNonCancellation { ConversationStore.deleteAll(appCtx, ids) }
-                        .getOrElse {
-                            Log.w(TAG, "Conversation deletion failed", it)
-                            ids
-                        }
-                    val remaining = if (deleteToken != null) ConversationStore.list(appCtx) else emptyList()
-                    val next = remaining.firstOrNull { it.id == current } ?: remaining.firstOrNull()
-                    failed to next?.id
-                }
-                if (isDestroyed || isFinishing) return@launch
-                conversationDrawerController.isDeletingConversations = false
-                conversationDrawerController.updateSelectionControls()
-                if (failed.isNotEmpty()) showConversationStorageError()
-                if (deleteToken == conversationLoadToken) {
-                    if (nextId != null) openConversation(nextId, restoreContext = true)
-                    else openFreshDraft()
-                } else {
-                    refreshConversationList()
-                }
+            if (failed.isNotEmpty()) showConversationStorageError()
+            if (deleteToken == conversationLoadToken) {
+                if (nextId != null) openConversation(nextId, restoreContext = true)
+                else openFreshDraft()
+            } else {
+                refreshConversationList()
             }
         }
     }
