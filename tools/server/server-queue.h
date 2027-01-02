@@ -20,6 +20,7 @@ private:
     bool sleeping = false;
     bool req_stop_sleeping = false;
     bool req_wakeup = false;
+    int  n_sleep_holds = 0; // admitted HTTP handlers that may still use ctx_server
     int64_t time_last_task = 0;
 
     // queues
@@ -53,7 +54,11 @@ public:
 
     // if sleeping, request exiting sleep state and wait until it is done
     // returns immediately if not sleeping
-    void wait_until_no_sleep();
+    // with hold = true, the server will not re-enter sleep until release_sleep_hold()
+    void wait_until_no_sleep(bool hold = false);
+
+    // drop a hold taken by wait_until_no_sleep(true); restarts the idle timer
+    void release_sleep_hold();
 
     bool is_sleeping() {
         std::unique_lock<std::mutex> lock(mutex_tasks);

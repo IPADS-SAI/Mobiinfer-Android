@@ -4,6 +4,7 @@
 // waits inside server_response_reader::next().
 
 #include "common.h"
+#include "server-context-impl.h"
 #include "server-http.h"
 #include "server-queue.h"
 #include "server-task.h"
@@ -432,6 +433,57 @@ void test_terminate_locked_from_sleep_exit_callback() {
     CHECK(elapsed_ms < 1500);
 }
 
+// A handler that has passed the sleep gate (server_res_generator constructed)
+// may still render the chat template and tokenize with ctx_server's vocab
+// before it posts a task. start_loop() must not enter the idle sleep state
+// (which frees the model and vocab) while such a handler is in flight.
+void test_idle_sleep_waits_for_admitted_handler() {
+    server_queue queue_tasks;
+    server_response queue_results;
+
+    std::atomic<bool> in_handler{false};
+    std::atomic<int>  sleeps{0};
+    std::atomic<int>  sleeps_during_handler{0};
+
+    queue_tasks.on_new_task([](server_task &&) {});
+    queue_tasks.on_update_slots([]() {});
+    queue_tasks.on_sleeping_state([&](bool is_sleeping) {
+        if (is_sleeping) {
+            if (in_handler.load(std::memory_order_acquire)) {
+                sleeps_during_handler.fetch_add(1, std::memory_order_relaxed);
+            }
+            sleeps.fetch_add(1, std::memory_order_release);
+        }
+    });
+
+    std::thread worker;
+    {
+        // What every non-bypass route does first (server_routes::create_response()).
+        // Admit the handler before the loop starts so the whole idle interval
+        // elapses while it is in flight.
+        server_res_generator res(queue_tasks, queue_results, /*sleep_idle_seconds=*/1);
+        in_handler.store(true, std::memory_order_release);
+        worker = std::thread([&]() {
+            queue_tasks.start_loop(/*idle_sleep_ms=*/100);
+        });
+        // Simulated template rendering + tokenization that outlasts the idle
+        // timeout and at least two of the loop's one-second sleep checks.
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        in_handler.store(false, std::memory_order_release);
+    }
+    CHECK(sleeps_during_handler.load(std::memory_order_relaxed) == 0);
+
+    // Once the handler is gone the server must still go idle.
+    const int64_t t0 = ggml_time_ms();
+    while (sleeps.load(std::memory_order_acquire) == 0 && ggml_time_ms() - t0 < 3000) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    CHECK(sleeps.load(std::memory_order_acquire) > 0);
+
+    queue_tasks.terminate();
+    worker.join();
+}
+
 } // namespace
 
 int main() {
@@ -444,6 +496,7 @@ int main() {
     test_reader_deadline_survives_notification(false);
     test_reader_deadline_survives_notification(true);
     test_terminate_locked_from_sleep_exit_callback();
+    test_idle_sleep_waits_for_admitted_handler();
 
     std::printf("test-server-http-stop: %d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

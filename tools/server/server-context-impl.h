@@ -591,14 +591,24 @@ private:
 // may have bypass_sleep = true if the task does not use ctx_server
 struct server_res_generator : server_http_res {
     server_response_reader rd;
+    server_queue * sleep_hold = nullptr;
     server_res_generator(server_queue & queue_tasks, server_response & queue_results, int sleep_idle_seconds, bool bypass_sleep = false)
             : rd(queue_tasks, queue_results, HTTP_POLLING_SECONDS) {
         // fast path in case sleeping is disabled
         bypass_sleep |= sleep_idle_seconds < 0;
         if (!bypass_sleep) {
-            queue_tasks.wait_until_no_sleep();
+            // keep the server awake while this handler may touch ctx_server
+            queue_tasks.wait_until_no_sleep(/*hold=*/true);
+            sleep_hold = &queue_tasks;
         }
     }
+    ~server_res_generator() {
+        if (sleep_hold) {
+            sleep_hold->release_sleep_hold();
+        }
+    }
+    server_res_generator(const server_res_generator &) = delete;
+    server_res_generator & operator=(const server_res_generator &) = delete;
     void ok(const json & response_data) {
         status = 200;
         data = safe_json_to_str(response_data);
