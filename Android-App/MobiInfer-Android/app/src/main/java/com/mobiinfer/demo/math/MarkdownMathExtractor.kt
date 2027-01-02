@@ -91,7 +91,7 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                val inTable = isTableRowLine(markdown, i)
+                                val inTable = isTableRowLine(markdown, i, i + raw.length)
                                 val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                                 i = closeIdx + 2
@@ -105,7 +105,7 @@ internal object MarkdownMathExtractor {
                             val latex = markdown.substring(i + 2, closeIdx).trim()
                             if (latex.isNotEmpty()) {
                                 val raw = markdown.substring(i, closeIdx + 2)
-                                val inTable = isTableRowLine(markdown, i)
+                                val inTable = isTableRowLine(markdown, i, i + raw.length)
                                 emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                                 i = closeIdx + 2
                                 continue
@@ -122,7 +122,7 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 2, closeIdx).trim()
                     if (latex.isNotEmpty()) {
                         val raw = markdown.substring(i, closeIdx + 2)
-                        val inTable = isTableRowLine(markdown, i)
+                        val inTable = isTableRowLine(markdown, i, i + raw.length)
                         val inContainer = inTable || isInsideMarkdownContainerLine(markdown, i)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = true, standaloneParagraph = !inContainer, inTable = inTable)
                         i = closeIdx + 2
@@ -142,7 +142,7 @@ internal object MarkdownMathExtractor {
                     val latex = markdown.substring(i + 1, closeIdx)
                     if (latex.isNotBlank()) {
                         val raw = markdown.substring(i, closeIdx + 1)
-                        val inTable = isTableRowLine(markdown, i)
+                        val inTable = isTableRowLine(markdown, i, i + raw.length)
                         emitPlaceholder(out, segments, tokenPrefix, latex, raw, isDisplay = false, standaloneParagraph = false, inTable = inTable)
                         i = closeIdx + 1
                         continue
@@ -339,7 +339,8 @@ internal object MarkdownMathExtractor {
         return -1
     }
 
-    private fun isTableRowLine(s: String, index: Int): Boolean {
+    /** Pipes inside the candidate math span `[mathStart, mathEnd)` (e.g. `|x|`, `P(A|B)`) are not cell separators. */
+    private fun isTableRowLine(s: String, index: Int, mathEnd: Int): Boolean {
         var lineStart = index
         while (lineStart > 0 && s[lineStart - 1] != '\n') lineStart--
         var lineEnd = index
@@ -348,12 +349,40 @@ internal object MarkdownMathExtractor {
         while (p < lineEnd && (s[p] == ' ' || s[p] == '\t')) p++
         if (p >= lineEnd) return false
         if (s[p] == '|') return true
+        // A GFM table (header, delimiter row, body rows) splits on every pipe, math or not.
+        if (isInGfmTableBlock(s, lineStart, lineEnd)) return true
         var pipes = 0
         for (k in p until lineEnd) {
+            if (k in index until mathEnd) continue
             if (s[k] == '|' && (k == p || s[k - 1] != '\\')) {
                 pipes++
                 if (pipes >= 2) return true
             }
+        }
+        return false
+    }
+
+    private val gfmDelimiterRow = Regex("""^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$""")
+
+    /** True when the line belongs to a run of pipe lines that contains a GFM delimiter row. */
+    private fun isInGfmTableBlock(s: String, lineStart: Int, lineEnd: Int): Boolean {
+        fun isDelimiter(a: Int, b: Int) = gfmDelimiterRow.matches(s.substring(a, b))
+        if (isDelimiter(lineStart, lineEnd)) return true
+        // Walk up through the contiguous lines that contain a pipe.
+        var end = lineStart - 1
+        while (end > 0) {
+            var start = end
+            while (start > 0 && s[start - 1] != '\n') start--
+            if (s.indexOf('|', start).let { it < 0 || it >= end }) break
+            if (isDelimiter(start, end)) return true
+            end = start - 1
+        }
+        // The header row sits directly above its delimiter row.
+        if (lineEnd < s.length) {
+            val nextStart = lineEnd + 1
+            var nextEnd = nextStart
+            while (nextEnd < s.length && s[nextEnd] != '\n') nextEnd++
+            if (isDelimiter(nextStart, nextEnd)) return true
         }
         return false
     }
