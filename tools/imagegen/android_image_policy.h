@@ -74,12 +74,13 @@ inline bool configure(
     return true;
 }
 
-// A later context may request a tighter policy. The original DSP pool sizes
-// remain latched until process exit. Never relax either limit on a reload.
-inline int tile_ceiling(const imagegen_policy_resolution_v1 & first, const imagegen_policy_resolution_v1 & now) {
-    const int a = first.force_vae_tiling ? first.recommended_tile_size : 0;
-    const int b = now.force_vae_tiling ? now.recommended_tile_size : 0;
-    return a == 0 || b == 0 ? std::max(a, b) : std::min(a, b);
+// The dynamic DSP pool survives context reloads. Derive its ceiling from
+// the allocated size and apply the pressure policy of the current context.
+inline int tile_ceiling(int64_t latched_dyn_bytes, const imagegen_policy_resolution_v1 & now) {
+    const int pool_tile = imagegen_policy::select_tiled_geometry_size(0, latched_dyn_bytes);
+    const int current_tile = now.force_vae_tiling ? now.recommended_tile_size : 0;
+    if (current_tile > 0) return std::min(pool_tile, current_tile);
+    return pool_tile < imagegen_policy::kTileSizeMedium ? pool_tile : 0;
 }
 
 inline void limit_vae(

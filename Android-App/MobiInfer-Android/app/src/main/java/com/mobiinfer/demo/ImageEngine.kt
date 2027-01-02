@@ -691,6 +691,7 @@ class ImageEngine private constructor(
             return@withContext false
         }
         val appCtx = requireNotNull(context)
+        // Still-image callers reach this point inside the image lease, after any required chat release.
         val policy = LlamaEngine.runtimeCapabilities?.imagePolicy(RuntimeCapabilities.lowMemory(appCtx))
         if (policy == null) {
             lastError = appCtx.getString(R.string.imagegen_backend_unavailable)

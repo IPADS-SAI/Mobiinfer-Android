@@ -502,6 +502,8 @@ internal class ImageStackLifecycleCoordinator(
         val footprint = imageStackBytes(imageModel)
         val freeBytes = MemoryBudget.availableBytes(ctx)
         val isMoe = liveLlama?.isLoadedModelHexagonMoe == true
+        val loadedBackend = LlamaEngine.getLoadedBackend()
+        val isImported = liveLlama?.isLoadedModelImported == true
         val llmApiExposed = liveLlama?.isLocalApiUserExposed == true
         val requiredBytes = if (imageAlreadyWarm) {
             MemoryBudget.requiredBytesForWarmImageDraw(width, height)
@@ -516,17 +518,19 @@ internal class ImageStackLifecycleCoordinator(
             isLoadedLanguageModelMoe = isMoe,
             isLlmExternalApiExposed = llmApiExposed,
             imageAlreadyWarm = imageAlreadyWarm,
+            loadedBackend = loadedBackend,
+            isLoadedLanguageModelImported = isImported,
         )
         Log.i(
             TAG,
             "image stack need=${requiredBytes / (1024 * 1024)} MB (weights=${footprint / (1024 * 1024)} MB, " +
-                "warm=$imageAlreadyWarm, moe=$isMoe, llmApi=$llmApiExposed) vs free " +
+                "warm=$imageAlreadyWarm, moe=$isMoe, backend=$loadedBackend, imported=$isImported, llmApi=$llmApiExposed) vs free " +
                 "${freeBytes / (1024 * 1024)} MB -> " + if (fits) "fits, keep chat model" else "unload chat model",
         )
         CriticalLog.log(
             "image",
             "stack decision: footprint=$footprint need=$requiredBytes free=$freeBytes " +
-                "size=${width}x$height warm=$imageAlreadyWarm moe=$isMoe llmApi=$llmApiExposed -> " +
+                "size=${width}x$height warm=$imageAlreadyWarm moe=$isMoe backend=$loadedBackend imported=$isImported llmApi=$llmApiExposed -> " +
                 if (fits) "KEEP" else "UNLOAD",
         )
         return !fits

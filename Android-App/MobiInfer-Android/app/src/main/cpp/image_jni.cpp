@@ -140,7 +140,7 @@ static std::string get_last_error() {
 static std::mutex           g_env_scope_mutex;
 static std::atomic<bool>    g_backend_env_latched{false};
 // Accessed only while g_ctx_mutex is held.
-static imagegen_policy_resolution_v1 g_latched_policy{};
+static int64_t g_latched_dyn_bytes = 0;
 static int g_context_tile_ceiling = 0;
 static thread_local bool t_htp_init_failed = false;
 static std::atomic<bool>    g_cut_stride_latched{false};
@@ -571,10 +571,10 @@ static jboolean init_imagegen_locked(
     }
 
     if (first_backend_init) {
-        g_latched_policy = policy;
+        g_latched_dyn_bytes = policy.mbuf_dyn_bytes;
         g_backend_env_latched.store(true, std::memory_order_release);
     }
-    g_context_tile_ceiling = android_image_policy::tile_ceiling(g_latched_policy, policy);
+    g_context_tile_ceiling = android_image_policy::tile_ceiling(g_latched_dyn_bytes, policy);
     LOG_I("imagegen model version: %s", imagegen_model_version(g_ctx));
     return JNI_TRUE;
 }
@@ -887,7 +887,7 @@ Java_com_mobiinfer_demo_ImageEngine_nativeGenerate(
             }
             const float overlap_override = mobiinfer::android_prop_parse_float(overlap_raw, 0.0f);
             const long long avail = memAvailableBytes();
-            const int64_t latched_dyn_bytes = g_latched_policy.mbuf_dyn_bytes;
+            const int64_t latched_dyn_bytes = g_latched_dyn_bytes;
 
             auto vae_dec = imagegen_policy::resolve_vae_tiling_policy(
                     width, height, avail, latched_dyn_bytes,

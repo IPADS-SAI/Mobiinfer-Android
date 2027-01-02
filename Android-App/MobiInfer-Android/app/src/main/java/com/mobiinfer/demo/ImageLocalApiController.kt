@@ -637,6 +637,8 @@ object ImageLocalApiController {
         llmExternalApiExposed: Boolean,
         requiredBytes: Long,
         quarantine: RuntimeBackendQuarantine = RuntimeBackendQuarantine.shared,
+        loadedBackend: RuntimeBackend? = null,
+        llamaIsImported: Boolean = false,
     ): DualStackArbitrator.ImageAdmissionAction =
         EngineCapabilityArbitrator.evaluateImageCoexistenceWithLlm(
             runtime = runtime,
@@ -644,6 +646,8 @@ object ImageLocalApiController {
             llamaLoaded = llamaLoaded,
             llamaBusy = llamaBusy,
             llamaIsMoe = llamaIsMoe,
+            loadedBackend = loadedBackend,
+            llamaIsImported = llamaIsImported,
             llmExternalApiExposed = llmExternalApiExposed,
             requiredBytes = requiredBytes,
             quarantine = quarantine,
@@ -1059,6 +1063,8 @@ object ImageLocalApiController {
             if (!llamaLoaded && !llamaBusy) return DualStackArbitrator.ImageAdmissionAction.PROCEED
 
             val llamaIsMoe = llama.isLoadedModelHexagonMoe
+            val loadedBackend = LlamaEngine.getLoadedBackend()
+            val llamaIsImported = llama.isLoadedModelImported
             val llmApiExposed = llama.isLocalApiUserExposed
             val memAvailBytes = readMemAvailableBytes(appContext)
             val lowMemory = RuntimeCapabilities.lowMemory(appContext)
@@ -1080,6 +1086,8 @@ object ImageLocalApiController {
                     llamaLoaded = llamaLoaded,
                     llamaBusy = llamaBusy,
                     llamaIsMoe = llamaIsMoe,
+                    loadedBackend = loadedBackend,
+                    llamaIsImported = llamaIsImported,
                     llmExternalApiExposed = llmApiExposed,
                     requiredBytes = requiredBytes,
                 )
@@ -1102,7 +1110,7 @@ object ImageLocalApiController {
                     CriticalLog.log(
                         "image-api",
                         "Requiring idle chat LLM unload before image execution " +
-                            "(MemAvailable=${memAvailMb} MB, need=${requiredMb} MB, warm=$imageAlreadyWarm, moe=$llamaIsMoe, llmApi=$llmApiExposed, hyperos=${runtime?.hyperOsDmaBufCapped == true}, lowMem=$lowMemory)",
+                            "(MemAvailable=${memAvailMb} MB, need=${requiredMb} MB, warm=$imageAlreadyWarm, moe=$llamaIsMoe, backend=$loadedBackend, imported=$llamaIsImported, llmApi=$llmApiExposed, hyperos=${runtime?.hyperOsDmaBufCapped == true}, lowMem=$lowMemory)",
                     )
                     DualStackArbitrator.ImageAdmissionAction.UNLOAD_LLM_FIRST
                 }

@@ -974,7 +974,7 @@ static void test_capability_v68_v69_rejection_and_vmem_tiers() {
         CHECK(resolve_capability_policy_v1(&cfg, &res) == IMAGEGEN_POLICY_OK);
         CHECK(res.effective_vmem_tier == IMAGEGEN_VMEM_TIER_STANDARD);
         CHECK(res.force_vae_tiling == 1u);
-        CHECK(res.capacity_margin_mb == kLowMemCapacityMarginMb);
+        CHECK(res.capacity_margin_mb == 128);
         CHECK((res.notes_flags & IMAGEGEN_POLICY_NOTE_LOW_MEMORY_CLAMPED) != 0u);
     }
 
@@ -1151,14 +1151,31 @@ static void test_android_image_runtime() {
     CHECK(configure(cfg, one, large, rt, policy));
     CHECK(policy.recommended_htp_sessions == 1 && rt.capacity_margin_mb == 768);
     CHECK(std::string(rt.hexagon_mbuf) == "256M,512M,1280M");
-    CHECK(tile_ceiling(high, policy) == 256 && tile_ceiling(policy, high) == 256);
+    CHECK(tile_ceiling(high.mbuf_dyn_bytes, policy) == 256);
+    CHECK(tile_ceiling(policy.mbuf_dyn_bytes, high) == 256);
     CHECK(configure(cfg, one, small, rt, policy));
     CHECK(std::string(rt.hexagon_mbuf) == small && policy.mbuf_dyn_bytes == 128 * kMiB);
     cfg.flags = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
     CHECK(configure(cfg, one, large, rt, policy));
-    CHECK(rt.capacity_margin_mb == 768 && policy.recommended_tile_size == 576);
+    CHECK(rt.capacity_margin_mb == 128 && policy.recommended_tile_size == 576);
     CHECK(std::string(rt.hexagon_mbuf) == "1536M,1536M,5120M");
+    CHECK(tile_ceiling(policy.mbuf_dyn_bytes, policy) == 576);
+    const auto first_low_memory_pool = policy.mbuf_dyn_bytes;
     cfg.flags = IMAGEGEN_CAP_FLAG_NONE;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(rt.capacity_margin_mb == 64 && tile_ceiling(first_low_memory_pool, policy) == 0);
+
+    // A pressure-limited first load on v79 latches a genuinely smaller pool.
+    cfg.flags = IMAGEGEN_CAP_FLAG_LOW_MEMORY_PRESSURE;
+    cfg.hexagon_arch = 79;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(rt.capacity_margin_mb == 128 && policy.recommended_tile_size == 256);
+    const auto first_constrained_pool = policy.mbuf_dyn_bytes;
+    cfg.flags = IMAGEGEN_CAP_FLAG_NONE;
+    CHECK(configure(cfg, one, "", rt, policy));
+    CHECK(policy.recommended_tile_size == 384);
+    CHECK(tile_ceiling(first_constrained_pool, policy) == 256);
+
     cfg.hexagon_arch = 75;
     CHECK(configure(cfg, one, "", rt, policy));
     CHECK(policy.recommended_tile_size == 384 && rt.capacity_margin_mb == 64);
