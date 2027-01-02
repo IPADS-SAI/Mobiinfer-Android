@@ -935,10 +935,10 @@ class KotlinOsEnvMutationRatchetTests(unittest.TestCase):
         self.assertEqual(MOD.check_kotlin_os_env_mutation_ratchet(REPO_ROOT), [])
         without_baseline = MOD.check_kotlin_os_env_mutation_ratchet(REPO_ROOT, baseline_counts={})
         by_file = {Path(v.location.split(":")[0]).name: v.message for v in without_baseline}
-        self.assertEqual(set(by_file.keys()), {"LlamaEngine.kt", "MiniCPMApplication.kt", "OmniEngine.kt"})
+        self.assertEqual(set(by_file.keys()), {"LlamaEngine.kt", "MiniCPMApplication.kt"})
         self.assertIn("found 1 ", by_file["LlamaEngine.kt"])
         self.assertIn("found 2 ", by_file["MiniCPMApplication.kt"])
-        self.assertIn("found 3 ", by_file["OmniEngine.kt"])
+        self.assertNotIn("OmniEngine.kt", by_file)
 
     def test_new_os_setenv_and_unsetenv_variants_are_blocked(self) -> None:
         cases: Dict[str, str] = {
