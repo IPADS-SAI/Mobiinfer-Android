@@ -449,10 +449,10 @@ class BackupRulesClosureTests(unittest.TestCase):
         self.assertEqual(MOD.check_backup_rules_closure(REPO_ROOT), [])
         without_ratchet = MOD.check_backup_rules_closure(REPO_ROOT, pending_ratchet={})
         joined = "\n".join(f"{v.location}: {v.message}" for v in without_ratchet)
-        self.assertIn("h3_videos", joined)
+        self.assertNotIn("h3_videos", joined)
         self.assertIn("debug-logs", joined)
 
-    def test_synthetic_repo_passes_both_before_and_after_h3_videos_exclusion(self) -> None:
+    def test_synthetic_repo_enforces_h3_videos_exclusion_and_supports_explicit_ratchet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             _write_minimal_android_repo(root)
@@ -461,11 +461,16 @@ class BackupRulesClosureTests(unittest.TestCase):
                 "Android-App/MobiInfer-Android/app/src/main/java/com/mobiinfer/demo/H3.kt",
                 'package com.mobiinfer.demo\nimport java.io.File\nfun f(filesDir: File) = File(filesDir, "h3_videos")\n',
             )
-            # Before XML adds h3_videos/: passes with default ratchet, fails without ratchet
-            self.assertEqual(MOD.check_backup_rules_closure(root), [])
+            # Before XML adds h3_videos/: fails with default ratchet (no longer grandfathered) and empty ratchet,
+            # passes only if explicitly listed in pending_ratchet.
+            self.assertTrue(MOD.check_backup_rules_closure(root))
             self.assertTrue(MOD.check_backup_rules_closure(root, pending_ratchet={}))
+            self.assertEqual(
+                MOD.check_backup_rules_closure(root, pending_ratchet={"h3_videos": "temporary ratchet"}),
+                [],
+            )
 
-            # After XML adds h3_videos/ to all 3 sections: passes even with default ratchet AND empty ratchet
+            # After XML adds h3_videos/ to all 3 sections: passes with default ratchet AND empty ratchet.
             for rel in (
                 "Android-App/MobiInfer-Android/app/src/main/res/xml/backup_rules.xml",
                 "Android-App/MobiInfer-Android/app/src/main/res/xml/data_extraction_rules.xml",

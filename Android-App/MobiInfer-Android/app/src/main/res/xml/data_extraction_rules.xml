@@ -3,7 +3,7 @@
      Saved Local API keys live in noBackupFilesDir.
      Keep private SharedPreferences (including API settings), multi-GB
      local model weights, KV snapshots, private conversation histories,
-     generated images, and diagnostic logs strictly on-device. -->
+     generated images and videos, and diagnostic logs strictly on-device. -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="sharedpref" path="." />
@@ -12,6 +12,7 @@
         <exclude domain="file" path="kv_snapshots/" />
         <exclude domain="file" path="conversations/" />
         <exclude domain="file" path="generated_images/" />
+        <exclude domain="file" path="h3_videos/" />
         <exclude domain="file" path="moe-trust/" />
         <exclude domain="file" path="moe-profiles/" />
         <exclude domain="file" path="pipeline.log" />
@@ -23,6 +24,7 @@
         <exclude domain="file" path="kv_snapshots/" />
         <exclude domain="file" path="conversations/" />
         <exclude domain="file" path="generated_images/" />
+        <exclude domain="file" path="h3_videos/" />
         <exclude domain="file" path="moe-trust/" />
         <exclude domain="file" path="moe-profiles/" />
         <exclude domain="file" path="pipeline.log" />

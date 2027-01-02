@@ -79,10 +79,6 @@ VALID_PLURAL_QUANTITIES = frozenset({"zero", "one", "two", "few", "many", "other
 # data_extraction_rules.xml, the XML exclusion covers it automatically and the
 # entry can be pruned here without breaking CI during transition.
 PENDING_BACKUP_EXCLUSION_RATCHET: Dict[str, str] = {
-    "h3_videos": (
-        "TODO: remove once h3_videos/ is excluded in both backup_rules.xml and "
-        "data_extraction_rules.xml"
-    ),
     "debug-logs": (
         "TODO: debug-only log dir in app/src/debug; remove once excluded or "
         "migrated to noBackupFilesDir"
