@@ -1481,9 +1481,7 @@ class ModelManagerActivity : AppCompatActivity() {
                         else -> Unit
                     }
                     val currentPrevious = LlamaEngine.getSelectedModel(this)
-                    if (commitModelSelection(model, currentPrevious)) {
-                        modelAdapter.updateSelection(model.id)
-                    }
+                    commitModelSelection(model, currentPrevious)
                 }
                 return
             }
@@ -1525,7 +1523,9 @@ class ModelManagerActivity : AppCompatActivity() {
             startActivity(Intent(this, MainActivity::class.java))
             finish()
         } else {
-            refreshStates()
+            // Only update selection state here so the clicked row stays in
+            // place; selected-first ordering is applied on the next refresh.
+            modelAdapter.updateSelection(model.id)
         }
         return true
     }
@@ -2202,8 +2202,8 @@ class ModelManagerActivity : AppCompatActivity() {
                         family.minOf { model ->
                             val ui = initialStates.getValue(model.id)
                             when {
-                                ui.running -> 0
-                                model.id == selectedId -> 1
+                                model.id == selectedId -> 0
+                                ui.running -> 1
                                 ui.state == ModelRowState.READY -> 2
                                 ui.state == ModelRowState.DOWNLOADING -> 3
                                 ui.state == ModelRowState.PAUSED -> 4
