@@ -883,6 +883,7 @@ object AgentToolsProtocol {
      * preserving `<think>...</think>` and visible assistant text.
      */
     fun stripToolCalls(text: String): String {
+        if ('<' !in text && '{' !in text) return text
         if (!text.contains(TOOL_CALL_OPEN) &&
             !text.contains("{\"name\"") &&
             !text.contains(MINICPM5_FUNC_OPEN_PREFIX) &&

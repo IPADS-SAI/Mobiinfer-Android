@@ -53,6 +53,15 @@ object StreamingTableMarkdown {
                 useTablePlugin = false,
             )
         }
+        if ('|' !in normalizedText) {
+            // A GFM table candidate needs at least one unescaped pipe. Plain prose
+            // and code are the common case; avoid the line-by-line table scan.
+            return RenderPlan(
+                committedText = normalizedText,
+                pendingTailText = null,
+                useTablePlugin = false,
+            )
+        }
 
         var hasCommittedTable = false
         var prevHeaderCols = 0

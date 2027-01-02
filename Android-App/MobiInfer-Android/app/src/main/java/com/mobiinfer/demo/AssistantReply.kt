@@ -11,6 +11,7 @@ internal data class AssistantReply(
         private const val CLOSE = "</think>"
 
         fun parse(text: String, isGenerating: Boolean = false): AssistantReply {
+            if ('<' !in text) return AssistantReply(null, text)
             val start = text.indexOf(OPEN)
             if (start < 0) {
                 return withoutOpeningTag(text, isGenerating)
