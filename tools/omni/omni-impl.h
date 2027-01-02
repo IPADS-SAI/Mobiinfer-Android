@@ -151,6 +151,41 @@ inline OmniFixedWindowMoeProfile omni_fixed_window_moe_profile(
     return {16, 0};
 }
 
+// Zero-extra-RAM non-uniform per-layer decode windows for 40-layer Qwen3.5/MiniCPM-o 5.5
+// fixed-window (!dma64) Hexagon LES at W=48 (exact sum = 40 * 48 = 1,920 cache slots).
+// Calibrated from SM8750 40-layer UFS miss profiles where L0-L3 account for ~44.5% of
+// demand misses while concentrated mid/tail layers saturate well below 48 slots.
+// Every layer width stays >= max(16, (draft_max + 1) * n_expert_used) so window_max_rows
+// never clamps below draft_max + 1.
+inline const char * omni_fixed_window_layer_windows(
+        int window, int draft_max, int n_layers, int n_expert, int n_expert_used) {
+    if (window != 48 || n_layers != 40 || n_expert != 256 || n_expert_used != 8 || draft_max < 0) {
+        return nullptr;
+    }
+    // draft_max <= 3 requires min_width >= 32 (4 verify rows * 8 experts/row).
+    // Boosts L0-L2 (+56), L3 (+40), L4/L5/L10/L11 (+16), L6/L22 (+8) = +288;
+    // trims 18 concentrated layers by -16 (to 32) = -288. Exact sum = 1,920.
+    static constexpr const char kW48Min32[] =
+        "0:104,1:104,2:104,3:88,4:64,5:64,6:56,10:64,11:64,22:56,"
+        "13:32,14:32,15:32,16:32,17:32,18:32,19:32,20:32,21:32,"
+        "24:32,25:32,26:32,27:32,28:32,29:32,36:32,37:32,38:32";
+    // draft_max == 4 requires min_width >= 40 (5 verify rows * 8 experts/row).
+    // Boosts L0-L2 (+32), L3 (+24), L4/L5/L10/L11 (+16), L6/L22 (+8) = +200;
+    // trims 25 concentrated layers by -8 (to 40) = -200. Exact sum = 1,920.
+    static constexpr const char kW48Min40[] =
+        "0:80,1:80,2:80,3:72,4:64,5:64,6:56,10:64,11:64,22:56,"
+        "8:40,9:40,13:40,14:40,15:40,16:40,17:40,18:40,19:40,20:40,21:40,"
+        "23:40,24:40,25:40,26:40,27:40,28:40,29:40,30:40,31:40,32:40,"
+        "35:40,36:40,37:40,38:40";
+    if (draft_max <= 3) {
+        return kW48Min32;
+    }
+    if (draft_max == 4) {
+        return kW48Min40;
+    }
+    return nullptr;
+}
+
 struct OmniPrefillBatchProfile {
     int n_batch;
     int n_ubatch;
