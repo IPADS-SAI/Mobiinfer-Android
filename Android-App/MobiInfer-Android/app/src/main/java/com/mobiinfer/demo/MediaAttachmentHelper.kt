@@ -642,7 +642,7 @@ internal object MediaAttachmentHelper {
         }.getOrNull()
     }
 
-    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+    internal fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
         val matrix = Matrix()
         when (orientation) {
             EXIF_ORIENTATION_FLIP_HORIZONTAL -> matrix.setScale(-1f, 1f)
