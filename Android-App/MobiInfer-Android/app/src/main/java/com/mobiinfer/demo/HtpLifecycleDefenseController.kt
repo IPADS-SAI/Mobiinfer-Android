@@ -757,8 +757,9 @@ internal class HtpLifecycleDefenseController(
                 return
             }
             // Guard the subtraction: Long.MIN_VALUE - now would wrap positive.
+            val nowMs = clockMs()
             val leaseUntilMs = keepWarmUntilMs()
-            val leaseRemainingMs = if (leaseUntilMs > clockMs()) leaseUntilMs - clockMs() else 0L
+            val leaseRemainingMs = if (leaseUntilMs > nowMs) leaseUntilMs - nowMs else 0L
             if (leaseRemainingMs > 0L) {
                 // Time-based background idle only: a run-affinity keep-warm lease
                 // defers the unload to its deadline, then the normal unload fires.
@@ -770,7 +771,7 @@ internal class HtpLifecycleDefenseController(
                 unloadToken = nextUnloadToken++
                 unloadInFlightToken = unloadToken
                 unloadInFlightReason = UnloadReason.BACKGROUND_IDLE
-                elapsedMs = (clockMs() - backgroundEnteredAtMs).coerceAtLeast(0L)
+                elapsedMs = (nowMs - backgroundEnteredAtMs).coerceAtLeast(0L)
                 pendingReturnState = ReturnFromUnloadState(
                     reason = UnloadReason.BACKGROUND_IDLE,
                     showThermalNotice = false,

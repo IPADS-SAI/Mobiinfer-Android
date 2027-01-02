@@ -238,7 +238,11 @@ object ImageIdleReleaseController {
             val now = nowNs()
             val until = keepWarmUntilNs()
             if (until <= now) return 0L
-            return ((until - now + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+            val deltaNs = until - now
+            if (deltaNs <= 0L) return Long.MAX_VALUE / 1_000_000L
+            val wholeMs = deltaNs / 1_000_000L
+            val remNs = deltaNs % 1_000_000L
+            return (if (remNs > 0L) wholeMs + 1L else wholeMs).coerceAtLeast(1L)
         }
 
         fun onForeground() {
@@ -404,10 +408,8 @@ object ImageIdleReleaseController {
                         // A producer queued another same-stack run after this timer was
                         // armed: defer the time-based release to the bounded lease end.
                         // Immediate/pressure/background releases never reach this branch.
-                        val now = nowNs()
-                        val until = keepWarmUntilNs()
-                        if (until > now) {
-                            val remainingMs = ((until - now + 999_999L) / 1_000_000L).coerceAtLeast(1L)
+                        val remainingMs = leaseRemainingMs()
+                        if (remainingMs > 0L) {
                             val leaseLog = synchronized(lock) {
                                 if (generation != expectedGen) null
                                 else scheduleLocked(
@@ -417,8 +419,10 @@ object ImageIdleReleaseController {
                                     respectApiServer,
                                 )
                             }
-                            log("deferring $kind release ($reason): keep-warm lease active")
-                            leaseLog?.let(log)
+                            if (leaseLog != null) {
+                                log("deferring $kind release ($reason): keep-warm lease active")
+                                log(leaseLog)
+                            }
                             return@launch
                         }
                     }

@@ -188,4 +188,44 @@ class RunAffinityLeaseTest {
             scope.cancel()
         }
     }
+
+    @Test
+    fun nearMaxLongLeaseDeadlineDoesNotOverflowToImmediateRelease() = runBlocking {
+        val scope = CoroutineScope(Dispatchers.Default + SupervisorJob())
+        try {
+            val loaded = AtomicBoolean(true)
+            val reasons = Collections.synchronizedList(mutableListOf<String>())
+            val logs = Collections.synchronizedList(mutableListOf<String>())
+            val controller = ImageIdleReleaseController.Controller(
+                scope = scope,
+                idleTtlMs = 80L,
+                backgroundDelayMs = 80L,
+                retryDelayMs = 40L,
+                isImageApiRunning = { false },
+                isImageBusy = { false },
+                isImageLoaded = { loaded.get() },
+                releaseIdleImage = { reason ->
+                    reasons.add(reason)
+                    loaded.set(false)
+                    true
+                },
+                log = { logs.add(it) },
+                nowNs = { 0L },
+                keepWarmUntilNs = { Long.MAX_VALUE },
+            )
+
+            controller.onDrawStarted()
+            controller.onStandaloneDrawFinished()
+            delay(160L)
+            assertTrue("Near-Long.MAX_VALUE lease must not overflow to a 1ms release", loaded.get())
+            assertTrue(reasons.isEmpty())
+            assertTrue(
+                "Scheduled delay should remain large rather than collapsing to idleTtlMs",
+                logs.any { it.contains("scheduled IDLE_TTL release in 9223372036855ms") },
+            )
+            controller.onExplicitRelease()
+        } finally {
+            scope.cancel()
+        }
+    }
 }

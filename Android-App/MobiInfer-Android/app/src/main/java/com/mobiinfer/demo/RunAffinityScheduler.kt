@@ -84,8 +84,9 @@ class RunAffinityScheduler(
     fun submit(run: RunRequest) {
         require(run.id.isNotEmpty()) { "run id must not be empty" }
         require(run.dependencies.isEmpty() || run.id !in run.dependencies) { "run cannot depend on itself" }
-        require(pending.put(run.id, run) == null) { "duplicate run id ${run.id}" }
+        require(run.id !in pending) { "duplicate run id ${run.id}" }
         require(run.id !in completed) { "run id ${run.id} already completed" }
+        pending[run.id] = run
     }
 
     private fun isReady(run: RunRequest): Boolean = run.dependencies.all { it in completed }

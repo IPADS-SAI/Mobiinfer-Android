@@ -3,6 +3,7 @@ package com.mobiinfer.demo
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Test
 
 /** JVM unit tests for RunAffinityScheduler. */
@@ -73,5 +74,46 @@ class RunAffinitySchedulerTest {
         // Only the image run remains: no same-LLM run is queued to keep warm for.
         assertTrue(!s.hasQueuedSameStack(llm))
         assertTrue(s.hasReadySameStack(image))
+    }
+
+    @Test
+    fun duplicatePendingSubmitThrowsWithoutOverwritingOriginal() {
+        val s = RunAffinityScheduler()
+        val original = RunRequest("L0", llm, priority = 1, enqueuedAtNs = 10)
+        val duplicate = RunRequest("L0", image, priority = 99, enqueuedAtNs = 20)
+        s.submit(original)
+
+        try {
+            s.submit(duplicate)
+            fail("Expected IllegalArgumentException for duplicate pending run id")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message.orEmpty().contains("duplicate run id L0"))
+        }
+
+        assertEquals(1, s.pendingCount)
+        assertEquals(original, s.nextReady(100))
+    }
+
+    @Test
+    fun resubmittingCompletedRunIdThrowsWithoutReinsertingIntoPending() {
+        val s = RunAffinityScheduler()
+        val first = RunRequest("L0", llm, enqueuedAtNs = 0)
+        s.submit(first)
+        val ready = s.nextReady(0)!!
+        s.onRunStarted(ready)
+        s.onRunFinished(ready)
+        assertEquals(0, s.pendingCount)
+        assertEquals(1, s.completedCount)
+
+        try {
+            s.submit(RunRequest("L0", image, enqueuedAtNs = 50))
+            fail("Expected IllegalArgumentException for already-completed run id")
+        } catch (e: IllegalArgumentException) {
+            assertTrue(e.message.orEmpty().contains("already completed"))
+        }
+
+        assertEquals(0, s.pendingCount)
+        assertEquals(1, s.completedCount)
+        assertNull(s.nextReady(100))
     }
 }
