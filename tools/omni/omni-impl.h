@@ -4,8 +4,10 @@
 #include "duplex-cpu-budget.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 // Video speech gets at most four graph workers in total (callers included).
@@ -168,39 +170,441 @@ inline OmniFixedWindowMoeProfile omni_fixed_window_moe_profile(
     return {16, 0};
 }
 
-// Zero-extra-RAM non-uniform per-layer decode windows for 40-layer Qwen3.5/MiniCPM-o 5.5
-// fixed-window (!dma64) Hexagon LES at W=48 (exact sum = 40 * 48 = 1,920 cache slots).
-// Calibrated from SM8750 40-layer UFS miss profiles where L0-L3 account for ~44.5% of
-// demand misses while concentrated mid/tail layers saturate well below 48 slots.
-// Every layer width stays >= max(16, (draft_max + 1) * n_expert_used) so window_max_rows
-// never clamps below draft_max + 1.
-inline const char * omni_fixed_window_layer_windows(
+// Zero-extra-RAM non-uniform per-layer decode window planner for 40-layer
+// Qwen3.5 / MiniCPM-o 5.5 fixed-window (!dma64) Hexagon LES across arbitrary
+// cache window budgets (e.g., W=32, 48, 56, 64, 80, ...).
+//
+// Calibrated from 40-layer UFS miss profiles where L0-L3 account for ~44.5% of
+// demand misses while 18 concentrated mid/tail layers saturate well below
+// uniform width. Applies an exact bounded zero-sum integer shift from uniform
+// W (water-filled onto [min_width, max_width] with Hamilton largest-remainder
+// rounding) so:
+//   - sum(widths) == n_layers * window (exact zero extra RAM);
+//   - min(widths) >= max(3 * n_expert_used, (draft_max + 1) * n_expert_used)
+//     so window_max_rows never clamps below draft_max + 1 and cold layers never
+//     drop into the 16-slot thrashing cliff (2 * top-k);
+//   - no cold layer is trimmed by more than 2 * n_expert_used (16 slots),
+//     preventing mid/tail working-set starvation at larger windows (e.g., W=64);
+//   - max(widths) <= n_expert - n_expert_used (leaves lookahead headroom);
+//   - W=48 with draft_max <= 3 reproduces the exact SM8750-verified profile;
+//   - out-of-scope geometries or insufficient slack cleanly return empty
+//     (uniform fallback).
+inline std::vector<int> omni_fixed_window_layer_widths(
         int window, int draft_max, int n_layers, int n_expert, int n_expert_used) {
-    if (window != 48 || n_layers != 40 || n_expert != 256 || n_expert_used != 8 || draft_max < 0) {
-        return nullptr;
+    constexpr int kExpectedLayers = 40;
+    constexpr int kExpectedExperts = 256;
+    constexpr int kExpectedExpertUsed = 8;
+    if (n_layers != kExpectedLayers || n_expert != kExpectedExperts ||
+        n_expert_used != kExpectedExpertUsed || window <= 0 || draft_max < 0) {
+        return {};
     }
-    // draft_max <= 3 requires min_width >= 32 (4 verify rows * 8 experts/row).
-    // Boosts L0-L2 (+56), L3 (+40), L4/L5/L10/L11 (+16), L6/L22 (+8) = +288;
-    // trims 18 concentrated layers by -16 (to 32) = -288. Exact sum = 1,920.
-    static constexpr const char kW48Min32[] =
-        "0:104,1:104,2:104,3:88,4:64,5:64,6:56,10:64,11:64,22:56,"
-        "13:32,14:32,15:32,16:32,17:32,18:32,19:32,20:32,21:32,"
-        "24:32,25:32,26:32,27:32,28:32,29:32,36:32,37:32,38:32";
-    // draft_max == 4 requires min_width >= 40 (5 verify rows * 8 experts/row).
-    // Boosts L0-L2 (+32), L3 (+24), L4/L5/L10/L11 (+16), L6/L22 (+8) = +200;
-    // trims 25 concentrated layers by -8 (to 40) = -200. Exact sum = 1,920.
-    static constexpr const char kW48Min40[] =
-        "0:80,1:80,2:80,3:72,4:64,5:64,6:56,10:64,11:64,22:56,"
-        "8:40,9:40,13:40,14:40,15:40,16:40,17:40,18:40,19:40,20:40,21:40,"
-        "23:40,24:40,25:40,26:40,27:40,28:40,29:40,30:40,31:40,32:40,"
-        "35:40,36:40,37:40,38:40";
-    if (draft_max <= 3) {
-        return kW48Min32;
+
+    const int64_t min_w = std::max<int64_t>(
+        3LL * n_expert_used,
+        (static_cast<int64_t>(draft_max) + 1) * n_expert_used);
+    const int64_t max_w = static_cast<int64_t>(n_expert) - n_expert_used;
+    if (window <= min_w || window >= max_w) {
+        return {};
     }
-    if (draft_max == 4) {
-        return kW48Min40;
+
+    // Preserve the SM8750-verified W=48, K=4 profile (kW48Min40: +200 slots across
+    // L0-L6/L10-L11/L22 funded by trimming 25 concentrated layers by -8 to 40).
+    if (window == 48 && draft_max == 4) {
+        return {
+            80, 80, 80, 72, 64, 64, 56, 48, 40, 40,
+            64, 64, 48, 40, 40, 40, 40, 40, 40, 40,
+            40, 40, 56, 40, 40, 40, 40, 40, 40, 40,
+            40, 40, 40, 48, 48, 40, 40, 40, 40, 48,
+        };
     }
-    return nullptr;
+
+    // Calibrated zero-sum per-layer reference deltas (at W=48, K<=3):
+    //   L0-L2: +56, L3: +40, L4/L5/L10/L11: +16, L6/L22: +8 (+288 total);
+    //   12 neutral layers: 0; 18 concentrated cold layers: -16 (-288 total).
+    static constexpr std::array<int64_t, kExpectedLayers> kRefDelta = {
+         56,  56,  56,  40,  16,  16,   8,   0,   0,   0,
+         16,  16,   0, -16, -16, -16, -16, -16, -16, -16,
+        -16, -16,   8,   0, -16, -16, -16, -16, -16, -16,
+          0,   0,   0,   0,   0,   0, -16, -16, -16,   0,
+    };
+
+    std::vector<int> hot_layers;
+    std::vector<int> cold_layers;
+    hot_layers.reserve(10);
+    cold_layers.reserve(18);
+    for (int i = 0; i < kExpectedLayers; ++i) {
+        if (kRefDelta[i] > 0) {
+            hot_layers.push_back(i);
+        } else if (kRefDelta[i] < 0) {
+            cold_layers.push_back(i);
+        }
+    }
+
+    const int64_t step = (window % n_expert_used == 0 &&
+                          min_w % n_expert_used == 0 &&
+                          max_w % n_expert_used == 0)
+        ? n_expert_used : 1;
+    const int64_t max_cut_u = std::min<int64_t>(2LL * n_expert_used, window - min_w) / step;
+    const int64_t hot_cap_u = (max_w - window) / step;
+    if (max_cut_u <= 0 || hot_cap_u <= 0) {
+        return {};
+    }
+
+    const int64_t transfer_u = std::min<int64_t>(
+        static_cast<int64_t>(cold_layers.size()) * max_cut_u,
+        static_cast<int64_t>(hot_layers.size()) * hot_cap_u);
+    if (transfer_u <= 0) {
+        return {};
+    }
+
+    std::vector<int> widths(kExpectedLayers, window);
+
+    // 1. Trim transfer_u units evenly across the 18 cold layers (always >= min_w and >= W - 16).
+    const int64_t n_cold = static_cast<int64_t>(cold_layers.size());
+    const int64_t base_cut_u = transfer_u / n_cold;
+    const int64_t extra_cut_u = transfer_u % n_cold;
+    for (int64_t rank = 0; rank < n_cold; ++rank) {
+        const int64_t cut_u = base_cut_u + (rank < extra_cut_u ? 1 : 0);
+        widths[cold_layers[static_cast<size_t>(rank)]] -= static_cast<int>(cut_u * step);
+    }
+
+    // 2. Distribute +transfer_u units across the 10 hot layers via exact monotone
+    //    water-filling capped at hot_cap_u with Hamilton largest-remainder rounding.
+    const size_t n_hot = hot_layers.size();
+    std::vector<bool> fixed(n_hot, false);
+    std::vector<int64_t> add_u(n_hot, 0);
+    int64_t rem_u = transfer_u;
+    for (;;) {
+        int64_t sum_w = 0;
+        for (size_t j = 0; j < n_hot; ++j) {
+            if (!fixed[j]) {
+                sum_w += kRefDelta[hot_layers[j]];
+            }
+        }
+        if (sum_w <= 0) {
+            break;
+        }
+        const int64_t iter_rem = rem_u;
+        const int64_t hi_bound = hot_cap_u * sum_w;
+        bool changed = false;
+        for (size_t j = 0; j < n_hot; ++j) {
+            if (fixed[j]) {
+                continue;
+            }
+            if (iter_rem * kRefDelta[hot_layers[j]] >= hi_bound) {
+                add_u[j] = hot_cap_u;
+                fixed[j] = true;
+                rem_u -= hot_cap_u;
+                changed = true;
+            }
+        }
+        if (!changed) {
+            break;
+        }
+    }
+
+    int64_t active_sum_w = 0;
+    for (size_t j = 0; j < n_hot; ++j) {
+        if (!fixed[j]) {
+            active_sum_w += kRefDelta[hot_layers[j]];
+        }
+    }
+    if (active_sum_w > 0) {
+        struct RemainderEntry {
+            int64_t rem;
+            int64_t weight;
+            int     layer;
+            size_t  idx;
+        };
+        std::vector<RemainderEntry> active;
+        active.reserve(n_hot);
+        int64_t used = 0;
+        for (size_t j = 0; j < n_hot; ++j) {
+            if (fixed[j]) {
+                continue;
+            }
+            const int64_t w_j = kRefDelta[hot_layers[j]];
+            const int64_t num = rem_u * w_j;
+            const int64_t q = std::min<int64_t>(num / active_sum_w, hot_cap_u);
+            const int64_t r = num % active_sum_w;
+            add_u[j] = q;
+            used += q;
+            active.push_back({r, w_j, hot_layers[j], j});
+        }
+        int64_t leftover = rem_u - used;
+        if (leftover > 0) {
+            std::sort(active.begin(), active.end(), [](const RemainderEntry & a, const RemainderEntry & b) {
+                if (a.rem != b.rem) return a.rem > b.rem;
+                if (a.weight != b.weight) return a.weight > b.weight;
+                return a.layer < b.layer;
+            });
+            for (const auto & entry : active) {
+                if (leftover <= 0) {
+                    break;
+                }
+                if (add_u[entry.idx] < hot_cap_u) {
+                    add_u[entry.idx] += 1;
+                    --leftover;
+                }
+            }
+        }
+        if (leftover != 0) {
+            return {};
+        }
+    } else if (rem_u != 0) {
+        return {};
+    }
+
+    for (size_t j = 0; j < n_hot; ++j) {
+        widths[hot_layers[j]] += static_cast<int>(add_u[j] * step);
+    }
+
+    int64_t total_slots = 0;
+    bool any_nonuniform = false;
+    for (int i = 0; i < kExpectedLayers; ++i) {
+        if (widths[i] < min_w || widths[i] > max_w) {
+            return {};
+        }
+        total_slots += widths[i];
+        if (widths[i] != window) {
+            any_nonuniform = true;
+        }
+    }
+    if (!any_nonuniform || total_slots != static_cast<int64_t>(kExpectedLayers) * window) {
+        return {};
+    }
+    return widths;
+}
+
+inline std::string omni_fixed_window_layer_windows(
+        int window, int draft_max, int n_layers, int n_expert, int n_expert_used) {
+    const std::vector<int> widths = omni_fixed_window_layer_widths(
+        window, draft_max, n_layers, n_expert, n_expert_used);
+    if (widths.empty()) {
+        return {};
+    }
+    std::string spec;
+    spec.reserve(widths.size() * 7);
+    for (size_t i = 0; i < widths.size(); ++i) {
+        if (widths[i] == window) {
+            continue;
+        }
+        if (!spec.empty()) {
+            spec.push_back(',');
+        }
+        spec += std::to_string(i);
+        spec.push_back(':');
+        spec += std::to_string(widths[i]);
+    }
+    return spec;
+}
+
+// Resolve persistent per-layer hot-expert history file path for standalone Omni
+// MoE sessions, matching MoeRuntime's `<stem>.moe_hot_experts.v1.prewarm`
+// naming in the model's directory so chat and duplex share warm history when
+// writable, and falling back to persistent model_dir / experts parent then
+// persistent cache_dir (disambiguated by a cross-session stable FNV-1a tag)
+// when llm_path resides in a read-only directory.
+//
+// Ephemeral session sidecar views (Android `<cacheDir>/omni-sidecars-<UUID>`
+// or any strict subdirectory under `cache_dir`) are strictly excluded so hot
+// history is never written into a view deleted on session close, and random
+// UUID view paths are never hashed into the cache filename.
+// Returns empty string when no persistent writable directory is available.
+template <typename IsWritableDirFn>
+inline std::string omni_resolve_hot_cache_path(
+        const std::string & llm_path,
+        const std::string & model_dir,
+        const std::string & cache_dir,
+        const std::string & experts_dir,
+        const std::string & canonical_llm_path,
+        IsWritableDirFn is_writable_dir) {
+    auto trim_trailing_seps = [](std::string dir) {
+        while (dir.size() > 1 && (dir.back() == '/' || dir.back() == '\\')) {
+            dir.pop_back();
+        }
+        return dir;
+    };
+    auto parent_of = [&](const std::string & path) {
+        const std::string norm = trim_trailing_seps(path);
+        const size_t slash = norm.find_last_of("/\\");
+        if (slash == std::string::npos) {
+            return std::string();
+        }
+        return slash == 0 ? std::string("/") : trim_trailing_seps(norm.substr(0, slash));
+    };
+    auto join_dir_file = [](const std::string & dir, const std::string & file) {
+        if (dir.empty()) {
+            return file;
+        }
+        if (dir.back() == '/' || dir.back() == '\\') {
+            return dir + file;
+        }
+        return dir + "/" + file;
+    };
+    auto has_ephemeral_sidecar_component = [](const std::string & path) {
+        constexpr const char * kViewPrefix = "omni-sidecars-";
+        constexpr size_t kViewPrefixLen = 14;
+        size_t pos = 0;
+        while (pos < path.size()) {
+            while (pos < path.size() && (path[pos] == '/' || path[pos] == '\\')) {
+                ++pos;
+            }
+            if (pos >= path.size()) {
+                break;
+            }
+            size_t end = path.find_first_of("/\\", pos);
+            if (end == std::string::npos) {
+                end = path.size();
+            }
+            if (end - pos >= kViewPrefixLen &&
+                path.compare(pos, kViewPrefixLen, kViewPrefix) == 0) {
+                return true;
+            }
+            pos = end;
+        }
+        return false;
+    };
+
+    const std::string norm_cache_dir = trim_trailing_seps(cache_dir);
+    auto is_ephemeral_view_dir = [&](const std::string & dir) {
+        if (dir.empty()) {
+            return false;
+        }
+        const std::string norm = trim_trailing_seps(dir);
+        if (has_ephemeral_sidecar_component(norm)) {
+            return true;
+        }
+        // Any strict subdirectory under cache_dir is treated as transient session storage;
+        // persistent cache fallback always lands directly in norm_cache_dir itself.
+        if (!norm_cache_dir.empty() && norm.size() > norm_cache_dir.size() &&
+            norm.compare(0, norm_cache_dir.size(), norm_cache_dir) == 0) {
+            const char sep = (norm_cache_dir.back() == '/' || norm_cache_dir.back() == '\\')
+                ? '/' : norm[norm_cache_dir.size()];
+            if (sep == '/' || sep == '\\') {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    const std::string norm_llm = trim_trailing_seps(llm_path);
+    const size_t slash = norm_llm.find_last_of("/\\");
+    const std::string llm_parent = (slash == std::string::npos)
+        ? std::string()
+        : (slash == 0 ? std::string("/") : trim_trailing_seps(norm_llm.substr(0, slash)));
+    const std::string base = (slash == std::string::npos)
+        ? norm_llm
+        : norm_llm.substr(slash + 1);
+    std::string stem;
+    if (base == "." || base == "..") {
+        stem = base;
+    } else {
+        const size_t dot = base.find_last_of('.');
+        stem = (dot != std::string::npos && dot > 0) ? base.substr(0, dot) : base;
+    }
+    const bool valid_stem = !stem.empty() && stem != "." && stem != "..";
+    const std::string hc_filename = valid_stem
+        ? (stem + ".moe_hot_experts.v1.prewarm")
+        : std::string("moe_hot_experts.v1.prewarm");
+
+    const std::string norm_model_dir = trim_trailing_seps(model_dir);
+    const std::string norm_experts_dir = trim_trailing_seps(experts_dir);
+    const std::string canon_llm_parent = parent_of(canonical_llm_path);
+
+    // Prefer the canonical (symlink-resolved) LLM parent when available and persistent,
+    // otherwise the literal LLM parent if it is not inside an ephemeral sidecar view.
+    std::string persistent_llm_parent;
+    if (!canon_llm_parent.empty() && !is_ephemeral_view_dir(canon_llm_parent)) {
+        persistent_llm_parent = canon_llm_parent;
+    } else if (!llm_parent.empty() && !is_ephemeral_view_dir(llm_parent)) {
+        persistent_llm_parent = llm_parent;
+    }
+
+    const std::string persistent_model_dir =
+        (!norm_model_dir.empty() && !is_ephemeral_view_dir(norm_model_dir))
+            ? norm_model_dir : std::string();
+    const std::string persistent_experts_dir =
+        (!norm_experts_dir.empty() && !is_ephemeral_view_dir(norm_experts_dir))
+            ? norm_experts_dir : std::string();
+    const std::string persistent_experts_parent = !persistent_experts_dir.empty()
+        ? parent_of(persistent_experts_dir) : std::string();
+
+    // Build ordered deduplicated persistent model-side candidates.
+    std::vector<std::string> candidates;
+    auto push_candidate = [&](const std::string & dir) {
+        if (dir.empty() || is_ephemeral_view_dir(dir)) {
+            return;
+        }
+        if (std::find(candidates.begin(), candidates.end(), dir) == candidates.end()) {
+            candidates.push_back(dir);
+        }
+    };
+
+    push_candidate(persistent_llm_parent);
+
+    // When isolateLlm hard-linked llm_path into an ephemeral view (so canonical resolution
+    // remains inside the view), recover the real model directory from persistent experts_dir
+    // (preserving any relative subdir such as `models/` inside the view).
+    if (persistent_llm_parent.empty() && !persistent_experts_parent.empty() &&
+        !is_ephemeral_view_dir(persistent_experts_parent)) {
+        if (!norm_model_dir.empty() && llm_parent.size() > norm_model_dir.size() &&
+            llm_parent.compare(0, norm_model_dir.size(), norm_model_dir) == 0 &&
+            (llm_parent[norm_model_dir.size()] == '/' || llm_parent[norm_model_dir.size()] == '\\')) {
+            const std::string rel_subdir = llm_parent.substr(norm_model_dir.size() + 1);
+            if (!rel_subdir.empty() && !has_ephemeral_sidecar_component(rel_subdir)) {
+                push_candidate(join_dir_file(persistent_experts_parent, rel_subdir));
+            }
+        }
+        push_candidate(persistent_experts_parent);
+    }
+
+    push_candidate(persistent_model_dir);
+    push_candidate(persistent_experts_parent);
+
+    for (const std::string & dir : candidates) {
+        if (is_writable_dir(dir)) {
+            return join_dir_file(dir, hc_filename);
+        }
+    }
+
+    // Persistent cache_dir root fallback (never an ephemeral sidecar view).
+    if (!norm_cache_dir.empty() && !has_ephemeral_sidecar_component(norm_cache_dir) &&
+        is_writable_dir(norm_cache_dir)) {
+        // Hash only cross-session stable non-ephemeral identity (never a UUID sidecar view).
+        const std::string & stable_identity = !persistent_llm_parent.empty()
+            ? persistent_llm_parent
+            : (!persistent_experts_dir.empty() ? persistent_experts_dir : persistent_model_dir);
+        if (!stable_identity.empty()) {
+            uint32_t hash = 2166136261u;
+            for (unsigned char ch : stable_identity) {
+                hash ^= static_cast<uint32_t>(ch);
+                hash *= 16777619u;
+            }
+            static constexpr char kHex[] = "0123456789abcdef";
+            std::string tag(8, '0');
+            for (int i = 7; i >= 0; --i) {
+                tag[static_cast<size_t>(i)] = kHex[hash & 0xFu];
+                hash >>= 4;
+            }
+            const std::string disambiguated = valid_stem
+                ? (stem + "." + tag + ".moe_hot_experts.v1.prewarm")
+                : (tag + ".moe_hot_experts.v1.prewarm");
+            return join_dir_file(norm_cache_dir, disambiguated);
+        }
+        return join_dir_file(norm_cache_dir, hc_filename);
+    }
+    return {};
+}
+
+template <typename IsWritableDirFn>
+inline std::string omni_resolve_hot_cache_path(
+        const std::string & llm_path,
+        const std::string & model_dir,
+        const std::string & cache_dir,
+        IsWritableDirFn is_writable_dir) {
+    return omni_resolve_hot_cache_path(
+        llm_path, model_dir, cache_dir, std::string(), std::string(), is_writable_dir);
 }
 
 struct OmniPrefillBatchProfile {

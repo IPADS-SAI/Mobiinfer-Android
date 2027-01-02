@@ -7756,6 +7756,11 @@ void omni_prepare_for_reuse(struct omni_context * ctx_omni) {
     if (ctx_omni->ctx_audio) {
         audition_reset_streaming_mel_state(ctx_omni->ctx_audio);
     }
+    if (ctx_omni->ctx_llama != nullptr) {
+        // Persist learned per-layer hot-expert history once all duplex/LLM workers
+        // have joined so sessions kept alive for reuse survive process termination.
+        llama_moe_save_hot_cache(ctx_omni->ctx_llama, /*force=*/true);
+    }
     omni_speculative_reset(ctx_omni);
     {
         std::lock_guard<std::mutex> tlock(ctx_omni->text_mtx);
@@ -7916,6 +7921,10 @@ void omni_free(struct omni_context * ctx_omni) {
         omni_free_context_threadpool(ctx_omni->ctx_llama);
         llama_free(ctx_omni->ctx_llama);
         llama_free_model(ctx_omni->model);
+    } else if (ctx_omni->ctx_llama != nullptr) {
+        // Borrowed contexts outlive omni_free(); flush learned duplex hot-expert
+        // history now while all Omni worker threads are stopped.
+        llama_moe_save_hot_cache(ctx_omni->ctx_llama, /*force=*/true);
     }
     common_sampler_free(ctx_omni->ctx_sampler);
     // delete ctx_omni->ctx_tts;

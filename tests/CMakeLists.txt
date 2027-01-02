@@ -1316,6 +1316,21 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     target_compile_features(test-minicpmo-duplex-safety PRIVATE cxx_std_17)
     llama_test(test-minicpmo-duplex-safety)
     set_tests_properties(test-minicpmo-duplex-safety PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
+
+    add_executable(test-omni-duplex-moe-prewarm test-omni-duplex-moe-prewarm.cpp)
+    target_include_directories(test-omni-duplex-moe-prewarm PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${PROJECT_SOURCE_DIR}/src
+        ${PROJECT_SOURCE_DIR}/include
+        ${PROJECT_SOURCE_DIR}/ggml/include
+        ${PROJECT_SOURCE_DIR}/vendor
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni)
+    target_link_libraries(test-omni-duplex-moe-prewarm PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-omni-duplex-moe-prewarm PRIVATE cxx_std_17)
+    llama_test(test-omni-duplex-moe-prewarm)
+    set_tests_properties(test-omni-duplex-moe-prewarm PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS)
@@ -1829,6 +1844,7 @@ set(MOBI_L0_CTESTS
     test-clip-graph-cache
     test-omni-async-pipeline
     test-omni-audio-precision
+    test-omni-duplex-moe-prewarm
     test-omni-hift-upsample-fold
     test-omni-tts-cond-cache
     test-opbuf-mask
