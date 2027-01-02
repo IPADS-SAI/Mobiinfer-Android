@@ -3877,7 +3877,7 @@ bool prefill_with_emb_tts(struct omni_context* ctx_omni, common_params* params, 
         return false;
     }
     
-    // Only simplex replays the saved condition at its first audio token.
+    // Save simplex condition metadata.
     if (!ctx_omni->duplex_mode && !ctx_omni->tts_condition_saved) {
         ctx_omni->tts_condition_embeddings.resize(n_pos * n_embd);
         std::memcpy(ctx_omni->tts_condition_embeddings.data(), embed, n_pos * n_embd * sizeof(float));
@@ -4160,23 +4160,9 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
         print_with_timestamp("TTS simplex: is_audio_bos=true (first audio token)\n");
     }
     
-    // Re-forward condition for first audio token
-    if (is_audio_bos && ctx_omni->tts_condition_saved && ctx_omni->tts_condition_length > 0) {
-        llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama);
-        if (mem) {
-            llama_memory_seq_rm(mem, 0, 0, -1);
-        }
-        int condition_n_past = 0;
-        if (!prefill_with_emb_tts(ctx_omni, params, 
-                                 ctx_omni->tts_condition_embeddings.data(), 
-                                 ctx_omni->tts_condition_length, 
-                                 params->n_batch, 
-                                 &condition_n_past)) {
-            LOG_ERR("TTS simplex: Failed to re-forward condition\n");
-            return 0;
-        }
-        *n_past_tts = condition_n_past;
-    }
+    // The caller has already evaluated this chunk (or the final text EOS/BOS).
+    // Empty audio history can also mean that earlier text chunks emitted EOS
+    // immediately; clearing KV here would discard their conditioning.
     
     // 使用 head_code 层计算 audio logits
     const float * hidden_state = llama_get_embeddings_ith(ctx_omni->ctx_tts_llama, -1);
