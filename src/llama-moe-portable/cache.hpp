@@ -1,5 +1,6 @@
 #pragma once
 
+#include "block_pool.hpp"
 #include "provider.hpp"
 #include "llama-moe-adaptive-prefetch.h"
 #include "llama-moe-prefill-io.h"
@@ -24,11 +25,8 @@ namespace portable_moe {
 // the next prepare. The CPU backend serializes operators sharing a provider.
 class Cache {
     enum class State { empty, queued, reading, ready, failed };
-    struct Release {
-        void operator()(uint8_t * p) const noexcept { ::operator delete(p, std::align_val_t(64)); }
-    };
     struct Block {
-        std::unique_ptr<uint8_t, Release> bytes;
+        BlockAllocation alloc;
         std::atomic<State> state{State::empty};
         size_t layer = 0, expert = 0;
         bool predicted = false, prefilled = false;
@@ -58,6 +56,7 @@ class Cache {
     std::vector<uint8_t> trim_protected_slots_;
     std::vector<int32_t> trim_evicted_;
     size_t used_ = 0;
+    std::shared_ptr<BlockAllocator> allocator_;
 
     mutable std::mutex mu_;
     std::condition_variable work_, done_;
@@ -94,13 +93,34 @@ class Cache {
         std::array<size_t, 8> expert{};
     };
 
+    BlockAllocation allocate_block(const std::shared_ptr<BlockAllocator> & alloc_ref) const noexcept {
+        if (alloc_ref) {
+            BlockAllocation a = alloc_ref->allocate(index_.max_expert_bytes);
+            if (a) return a;
+        }
+        auto * raw = static_cast<uint8_t *>(
+            ::operator new(index_.max_expert_bytes, std::align_val_t(64), std::nothrow));
+        if (!raw) return {};
+        try {
+            BlockAllocation a{};
+            a.data = raw;
+            a.owner = std::shared_ptr<void>(raw, [](void * p) noexcept {
+                ::operator delete(p, std::align_val_t(64));
+            });
+            return a;
+        } catch (...) {
+            ::operator delete(raw, std::align_val_t(64));
+            return {};
+        }
+    }
+
     ActiveJob begin_job_locked(Job job) noexcept {
         ActiveJob active{};
         active.job = job;
         for (size_t i = 0; i < job.count; ++i) {
             Block * b = job.blocks[i];
             b->state.store(State::reading, std::memory_order_release);
-            active.dst[i] = b->bytes.get();
+            active.dst[i] = b->alloc.data;
             active.layer[i] = b->layer;
             active.expert[i] = b->expert;
         }
@@ -111,13 +131,26 @@ class Cache {
     // read can leave every destination partial, so retry every member.
     void execute(ActiveJob active) noexcept {
         const size_t count = active.job.count;
-        std::array<std::unique_ptr<uint8_t, Release>, 8> fresh{};
-        bool need_publish = false;
+        std::array<BlockAllocation, 8> fresh{};
+        bool need_alloc = false;
         for (size_t i = 0; i < count; ++i) {
             if (!active.dst[i]) {
-                fresh[i].reset(static_cast<uint8_t *>(::operator new(
-                    index_.max_expert_bytes, std::align_val_t(64), std::nothrow)));
-                if (fresh[i]) need_publish = true;
+                need_alloc = true;
+                break;
+            }
+        }
+        bool need_publish = false;
+        if (need_alloc) {
+            std::shared_ptr<BlockAllocator> alloc_ref;
+            {
+                std::lock_guard<std::mutex> guard(mu_);
+                alloc_ref = allocator_;
+            }
+            for (size_t i = 0; i < count; ++i) {
+                if (!active.dst[i]) {
+                    fresh[i] = allocate_block(alloc_ref);
+                    if (fresh[i]) need_publish = true;
+                }
             }
         }
         if (need_publish) {
@@ -125,10 +158,10 @@ class Cache {
             for (size_t i = 0; i < count; ++i) {
                 if (fresh[i]) {
                     Block * b = active.job.blocks[i];
-                    if (!b->bytes) {
-                        b->bytes = std::move(fresh[i]);
+                    if (!b->alloc) {
+                        b->alloc = std::move(fresh[i]);
                     }
-                    active.dst[i] = b->bytes.get();
+                    active.dst[i] = b->alloc.data;
                 }
             }
         }
@@ -252,7 +285,7 @@ class Cache {
     size_t count_allocated_blocks_locked() const noexcept {
         size_t n = 0;
         for (size_t i = 0; i < total_blocks_; ++i) {
-            if (blocks_[i].bytes) ++n;
+            if (blocks_[i].alloc) ++n;
         }
         return n;
     }
@@ -260,7 +293,7 @@ class Cache {
     size_t count_allocated_slots_locked() const noexcept {
         size_t n = 0;
         for (size_t i = 0; i < capacity_; ++i) {
-            if (slots_[i]->bytes && policy_.slot_occupied(int32_t(i))) ++n;
+            if (slots_[i]->alloc && policy_.slot_occupied(int32_t(i))) ++n;
         }
         return n;
     }
@@ -368,7 +401,7 @@ class Cache {
         // and allocated slot counts remain consistent even when returning early.
         for (size_t i = 0; i < capacity_; ++i) {
             Block * b = slots_[i];
-            if (b->pending() || b->bytes) continue;
+            if (b->pending() || b->alloc) continue;
             if (protect_selected && trim_selected_mark_[block_index(b)]) continue;
             if (policy_.evict_slot(int32_t(i))) {
                 if (trim_selected_mark_[block_index(b)]) clear_selected_block_locked(b);
@@ -400,8 +433,8 @@ class Cache {
                 b->predicted = false;
                 b->prefilled = false;
                 b->state.store(State::empty, std::memory_order_release);
-                if (b->bytes) {
-                    b->bytes.reset();
+                if (b->alloc) {
+                    b->alloc.reset();
                     cur_bytes -= block_bytes;
                     ++freed_blocks;
                     ++result.scratch_released;
@@ -426,8 +459,8 @@ class Cache {
                 b->predicted = false;
                 b->prefilled = false;
                 b->state.store(State::empty, std::memory_order_release);
-                if (b->bytes) {
-                    b->bytes.reset();
+                if (b->alloc) {
+                    b->alloc.reset();
                     cur_bytes -= block_bytes;
                     ++freed_blocks;
                     ++result.scratch_released;
@@ -443,8 +476,8 @@ class Cache {
                 b->predicted = false;
                 b->prefilled = false;
                 b->state.store(State::empty, std::memory_order_release);
-                if (b->bytes) {
-                    b->bytes.reset();
+                if (b->alloc) {
+                    b->alloc.reset();
                     cur_bytes -= block_bytes;
                     ++freed_blocks;
                 }
@@ -480,8 +513,8 @@ class Cache {
                         b->prefilled = false;
                         b->state.store(State::empty, std::memory_order_release);
                         ++result.slots_evicted;
-                        if (b->bytes) {
-                            b->bytes.reset();
+                        if (b->alloc) {
+                            b->alloc.reset();
                             cur_bytes -= block_bytes;
                             ++freed_blocks;
                         }
@@ -536,7 +569,14 @@ public:
         return ScopedPin(this);
     }
 
-    Cache(const ExpertIndex & index, const ProviderOptions & opt)
+    struct BlockView {
+        const uint8_t * bytes = nullptr;
+        uint64_t gpu_addr = 0;
+        uint64_t device_gen = 0;
+    };
+
+    Cache(const ExpertIndex & index, const ProviderOptions & opt,
+          std::shared_ptr<BlockAllocator> allocator = nullptr)
         : index_(index), options_(opt),
           hints_count_(opt.readers ? std::min(opt.prefetch_limit, index.max_experts) : 0),
           capacity_(capacity(index, opt, hints_count_)),
@@ -546,7 +586,8 @@ public:
           blocks_(new Block[total_blocks_]),
           slots_(capacity_), scratch_(index.max_experts), hints_(hints_count_),
           selected_(index.max_experts), mask_(index.max_experts), warmed_(index.layers.size()),
-          trim_selected_mark_(total_blocks_), trim_protected_slots_(capacity_) {
+          trim_selected_mark_(total_blocks_), trim_protected_slots_(capacity_),
+          allocator_(std::move(allocator)) {
         Block * next = blocks_.get();
         for (auto * list : {&slots_, &scratch_, &hints_}) {
             for (auto & ptr : *list) ptr = next++;
@@ -678,10 +719,10 @@ public:
         return block && block->state.load(std::memory_order_acquire) == State::ready;
     }
 
-    const uint8_t * get(size_t expert) {
+    BlockView get_view(size_t expert) {
         std::unique_lock<std::mutex> lock(mu_);
         auto * block = expert < selected_.size() ? selected_[expert] : nullptr;
-        if (!block) return nullptr;
+        if (!block) return {};
         if (block->pending()) {
             using Clock = std::chrono::steady_clock;
             if (waiting_++ == 0) wait_start_ = Clock::now();
@@ -690,7 +731,14 @@ public:
                 stats_.wait_us += std::chrono::duration<double, std::micro>(Clock::now() - wait_start_).count();
             }
         }
-        return block->state.load(std::memory_order_acquire) == State::ready ? block->bytes.get() : nullptr;
+        if (block->state.load(std::memory_order_acquire) != State::ready || !block->alloc.data) {
+            return {};
+        }
+        return {block->alloc.data, block->alloc.gpu_addr, block->alloc.device_gen};
+    }
+
+    const uint8_t * get(size_t expert) {
+        return get_view(expert).bytes;
     }
 
     size_t depth() const {

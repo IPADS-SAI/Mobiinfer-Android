@@ -1,143 +1,369 @@
 #version 450
-// Q2_K or Q3_K x Q8_K decode. Only Vulkan 1.0 integer and floating-point
-// operations are used. The host validates WIDTH and BLOCKS.
+// Quantized matrix-vector decode for portable MoE experts:
+// Q2_K, Q3_K, Q4_K, Q5_K, Q6_K (with Q8_K activations) and Q4_0 (with aligned Q8_0 activations).
+// Compiles both for core Vulkan 1.0 staging (default) and Vulkan 1.2 zero-copy
+// buffer_device_address + subgroup shuffle (-DMOE_BDA=1 -DMOE_SUBGROUP=1).
+#ifdef MOE_BDA
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#endif
+#ifdef MOE_SUBGROUP
+#extension GL_KHR_shader_subgroup_shuffle : require
+#endif
+
 layout(local_size_x=64) in;
 layout(constant_id=0) const uint WIDTH=1u;
 layout(constant_id=1) const uint BLOCKS=1u;
+layout(constant_id=2) const uint PARTS=1u;
+
+#ifdef MOE_BDA
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer WeightBuf { uint w[]; };
+layout(buffer_reference, std430, buffer_reference_align=4) readonly buffer WeightVec4 { uvec4 v[]; };
+layout(set=0,binding=0,std430) readonly buffer WeightAddrs { uint64_t addrs[]; };
+#else
 layout(set=0,binding=0,std430) readonly buffer Weights { uint w[]; };
+#endif
 layout(set=0,binding=1,std430) readonly buffer Activations { uint x[]; };
 layout(set=0,binding=2,std430) writeonly buffer Result { float y[]; };
 layout(push_constant) uniform Params { uint rows; uint xstride; uint n; } p;
-shared ivec2 dots[64];
-shared vec2 scales[64];
 
-#ifdef MOE_Q3_K
-// Each Q3_K block occupies 55 half-words. Read aligned uint words and
-// reconstruct the 4-byte fields even when the block begins at byte 2.
-uint load4(uint base, uint i, bool odd) {
-    uint lo=w[base+i];
-    return odd ? (lo>>16u)|(w[base+i+1u]<<16u) : lo;
-}
-uvec4 load16(uint base, uint i, bool odd) {
-    return uvec4(load4(base,i,odd),load4(base,i+1u,odd),load4(base,i+2u,odd),load4(base,i+3u,odd));
-}
+#ifndef MOE_SUBGROUP
+shared float s_sum[64];
 #endif
 
-// In modulo-2^32 arithmetic, (q0+2^16 q2)*(v2+2^16 v0) places
+// In modulo-2^32 arithmetic, (q0 + 2^16*q2) * (v2 + 2^16*v0) places
 // q0*v0 + q2*v2 in the high half, with q0*v2 as a signed residual.
-// Do the same with odd bytes. Accumulate four words before rounding.
-// The total residual magnitude is <= 8*7*128, safely below 2^15.
-uint packed4(uint a,uint b) {
-#ifdef MOE_Q3_K
-    const uint mask=0x00070007u;
-#else
-    const uint mask=0x00030003u;
-#endif
-    uint even=uint(bitfieldExtract(int(b),16,8)+(int(b<<24u)>>8));
-    uint odd=uint((int(b)>>24)+(bitfieldExtract(int(b),8,8)*65536));
-    return (a&mask)*even+((a>>8u)&mask)*odd;
-}
-int d16(uvec4 qs,uint ai,uint shift) {
-    uvec4 q=qs>>shift;
-    uint packedSum=packed4(q.x,x[ai])+packed4(q.y,x[ai+1u])
-                  +packed4(q.z,x[ai+2u])+packed4(q.w,x[ai+3u]);
-    return int(packedSum+0x8000u)>>16;
+// Do the same with odd bytes.
+uint packed4_m(uint a, uint b, uint mask) {
+    uint even = uint(bitfieldExtract(int(b), 16, 8) + (int(b << 24u) >> 8));
+    uint odd  = uint((int(b) >> 24) + (bitfieldExtract(int(b), 8, 8) * 65536));
+    return (a & mask) * even + ((a >> 8u) & mask) * odd;
 }
 
-void main(){
-    uint tid=gl_LocalInvocationID.x,lane=tid%WIDTH;
-    uint row=(64u*gl_WorkGroupID.x+tid)/WIDTH,e=gl_WorkGroupID.y;
-#ifdef MOE_Q3_K
-    uint startBlock=min(row,p.rows-1u)*BLOCKS;
+// Safe for 2-bit, 3-bit, and 4-bit unsigned weights (<= 15):
+// max residual = 8 * 15 * 128 = 15,360 < 2^15; max sum = 16 * 15 * 128 = 30,720 < 2^15.
+int d16_m(uvec4 qs, uint ai, uint shift, uint mask) {
+    uvec4 q = qs >> shift;
+    uint packedSum = packed4_m(q.x, x[ai], mask) + packed4_m(q.y, x[ai + 1u], mask)
+                   + packed4_m(q.z, x[ai + 2u], mask) + packed4_m(q.w, x[ai + 3u], mask);
+    return int(packedSum + 0x8000u) >> 16;
+}
+
+#if defined(MOE_Q5_K)
+// 5-bit unsigned weights (<= 31): split into two 8-element halves so residual <= 15,872 < 2^15
+// and high-half sum <= 31,744 < 2^15 (100% overflow-free).
+int d16_5bit(uvec4 qs, uint ai) {
+    const uint mask = 0x001f001fu;
+    uint p0 = packed4_m(qs.x, x[ai],      mask) + packed4_m(qs.y, x[ai + 1u], mask);
+    uint p1 = packed4_m(qs.z, x[ai + 2u], mask) + packed4_m(qs.w, x[ai + 3u], mask);
+    return (int(p0 + 0x8000u) >> 16) + (int(p1 + 0x8000u) >> 16);
+}
+#endif
+
+#if defined(MOE_Q6_K)
+// 6-bit unsigned weights (<= 63): round per 4-element word (residual <= 16,128 < 2^15).
+int d16_6bit(uvec4 qs, uint ai) {
+    const uint mask = 0x003f003fu;
+    int s0 = int(packed4_m(qs.x, x[ai],      mask) + 0x8000u) >> 16;
+    int s1 = int(packed4_m(qs.y, x[ai + 1u], mask) + 0x8000u) >> 16;
+    int s2 = int(packed4_m(qs.z, x[ai + 2u], mask) + 0x8000u) >> 16;
+    int s3 = int(packed4_m(qs.w, x[ai + 3u], mask) + 0x8000u) >> 16;
+    return (s0 + s1) + (s2 + s3);
+}
+#endif
+
+#ifdef MOE_BDA
+#define W4(ptr, idx) (ptr).w[(idx)]
+#define WV4(ptr, byte_off) WeightVec4(uint64_t(ptr) + uint64_t(byte_off)).v[0]
 #else
-    uint wi=x[e]+min(row,p.rows-1u)*BLOCKS*21u;
+#define W4(base, idx) w[(base) + (idx)]
+#define WV4(base, byte_off) uvec4(w[(base) + ((byte_off) >> 2u)], w[(base) + ((byte_off) >> 2u) + 1u], \
+                                  w[(base) + ((byte_off) >> 2u) + 2u], w[(base) + ((byte_off) >> 2u) + 3u])
 #endif
-    uint xi=p.n+e*p.xstride;
-    const uint parts=max(1u,WIDTH/BLOCKS);
-    const uint batch=WIDTH/parts;
-    // Each 16-byte Q2 group contains four planes. For up to four
-    // collaborators per block, one lane handles all four of its planes.
-    const uint groups=min(parts,4u);
-    const uint planeLanes=parts/groups;
-    uint sub=lane%parts;
-    float sum=0.0;
-    for(uint b=0u;b<BLOCKS;b+=batch){
-        uint block=min(b+lane/parts,BLOCKS-1u);
-#ifdef MOE_Q3_K
-        uint xb=xi+73u*block;
-        uint halfOffset=(startBlock+block)*55u;
-        bool odd=(halfOffset&1u)!=0u;
-        uint wb=x[e]+halfOffset/2u;
-        // 32 bytes of high masks, 64 of low bits, 12 of packed scales,
-        // then a single F16 multiplier. Never load past the last half.
-        uint hi=load4(wb,26u,odd);
+
+#if defined(MOE_Q3_K) || defined(MOE_Q6_K) || defined(MOE_Q4_0)
+#ifdef MOE_BDA
+uint load4_u(WeightBuf ptr, uint i, bool odd) {
+    uint lo = ptr.w[i];
+    return odd ? (lo >> 16u) | (ptr.w[i + 1u] << 16u) : lo;
+}
+uvec4 load16_u(WeightBuf ptr, uint i, bool odd) {
+    uvec4 a = WeightVec4(uint64_t(ptr) + uint64_t(i) * 4ul).v[0];
+    if (!odd) return a;
+    uint tail = ptr.w[i + 4u];
+    return uvec4((a.x >> 16u) | (a.y << 16u), (a.y >> 16u) | (a.z << 16u),
+                 (a.z >> 16u) | (a.w << 16u), (a.w >> 16u) | (tail << 16u));
+}
 #else
-        uint wb=wi+21u*block,xb=xi+73u*block;
+uint load4_u(uint base, uint i, bool odd) {
+    uint lo = w[base + i];
+    return odd ? (lo >> 16u) | (w[base + i + 1u] << 16u) : lo;
+}
+uvec4 load16_u(uint base, uint i, bool odd) {
+    uvec4 a = uvec4(w[base + i], w[base + i + 1u], w[base + i + 2u], w[base + i + 3u]);
+    if (!odd) return a;
+    uint tail = w[base + i + 4u];
+    return uvec4((a.x >> 16u) | (a.y << 16u), (a.y >> 16u) | (a.z << 16u),
+                 (a.z >> 16u) | (a.w << 16u), (a.w >> 16u) | (tail << 16u));
+}
 #endif
-        ivec2 pair=ivec2(0);
-        for(uint group=sub%groups;group<4u;group+=groups){
-#ifdef MOE_Q3_K
-            uvec4 qs=load16(wb,8u+group*4u,odd);
-            uvec4 hm=load16(wb,(group&1u)*4u,odd);
+#endif
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & (WIDTH - 1u);
+    uint row = (64u * gl_WorkGroupID.x + tid) / WIDTH;
+    uint e = gl_WorkGroupID.y;
+    bool valid_row = row < p.rows;
+    uint r = valid_row ? row : (p.rows - 1u);
+
+#ifdef MOE_BDA
+    uint64_t mat_addr = addrs[e];
+    uint xi = e * p.xstride;
 #else
-            uint q=wb+4u+group*4u;
-            uvec4 qs=uvec4(w[q],w[q+1u],w[q+2u],w[q+3u]);
+    uint wbase = x[e];
+    uint xi = p.n + e * p.xstride;
 #endif
-            uint j0=(group>>1u)*8u+(group&1u);
-            for(uint plane=sub/groups;plane<4u;plane+=planeLanes){
-                uint j=j0+plane*2u;
-#ifndef MOE_Q3_K
-                uint sc=(w[wb+j/4u]>>((j&3u)*8u))&255u;
-#endif
-                int bs=bitfieldExtract(int(x[xb+65u+j/2u]),int((j&1u)*16u),16);
-#ifdef MOE_Q3_K
-                // GGML stores each signed 6-bit scale as low nibbles in
-                // bytes 0..7 and high pairs in bytes 8..11, biased by 32.
-                uint off=(j&3u)*8u;
-                uint lo=load4(wb,24u+((j/4u)&1u),odd);
-                int scale=int(((lo>>(off+4u*(j/8u)))&15u)|(((hi>>(off+2u*(j/4u)))&3u)<<4u))-32;
-                // Accumulate [0,7] digits, then unbias using Q8_K's sum.
-                uvec4 digits=((qs>>(plane*2u))&0x03030303u)|(((hm>>(j/2u))&0x01010101u)<<2u);
-                pair.y+=(d16(digits,xb+1u+j*4u,0u)-4*bs)*scale;
+
+    const uint batch = WIDTH / PARTS;
+    uint sub = lane & (PARTS - 1u);
+    uint blk_off = lane / PARTS;
+    float sum = 0.0;
+
+    for (uint b = 0u; b < BLOCKS; b += batch) {
+        uint block = b + blk_off;
+        if (block < BLOCKS) {
+#if defined(MOE_Q3_K)
+            // 110 bytes = 55 half-words per 256 elements (alternating half-word alignment).
+            uint halfOffset = (r * BLOCKS + block) * 55u;
+            bool odd = (halfOffset & 1u) != 0u;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(halfOffset & ~1u) * 2ul);
 #else
-                int val=d16(qs,xb+1u+j*4u,plane*2u);
-                pair+=ivec2(bs*int(sc>>4u),val*int(sc&15u));
+            uint wb = wbase + (halfOffset >> 1u);
 #endif
-            }
-        }
-        if(WIDTH==1u){
-#ifdef MOE_Q3_K
-            vec2 dm=vec2(unpackHalf2x16(w[wb+27u]>>(odd?16u:0u)).x,0.0);
-#else
-            vec2 dm=unpackHalf2x16(w[wb+20u]);
-#endif
-            vec2 factor=vec2(-dm.y,dm.x)*uintBitsToFloat(x[xb]);
-            sum=fma(factor.x,float(pair.x),sum);
-            sum=fma(factor.y,float(pair.y),sum);
-        }else{
-            dots[tid]=pair;
-            if(sub==0u){
-#ifdef MOE_Q3_K
-                vec2 dm=vec2(unpackHalf2x16(w[wb+27u]>>(odd?16u:0u)).x,0.0);
-#else
-                vec2 dm=unpackHalf2x16(w[wb+20u]);
-#endif
-                scales[tid]=vec2(-dm.y,dm.x)*uintBitsToFloat(x[xb]);
-            }
-            barrier();
-            if(lane==0u){
-                for(uint k=0u;k<min(batch,BLOCKS-b);k++){
-                    uint start=tid+k*parts;
-                    ivec2 v=dots[start];
-                    for(uint s=1u;s<parts;s++)v+=dots[start+s];
-                    sum=fma(scales[start].x,float(v.x),sum);
-                    sum=fma(scales[start].y,float(v.y),sum);
+            uint xb = xi + 73u * block;
+            uint lo0 = load4_u(wb, 24u, odd);
+            uint lo1 = load4_u(wb, 25u, odd);
+            uint hi  = load4_u(wb, 26u, odd);
+            const uint groups = min(PARTS, 4u);
+            const uint planeLanes = PARTS / groups;
+            int acc = 0;
+            for (uint group = sub % groups; group < 4u; group += groups) {
+                uvec4 qs = load16_u(wb, 8u + group * 4u, odd);
+                uvec4 hm = load16_u(wb, (group & 1u) * 4u, odd);
+                uint j0 = (group >> 1u) * 8u + (group & 1u);
+                for (uint plane = sub / groups; plane < 4u; plane += planeLanes) {
+                    uint j = j0 + plane * 2u;
+                    uint off = (j & 3u) * 8u;
+                    uint lo = ((j & 4u) != 0u) ? lo1 : lo0;
+                    int scale = int(((lo >> (off + 4u * (j >> 3u))) & 15u) |
+                                    (((hi >> (off + 2u * (j >> 2u))) & 3u) << 4u)) - 32;
+                    int bs = bitfieldExtract(int(x[xb + 65u + j / 2u]), int((j & 1u) * 16u), 16);
+                    uvec4 digits = ((qs >> (plane * 2u)) & 0x03030303u) |
+                                   (((hm >> (j >> 1u)) & 0x01010101u) << 2u);
+                    acc += (d16_m(digits, xb + 1u + j * 4u, 0u, 0x00070007u) - 4 * bs) * scale;
                 }
             }
-            // The previous shared writes have been consumed. A second
-            // barrier is necessary only when another batch will overwrite them.
-            if(BLOCKS>batch)barrier();
+            float d = unpackHalf2x16(W4(wb, 27u) >> (odd ? 16u : 0u)).x * uintBitsToFloat(x[xb]);
+            sum = fma(d, float(acc), sum);
+
+#elif defined(MOE_Q4_K)
+            // 144 bytes = 36 uint32 per 256 elements (4-byte aligned).
+            uint blk_idx = r * BLOCKS + block;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(blk_idx) * 144ul);
+#else
+            uint wb = wbase + blk_idx * 36u;
+#endif
+            uint xb = xi + 73u * block;
+            uvec4 hdr = WV4(wb, 0u);
+            uint u0 = hdr.y, u1 = hdr.z, u2 = hdr.w;
+            uint s03 = u0 & 0x3f3f3f3fu;
+            uint m03 = u1 & 0x3f3f3f3fu;
+            uint s47 = (u2 & 0x0f0f0f0fu) | (((u0 >> 6u) & 0x03030303u) << 4u);
+            uint m47 = ((u2 >> 4u) & 0x0f0f0f0fu) | (((u1 >> 6u) & 0x03030303u) << 4u);
+            const uint groups = min(PARTS, 4u);
+            const uint halfLanes = PARTS / groups;
+            ivec2 pair = ivec2(0);
+            for (uint g = sub % groups; g < 4u; g += groups) {
+                for (uint h = sub / groups; h < 2u; h += halfLanes) {
+                    uvec4 qs = WV4(wb, 16u + (g * 2u + h) * 16u);
+                    uint sb0 = g * 2u;
+                    uint sb1 = sb0 + 1u;
+                    uint sc0 = ((sb0 < 4u ? s03 : s47) >> ((sb0 & 3u) * 8u)) & 63u;
+                    uint mn0 = ((sb0 < 4u ? m03 : m47) >> ((sb0 & 3u) * 8u)) & 63u;
+                    uint sc1 = ((sb1 < 4u ? s03 : s47) >> ((sb1 & 3u) * 8u)) & 63u;
+                    uint mn1 = ((sb1 < 4u ? m03 : m47) >> ((sb1 & 3u) * 8u)) & 63u;
+                    int d0 = d16_m(qs, xb + 1u + (sb0 * 2u + h) * 4u, 0u, 0x000f000fu);
+                    int d1 = d16_m(qs, xb + 1u + (sb1 * 2u + h) * 4u, 4u, 0x000f000fu);
+                    int bs0 = bitfieldExtract(int(x[xb + 65u + sb0]), int(h * 16u), 16);
+                    int bs1 = bitfieldExtract(int(x[xb + 65u + sb1]), int(h * 16u), 16);
+                    pair.x += bs0 * int(mn0) + bs1 * int(mn1);
+                    pair.y += d0 * int(sc0) + d1 * int(sc1);
+                }
+            }
+            vec2 dm = unpackHalf2x16(hdr.x);
+            vec2 factor = vec2(-dm.y, dm.x) * uintBitsToFloat(x[xb]);
+            sum = fma(factor.x, float(pair.x), sum);
+            sum = fma(factor.y, float(pair.y), sum);
+
+#elif defined(MOE_Q5_K)
+            // 176 bytes = 44 uint32 per 256 elements (4-byte aligned).
+            uint blk_idx = r * BLOCKS + block;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(blk_idx) * 176ul);
+#else
+            uint wb = wbase + blk_idx * 44u;
+#endif
+            uint xb = xi + 73u * block;
+            uvec4 hdr = WV4(wb, 0u);
+            uint u0 = hdr.y, u1 = hdr.z, u2 = hdr.w;
+            uint s03 = u0 & 0x3f3f3f3fu;
+            uint m03 = u1 & 0x3f3f3f3fu;
+            uint s47 = (u2 & 0x0f0f0f0fu) | (((u0 >> 6u) & 0x03030303u) << 4u);
+            uint m47 = ((u2 >> 4u) & 0x0f0f0f0fu) | (((u1 >> 6u) & 0x03030303u) << 4u);
+            const uint groups = min(PARTS, 4u);
+            const uint halfLanes = PARTS / groups;
+            ivec2 pair = ivec2(0);
+            for (uint g = sub % groups; g < 4u; g += groups) {
+                for (uint h = sub / groups; h < 2u; h += halfLanes) {
+                    uvec4 qs = WV4(wb, 48u + (g * 2u + h) * 16u);
+                    uvec4 qh = WV4(wb, 16u + h * 16u);
+                    uint sb0 = g * 2u;
+                    uint sb1 = sb0 + 1u;
+                    uint sc0 = ((sb0 < 4u ? s03 : s47) >> ((sb0 & 3u) * 8u)) & 63u;
+                    uint mn0 = ((sb0 < 4u ? m03 : m47) >> ((sb0 & 3u) * 8u)) & 63u;
+                    uint sc1 = ((sb1 < 4u ? s03 : s47) >> ((sb1 & 3u) * 8u)) & 63u;
+                    uint mn1 = ((sb1 < 4u ? m03 : m47) >> ((sb1 & 3u) * 8u)) & 63u;
+                    uvec4 q0 = (qs & 0x0f0f0f0fu) | (((qh >> sb0) & 0x01010101u) << 4u);
+                    uvec4 q1 = ((qs >> 4u) & 0x0f0f0f0fu) | (((qh >> sb1) & 0x01010101u) << 4u);
+                    int d0 = d16_5bit(q0, xb + 1u + (sb0 * 2u + h) * 4u);
+                    int d1 = d16_5bit(q1, xb + 1u + (sb1 * 2u + h) * 4u);
+                    int bs0 = bitfieldExtract(int(x[xb + 65u + sb0]), int(h * 16u), 16);
+                    int bs1 = bitfieldExtract(int(x[xb + 65u + sb1]), int(h * 16u), 16);
+                    pair.x += bs0 * int(mn0) + bs1 * int(mn1);
+                    pair.y += d0 * int(sc0) + d1 * int(sc1);
+                }
+            }
+            vec2 dm = unpackHalf2x16(hdr.x);
+            vec2 factor = vec2(-dm.y, dm.x) * uintBitsToFloat(x[xb]);
+            sum = fma(factor.x, float(pair.x), sum);
+            sum = fma(factor.y, float(pair.y), sum);
+
+#elif defined(MOE_Q6_K)
+            // 210 bytes = 105 half-words per 256 elements (alternating half-word alignment).
+            uint halfOffset = (r * BLOCKS + block) * 105u;
+            bool odd = (halfOffset & 1u) != 0u;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(halfOffset & ~1u) * 2ul);
+#else
+            uint wb = wbase + (halfOffset >> 1u);
+#endif
+            uint xb = xi + 73u * block;
+            uvec4 scv = load16_u(wb, 48u, odd);
+            const uint halves = min(PARTS, 2u);
+            const uint qLanes = min(PARTS / halves, 2u);
+            const uint pLanes = PARTS / (halves * qLanes);
+            int acc = 0;
+            for (uint hh = sub % halves; hh < 2u; hh += halves) {
+                uint ql_off = hh * 16u;
+                uint qh_off = 32u + hh * 8u;
+                for (uint qq = (sub / halves) % qLanes; qq < 2u; qq += qLanes) {
+                    uvec4 qh = load16_u(wb, qh_off + qq * 4u, odd);
+                    for (uint pp = sub / (halves * qLanes); pp < 2u; pp += pLanes) {
+                        uvec4 ql = load16_u(wb, ql_off + pp * 8u + qq * 4u, odd);
+                        uvec4 q_lo = (ql & 0x0f0f0f0fu) | (((qh >> (pp * 2u)) & 0x03030303u) << 4u);
+                        uvec4 q_hi = ((ql >> 4u) & 0x0f0f0f0fu) | (((qh >> (4u + pp * 2u)) & 0x03030303u) << 4u);
+                        uint j0 = hh * 8u + pp * 2u + qq;
+                        uint j1 = hh * 8u + 4u + pp * 2u + qq;
+                        uint scw0 = (j0 < 4u) ? scv.x : ((j0 < 8u) ? scv.y : ((j0 < 12u) ? scv.z : scv.w));
+                        uint scw1 = (j1 < 4u) ? scv.x : ((j1 < 8u) ? scv.y : ((j1 < 12u) ? scv.z : scv.w));
+                        int sc0 = bitfieldExtract(int(scw0), int((j0 & 3u) * 8u), 8);
+                        int sc1 = bitfieldExtract(int(scw1), int((j1 & 3u) * 8u), 8);
+                        int bs0 = bitfieldExtract(int(x[xb + 65u + j0 / 2u]), int((j0 & 1u) * 16u), 16);
+                        int bs1 = bitfieldExtract(int(x[xb + 65u + j1 / 2u]), int((j1 & 1u) * 16u), 16);
+                        acc += (d16_6bit(q_lo, xb + 1u + j0 * 4u) - 32 * bs0) * sc0;
+                        acc += (d16_6bit(q_hi, xb + 1u + j1 * 4u) - 32 * bs1) * sc1;
+                    }
+                }
+            }
+            float d = unpackHalf2x16(W4(wb, 52u) >> (odd ? 16u : 0u)).x * uintBitsToFloat(x[xb]);
+            sum = fma(d, float(acc), sum);
+
+#elif defined(MOE_Q4_0)
+            // 8 consecutive block_q4_0 = 144 bytes = 36 uint32 per 256 elements.
+            // Paired with 8 aligned Q8_0 blocks (10 uint32 / 32 elems = 80 uint32 / 256 elems).
+            uint blk_idx = r * BLOCKS + block;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(blk_idx) * 144ul);
+#else
+            uint wb = wbase + blk_idx * 36u;
+#endif
+            uint xb_base = xi + 80u * block;
+            for (uint sb = sub; sb < 8u; sb += PARTS) {
+                uint h_off = sb * 9u;
+                bool odd = (h_off & 1u) != 0u;
+                uint w_off = h_off >> 1u;
+                float dw = unpackHalf2x16(W4(wb, w_off) >> (odd ? 16u : 0u)).x;
+                uvec4 qs = load16_u(wb, w_off + (odd ? 1u : 0u), !odd);
+                uint xb = xb_base + sb * 10u;
+                int d0 = d16_m(qs, xb + 1u, 0u, 0x000f000fu);
+                int d1 = d16_m(qs, xb + 5u, 4u, 0x000f000fu);
+                int bs = int(x[xb + 9u]);
+                float dy = uintBitsToFloat(x[xb]);
+                sum = fma(dw * dy, float((d0 + d1) - 8 * bs), sum);
+            }
+
+#else
+            // Q2_K: 84 bytes = 21 uint32 per 256 elements (4-byte aligned).
+            uint blk_idx = r * BLOCKS + block;
+#ifdef MOE_BDA
+            WeightBuf wb = WeightBuf(mat_addr + uint64_t(blk_idx) * 84ul);
+#else
+            uint wb = wbase + blk_idx * 21u;
+#endif
+            uint xb = xi + 73u * block;
+            uvec4 scv = WV4(wb, 0u);
+            const uint groups = min(PARTS, 4u);
+            const uint planeLanes = PARTS / groups;
+            ivec2 pair = ivec2(0);
+            for (uint group = sub % groups; group < 4u; group += groups) {
+                uvec4 qs = WV4(wb, 16u + group * 16u);
+                uint j0 = (group >> 1u) * 8u + (group & 1u);
+                for (uint plane = sub / groups; plane < 4u; plane += planeLanes) {
+                    uint j = j0 + plane * 2u;
+                    uint scw = (j < 4u) ? scv.x : ((j < 8u) ? scv.y : ((j < 12u) ? scv.z : scv.w));
+                    uint sc = (scw >> ((j & 3u) * 8u)) & 255u;
+                    int bs = bitfieldExtract(int(x[xb + 65u + j / 2u]), int((j & 1u) * 16u), 16);
+                    int val = d16_m(qs, xb + 1u + j * 4u, plane * 2u, 0x00030003u);
+                    pair += ivec2(bs * int(sc >> 4u), val * int(sc & 15u));
+                }
+            }
+            vec2 dm = unpackHalf2x16(W4(wb, 20u));
+            vec2 factor = vec2(-dm.y, dm.x) * uintBitsToFloat(x[xb]);
+            sum = fma(factor.x, float(pair.x), sum);
+            sum = fma(factor.y, float(pair.y), sum);
+#endif
         }
     }
-    if(row<p.rows && lane==0u)y[e*p.rows+row]=sum;
+
+#ifdef MOE_SUBGROUP
+    if (WIDTH >= 2u)  sum += subgroupShuffleXor(sum, 1u);
+    if (WIDTH >= 4u)  sum += subgroupShuffleXor(sum, 2u);
+    if (WIDTH >= 8u)  sum += subgroupShuffleXor(sum, 4u);
+    if (WIDTH >= 16u) sum += subgroupShuffleXor(sum, 8u);
+    if (WIDTH >= 32u) sum += subgroupShuffleXor(sum, 16u);
+#else
+    if (WIDTH > 1u) {
+        s_sum[tid] = sum;
+        barrier();
+        for (uint stride = WIDTH >> 1u; stride > 0u; stride >>= 1u) {
+            if (lane < stride) s_sum[tid] += s_sum[tid + stride];
+            barrier();
+        }
+        sum = s_sum[tid];
+    }
+#endif
+    if (valid_row && lane == 0u) y[e * p.rows + row] = sum;
 }

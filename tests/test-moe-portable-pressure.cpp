@@ -837,6 +837,186 @@ void test_vulkan_runtime_fallback_and_reclaim(const std::string & dir_path) {
     require(gpu.reclaim() > 0 && gpu.allocated_bytes() == 0, "final Vulkan reclaim failed");
     std::cout << "Vulkan hardware execute + trim_overlap + reclaim + lazy re-init verified\n";
 }
+
+#ifdef MOBI_TEST_HAS_PROVIDER
+// End-to-end bound Provider test exercising Vulkan zero-copy UMA BDA with mixed
+// Q4_K+Q5_K and Q4_0+Q4_0 layers, pressure trim/reclaim, and concurrent stress.
+void test_bound_provider_vulkan_uma_pressure(const std::string & dir_path) {
+    constexpr int cols = 512, rows = 256, n_experts = 6, n = 3;
+    const std::string path = dir_path + "/bound-vk-mixed.gguf";
+    std::mt19937 rng(2027);
+    auto sample = [&] { return (int(rng() % 10001) - 5000) * 0.00005f; };
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_w(
+        ggml_init({ggml_tensor_overhead() * 16, nullptr, /*no_alloc=*/true}), ggml_free);
+    auto make_w = [&](const char * name, int in, int out, ggml_type t) {
+        auto * w = ggml_new_tensor_3d(ctx_w.get(), t, in, out, n_experts);
+        ggml_set_name(w, name);
+        return w;
+    };
+    ggml_tensor * w0_up   = make_w("blk.0.ffn_up_exps.weight",   cols, rows, GGML_TYPE_Q4_K);
+    ggml_tensor * w0_gate = make_w("blk.0.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q4_K);
+    ggml_tensor * w0_down = make_w("blk.0.ffn_down_exps.weight", rows, cols, GGML_TYPE_Q5_K);
+    ggml_tensor * w1_up   = make_w("blk.1.ffn_up_exps.weight",   cols, rows, GGML_TYPE_Q4_0);
+    ggml_tensor * w1_gate = make_w("blk.1.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q4_0);
+    ggml_tensor * w1_down = make_w("blk.1.ffn_down_exps.weight", rows, cols, GGML_TYPE_Q4_0);
+
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> w_buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), ggml_backend_cpu_buffer_type()),
+        ggml_backend_buffer_free);
+    require(w_buf != nullptr, "failed to allocate mixed Vulkan host weights");
+
+    {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), gguf_free);
+        require(g != nullptr, "cannot init mixed Vulkan GGUF");
+        for (auto * w : {w0_up, w0_gate, w0_down, w1_up, w1_gate, w1_down}) {
+            std::vector<float> vals(size_t(w->ne[0]) * size_t(w->ne[1]) * size_t(w->ne[2]));
+            std::generate(vals.begin(), vals.end(), sample);
+            require(ggml_quantize_chunk(w->type, vals.data(), w->data, 0,
+                                        w->ne[1] * w->ne[2], w->ne[0], nullptr) == ggml_nbytes(w),
+                    "mixed Vulkan quantize size");
+            gguf_add_tensor(g.get(), w);
+        }
+        require(gguf_write_to_file(g.get(), path.c_str(), false), "cannot write mixed Vulkan GGUF");
+    }
+
+    struct VkTestModel final : llama_model {
+        explicit VkTestModel(const llama_model_params & p) : llama_model(p) {}
+        void load_stats(llama_model_loader &) override {}
+        void load_hparams(llama_model_loader &) override {}
+        void load_vocab(llama_model_loader &) override {}
+        bool load_tensors(llama_model_loader &) override { return true; }
+        void load_arch_hparams(llama_model_loader &) override {}
+        void load_arch_tensors(llama_model_loader &) override {}
+        std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override {
+            return nullptr;
+        }
+    };
+
+    VkTestModel model(llama_model_default_params());
+    for (auto * w : {w0_up, w0_gate, w0_down, w1_up, w1_gate, w1_down}) {
+        model.tensors_by_name.emplace_back(w->name, w);
+    }
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_g(
+        ggml_init({16u << 20, nullptr, false}), ggml_free);
+    auto * x   = ggml_new_tensor_1d(ctx_g.get(), GGML_TYPE_F32, cols);
+    auto * ids = ggml_new_tensor_1d(ctx_g.get(), GGML_TYPE_I32, n);
+    std::generate_n(static_cast<float *>(x->data), cols, sample);
+    static_cast<int32_t *>(ids->data)[0] = 0;
+    static_cast<int32_t *>(ids->data)[1] = 2;
+    static_cast<int32_t *>(ids->data)[2] = 5;
+
+    auto build_layer_graph = [&](ggml_tensor * wu, ggml_tensor * wg, ggml_tensor * wd) {
+        auto * u = ggml_mul_mat_id(ctx_g.get(), wu, x, ids);
+        auto * g = ggml_mul_mat_id(ctx_g.get(), wg, x, ids);
+        auto * y = ggml_mul_mat_id(ctx_g.get(), wd, ggml_swiglu_split(ctx_g.get(), g, u), ids);
+        auto * gr = ggml_new_graph(ctx_g.get());
+        ggml_build_forward_expand(gr, y);
+        return std::make_pair(gr, y);
+    };
+    auto [g0, y0] = build_layer_graph(w0_up, w0_gate, w0_down);
+    auto [g1, y1] = build_layer_graph(w1_up, w1_gate, w1_down);
+
+    auto eval_graph = [](ggml_cgraph * gr) {
+        auto plan = ggml_graph_plan(gr, 2, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        require(ggml_graph_compute(gr, &plan) == GGML_STATUS_SUCCESS, "mixed Vulkan graph compute failed");
+    };
+
+    // CPU reference before binding Provider.
+    eval_graph(g0);
+    std::vector<float> ref0(static_cast<float *>(y0->data), static_cast<float *>(y0->data) + n * cols);
+    eval_graph(g1);
+    std::vector<float> ref1(static_cast<float *>(y1->data), static_cast<float *>(y1->data) + n * cols);
+
+    auto check_rel = [&](const float * got, const std::vector<float> & ref, const char * msg) {
+        double err = 0, r2 = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = double(got[i]) - ref[i];
+            err += d * d;
+            r2 += double(ref[i]) * ref[i];
+        }
+        const double rel = std::sqrt(err / std::max(r2, 1e-12));
+        if (!std::isfinite(rel) || rel >= 1e-3) {
+            std::cerr << "MISMATCH " << msg << " relL2=" << rel << '\n';
+        }
+        require(std::isfinite(rel) && rel < 1e-3, msg);
+    };
+
+    portable_moe::ProviderOptions opts{};
+    opts.cache_mib = 64;
+    opts.readers = 2;
+    opts.prefetch_limit = 2;
+    opts.vulkan = portable_moe::VulkanMode::overlap;
+
+    portable_moe::Provider provider(path.c_str(), opts);
+    require(provider.allocated_bytes() == 0, "fresh Vulkan Provider must allocate 0 bytes");
+    require(provider.bind(&model) == 6, "Vulkan Provider bind failed");
+
+    ggml_set_f32(y0, -1.0f);
+    ggml_set_f32(y1, -1.0f);
+    eval_graph(g0);
+    eval_graph(g1);
+    check_rel(static_cast<float *>(y0->data), ref0, "Provider Vulkan Q4_K+Q5_K parity failed");
+    check_rel(static_cast<float *>(y1->data), ref1, "Provider Vulkan Q4_0+Q4_0 parity failed");
+
+    const auto c1 = provider.counters();
+    require(c1.errors == 0, "Provider must produce zero read errors");
+    if (c1.gpu.fused == 0 && c1.gpu.errors > 0) {
+        std::cout << "Bound Vulkan Provider clean CPU fallback verified (no hardware GPU)\n";
+        require(provider.reclaim().bytes_after == 0 && provider.allocated_bytes() == 0,
+                "CPU fallback Provider reclaim failed");
+        return;
+    }
+    require(c1.gpu.fused >= 2 && c1.gpu.errors == 0,
+            "Provider Vulkan must fuse both Q4_K+Q5_K and Q4_0+Q4_0 layers");
+
+    // Pressure trim(moderate), trim(low), reclaim -> 0, and re-warm with parity.
+    const auto mod = provider.trim(portable_moe::TrimLevel::moderate);
+    require(mod.bytes_before >= mod.bytes_after &&
+            mod.bytes_before - mod.bytes_after == mod.reclaimed_bytes, "Vulkan Provider moderate trim");
+    const auto low = provider.trim(portable_moe::TrimLevel::low);
+    require(low.bytes_before >= low.bytes_after &&
+            low.bytes_before - low.bytes_after == low.reclaimed_bytes, "Vulkan Provider low trim");
+    const auto rec = provider.reclaim();
+    require(rec.bytes_after == 0 && provider.allocated_bytes() == 0,
+            "Vulkan Provider reclaim must reach exact 0 bytes");
+
+    ggml_set_f32(y0, -1.0f);
+    ggml_set_f32(y1, -1.0f);
+    eval_graph(g0);
+    eval_graph(g1);
+    check_rel(static_cast<float *>(y0->data), ref0, "Post-reclaim Provider Vulkan Q4_K+Q5_K parity failed");
+    check_rel(static_cast<float *>(y1->data), ref1, "Post-reclaim Provider Vulkan Q4_0+Q4_0 parity failed");
+
+    // Concurrent compute vs trim/reclaim stress.
+    std::atomic<bool> stop{false};
+    std::thread trimmer([&]() {
+        for (int i = 0; !stop.load(std::memory_order_acquire); ++i) {
+            if (i % 3 == 0) (void) provider.trim(portable_moe::TrimLevel::moderate);
+            else if (i % 3 == 1) (void) provider.trim(portable_moe::TrimLevel::low);
+            else (void) provider.reclaim();
+        }
+    });
+    for (int step = 0; step < 16; ++step) {
+        eval_graph(step % 2 == 0 ? g0 : g1);
+        check_rel(static_cast<float *>((step % 2 == 0 ? y0 : y1)->data),
+                  step % 2 == 0 ? ref0 : ref1,
+                  "Concurrent Vulkan Provider compute parity failed");
+    }
+    stop.store(true, std::memory_order_release);
+    trimmer.join();
+
+    const auto final_rec = provider.reclaim();
+    require(final_rec.bytes_after == 0 && provider.allocated_bytes() == 0,
+            "Final Vulkan Provider reclaim must reach 0 bytes");
+    const auto c2 = provider.counters();
+    std::cout << "Bound Vulkan Provider Q4_K+Q5_K & Q4_0+Q4_0 verified: fused=" << c2.gpu.fused
+              << " upload_bytes=" << c2.gpu.bytes << " max_rel_l2=" << c2.gpu.max_relative_l2 << '\n';
+}
+#endif
 #endif
 
 struct TempDir {
@@ -873,6 +1053,9 @@ int main() {
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
         ggml_cpu_init();
         test_vulkan_runtime_fallback_and_reclaim(tmp.dir.u8string());
+#ifdef MOBI_TEST_HAS_PROVIDER
+        test_bound_provider_vulkan_uma_pressure(tmp.dir.u8string());
+#endif
 #endif
         std::cout << "PASS portable_moe pressure trim/reclaim, TOCTOU exclusive lease, bound Provider E2E, and Vulkan adapter selection\n";
         return 0;
