@@ -1066,6 +1066,28 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LLAMA_BUILD_TOOLS AND CMAKE_CXX_COMPI
     set_tests_properties(test-dense-jni-stream PROPERTIES TIMEOUT 60)
 endif()
 
+# --wrap observes calls from the JNI sources into the shared core libraries.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS AND LLAMA_BUILD_TOOLS
+        AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(MINICPM5_JNI_SOURCE ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-jni-minicpm5-prompt test-jni-minicpm5-prompt.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_chat.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_helpers.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_lifecycle.cpp)
+    target_include_directories(test-jni-minicpm5-prompt PRIVATE
+        ${MINICPM5_JNI_SOURCE}/tests/host-log ${MINICPM5_JNI_SOURCE}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(test-jni-minicpm5-prompt PRIVATE cxx_std_17)
+    target_compile_options(test-jni-minicpm5-prompt PRIVATE
+        -fno-access-control -ffunction-sections -fdata-sections)
+    target_link_options(test-jni-minicpm5-prompt PRIVATE
+        -Wl,--gc-sections -Wl,--wrap=llama_decode -Wl,--wrap=llama_memory_clear)
+    target_link_libraries(test-jni-minicpm5-prompt PRIVATE llama-common mtmd llama ggml ggml-base)
+    llama_test(test-jni-minicpm5-prompt
+        ARGS ${PROJECT_SOURCE_DIR}/models/templates/MiniCPM5-15B-A2.5B.jinja)
+    set_tests_properties(test-jni-minicpm5-prompt PROPERTIES TIMEOUT 60)
+endif()
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
     target_include_directories(test-android-env-guard PRIVATE
@@ -1693,6 +1715,7 @@ set(MOBI_L0_CTESTS
     test-jni-dense-media-marker
     test-dense-jni-stream
     test-jni-utf8
+    test-jni-minicpm5-prompt
     test-kv-block-index
     test-kv-cells
     test-kv-config
