@@ -43,7 +43,10 @@ internal object LocalGgufParts {
         val name = splitName.matchEntire(first.name)
         val count = metadata.splitCount ?: 1
         if (count !in 1..4096 || (metadata.splitIndex ?: 0) != 0) return null
-        if (count == 1) return if (name == null) listOf(first) else null
+        // gguf-split names a one-shard output `-00001-of-00001.gguf`.
+        if (count == 1) {
+            return if (name == null || (name.groupValues[2] == "00001" && name.groupValues[3] == "00001")) listOf(first) else null
+        }
         if ((metadata.totalTensors ?: 0L) <= 0L || metadata.splitIndex != 0 || name == null || name.groupValues[2] != "00001" ||
             name.groupValues[3].toInt() != count
         ) return null
