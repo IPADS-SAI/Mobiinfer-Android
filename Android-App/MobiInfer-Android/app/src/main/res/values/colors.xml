@@ -142,4 +142,26 @@
     <color name="video_call_icon_on_dark">#FFFFFFFF</color>
     <color name="video_call_voice_ring_fill">#26FFFFFF</color>
     <color name="video_call_voice_ring_stroke">#38FFFFFF</color>
+
+    <!-- Chat screen tokens: neutral canvas, high-contrast text, restrained accent. -->
+    <color name="chat_canvas">#FFFFFFFF</color>
+    <color name="chat_text_primary">#FF1A1A1A</color>
+    <color name="chat_text_secondary">#FF525252</color>
+    <color name="chat_text_tertiary">#FF6B6B6B</color>
+    <color name="chat_hairline">#FFEBEBEB</color>
+    <color name="chat_user_bubble">#FFF0F0F0</color>
+    <color name="chat_on_user_bubble">#FF1A1A1A</color>
+    <color name="chat_composer_bg">#FFF5F5F5</color>
+    <color name="chat_composer_stroke">#FFE3E3E3</color>
+    <color name="chat_send_bg">#FF1A1A1A</color>
+    <color name="chat_send_icon">#FFFFFFFF</color>
+    <color name="chat_chip_active_bg">#FF1A1A1A</color>
+    <color name="chat_chip_active_text">#FFFFFFFF</color>
+    <color name="chat_chip_stroke">#FFDCDCDC</color>
+    <color name="chat_chip_text">#FF525252</color>
+    <color name="chat_code_bg">#FFF5F5F5</color>
+    <color name="chat_code_text">#FF1F1F1F</color>
+    <color name="chat_table_header_bg">#FFF3F3F3</color>
+    <color name="chat_table_odd_bg">#FFFAFAFA</color>
+    <color name="chat_link">#FF5E41D6</color>
 </resources>

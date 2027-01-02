@@ -35,6 +35,7 @@ import androidx.compose.ui.platform.AndroidUiDispatcher
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -820,6 +821,13 @@ class MainActivity : AppCompatActivity() {
         // targetSdk=35+ draws content behind the IME and the input bar gets
         // covered.
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        val chatCanvas = ContextCompat.getColor(this, R.color.chat_canvas)
+        window.decorView.setBackgroundColor(chatCanvas)
+        @Suppress("DEPRECATION")
+        run {
+            window.statusBarColor = chatCanvas
+            window.navigationBarColor = chatCanvas
+        }
         val rootContent = findViewById<View>(android.R.id.content)
         ViewCompat.setOnApplyWindowInsetsListener(rootContent) { v, insets ->
             val sysBars = insets.getInsets(
@@ -960,7 +968,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun modelSelectorAnchorHeight(): Int =
-        (64f * resources.displayMetrics.density).roundToInt()
+        (60f * resources.displayMetrics.density).roundToInt()
 
     private fun showLoading(show: Boolean, textRes: Int = R.string.status_loading) {
         homeUi.loading = if (show) {
@@ -1560,19 +1568,6 @@ class MainActivity : AppCompatActivity() {
                 onMenuClick = { openDrawer() },
                 onNewChatClick = { startNewConversation() },
                 onModelSelectClick = { showModelSelector() },
-                onLanguageClick = {
-                    val languages = LocaleManager.AppLanguage.entries
-                    AlertDialog.Builder(this)
-                        .setTitle(R.string.language_picker_title)
-                        .setSingleChoiceItems(
-                            languages.map { it.displayName }.toTypedArray(),
-                            languages.indexOf(LocaleManager.currentLanguage(this))
-                        ) { dialog, which ->
-                            dialog.dismiss()
-                            localeSync.switchLanguage(this, languages[which])
-                        }
-                        .show()
-                },
                 onSettingsClick = {
                     navigatingInternalActivity = true
                     startActivity(Intent(this, ModelManagerActivity::class.java))
@@ -1733,6 +1728,11 @@ class MainActivity : AppCompatActivity() {
                     exportCurrentConversation()
                 }
 
+                override fun onLanguageClick() {
+                    closeDrawer()
+                    showLanguagePicker()
+                }
+
                 override fun onCheckForUpdates() {
                     closeDrawer()
                     otaUpdateCoordinator.checkForUpdates(manual = true)
@@ -1740,6 +1740,20 @@ class MainActivity : AppCompatActivity() {
             },
             onDrawerDismissRequest = { closeDrawer() },
         )
+    }
+
+    private fun showLanguagePicker() {
+        val languages = LocaleManager.AppLanguage.entries
+        AlertDialog.Builder(this)
+            .setTitle(R.string.language_picker_title)
+            .setSingleChoiceItems(
+                languages.map { it.displayName }.toTypedArray(),
+                languages.indexOf(LocaleManager.currentLanguage(this))
+            ) { dialog, which ->
+                dialog.dismiss()
+                localeSync.switchLanguage(this, languages[which])
+            }
+            .show()
     }
 
     private fun attachHomeComposeContent() {

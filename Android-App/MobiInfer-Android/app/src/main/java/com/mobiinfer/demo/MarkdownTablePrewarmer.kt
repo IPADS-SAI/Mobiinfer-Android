@@ -2,6 +2,8 @@ package com.mobiinfer.demo
 
 import android.graphics.Picture
 import android.text.Spanned
+import android.text.TextPaint
+import android.text.style.RelativeSizeSpan
 import android.view.View
 import android.widget.TextView
 import com.mobiinfer.demo.math.LatexMathSpan
@@ -144,14 +146,21 @@ object MarkdownTablePrewarmer {
         val picture = Picture()
         val canvas = picture.beginRecording(targetWidth, 1)
         try {
-            val paint = textView.paint
+            val basePaint = textView.paint
+            val spanPaint = TextPaint(basePaint)
             val length = spanned.length
             for (span in spans) {
                 val start = spanned.getSpanStart(span)
                 val end = spanned.getSpanEnd(span)
                 if (!shouldPrewarmSpan(start, end, length)) continue
+                spanPaint.set(basePaint)
+                for (sizeSpan in spanned.getSpans(start, end, RelativeSizeSpan::class.java)) {
+                    if (spanned.getSpanStart(sizeSpan) <= start && spanned.getSpanEnd(sizeSpan) >= end) {
+                        sizeSpan.updateDrawState(spanPaint)
+                    }
+                }
                 try {
-                    span.draw(canvas, spanned, start, end, 0f, 0, 0, 0, paint)
+                    span.draw(canvas, spanned, start, end, 0f, 0, 0, 0, spanPaint)
                 } catch (_: IllegalArgumentException) {
                     // Pathological high-column-count table whose cell width minus
                     // 2 * tableCellPadding is <= 0: skip prewarm and let Markwon

@@ -130,4 +130,26 @@
     <color name="model_card_primary_button_text">#FF1A1A1A</color>
     <color name="model_card_action_ripple_primary">#33000000</color>
     <color name="model_card_shadow">#00000000</color>
+
+    <!-- Chat screen tokens (dark): aligned with MobiColors.Dark used by the Compose screens. -->
+    <color name="chat_canvas">#FF121212</color>
+    <color name="chat_text_primary">#FFF2F2F2</color>
+    <color name="chat_text_secondary">#FFB8B8B8</color>
+    <color name="chat_text_tertiary">#FF9C9C9C</color>
+    <color name="chat_hairline">#FF262626</color>
+    <color name="chat_user_bubble">#FF2A2A2A</color>
+    <color name="chat_on_user_bubble">#FFF2F2F2</color>
+    <color name="chat_composer_bg">#FF1C1C1C</color>
+    <color name="chat_composer_stroke">#FF2E2E2E</color>
+    <color name="chat_send_bg">#FFF2F2F2</color>
+    <color name="chat_send_icon">#FF121212</color>
+    <color name="chat_chip_active_bg">#FFF2F2F2</color>
+    <color name="chat_chip_active_text">#FF121212</color>
+    <color name="chat_chip_stroke">#FF333333</color>
+    <color name="chat_chip_text">#FFB8B8B8</color>
+    <color name="chat_code_bg">#FF1D1D1D</color>
+    <color name="chat_code_text">#FFE6E6E6</color>
+    <color name="chat_table_header_bg">#FF1E1E1E</color>
+    <color name="chat_table_odd_bg">#FF161616</color>
+    <color name="chat_link">@color/primary</color>
 </resources>

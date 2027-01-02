@@ -1,8 +1,5 @@
 package com.mobiinfer.demo.ui.home
 
-import android.view.View
-import android.widget.ImageView
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -39,7 +36,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -55,7 +51,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.mobiinfer.demo.R
 
 /** Width of the conversation drawer content, matching the former XML drawer. */
@@ -120,6 +115,7 @@ interface HomeDrawerCallbacks {
     fun onOpenRolePresets()
     fun onCompactContext()
     fun onExportConversation()
+    fun onLanguageClick() {}
     fun onCheckForUpdates()
 }
 
@@ -195,16 +191,7 @@ private fun DrawerBrandHeader() {
             .padding(start = 18.dp, end = 18.dp, top = 18.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        AndroidView(
-            factory = { context ->
-                ImageView(context).apply {
-                    scaleType = ImageView.ScaleType.CENTER_INSIDE
-                    setImageResource(R.mipmap.ic_launcher)
-                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                }
-            },
-            modifier = Modifier.size(28.dp),
-        )
+        MobiBrandMark(height = 18.dp)
         Spacer(modifier = Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -523,6 +510,12 @@ private fun DrawerFooter(
             iconRes = R.drawable.ic_share,
             title = stringResource(R.string.export_chat_markdown),
             onClick = callbacks::onExportConversation,
+        )
+        DrawerFooterRow(
+            iconRes = R.drawable.ic_web,
+            title = stringResource(R.string.settings_language),
+            onClick = callbacks::onLanguageClick,
+            trailing = { DrawerVersionPill(label = stringResource(R.string.language_toggle_label)) },
         )
         DrawerFooterRow(
             iconRes = R.drawable.ic_update,

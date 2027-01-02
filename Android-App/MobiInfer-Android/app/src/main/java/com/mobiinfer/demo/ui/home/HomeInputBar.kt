@@ -30,6 +30,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
@@ -104,6 +105,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.annotation.DrawableRes
 import androidx.annotation.StringRes
 import com.mobiinfer.demo.HoldToTalkLevelView
 import com.mobiinfer.demo.OmniVoiceSession
@@ -404,10 +406,13 @@ fun HomeInputBar(
     holdToTalkLevel: State<Float> = remember { mutableFloatStateOf(0f) },
 ) {
     val state = readState()
-    val background = colorResource(R.color.background)
-    val primary = colorResource(R.color.primary)
-    val onSurfaceVariant = colorResource(R.color.on_surface_variant)
-    val surfaceVariant = colorResource(R.color.surface_variant)
+    val background = colorResource(R.color.chat_canvas)
+    val textPrimary = colorResource(R.color.chat_text_primary)
+    val textSecondary = colorResource(R.color.chat_text_secondary)
+    val composerBg = colorResource(R.color.chat_composer_bg)
+    val composerStroke = colorResource(R.color.chat_composer_stroke)
+    val sendBg = colorResource(R.color.chat_send_bg)
+    val sendIcon = colorResource(R.color.chat_send_icon)
     val focusRequester = remember { FocusRequester() }
     val focusManager = LocalFocusManager.current
     val keyboardController = LocalSoftwareKeyboardController.current
@@ -459,15 +464,17 @@ fun HomeInputBar(
                         CapabilityToggleButton(
                             checked = state.think.checked,
                             labelRes = R.string.think_toggle,
+                            iconRes = R.drawable.ic_lightbulb,
                             modifier = Modifier.homeResourceId("btn_think"),
                             onClick = callbacks.onThinkClick,
                         )
                     }
                     if (state.webSearch.visible) {
-                        if (state.think.visible) Spacer(Modifier.width(6.dp))
+                        if (state.think.visible) Spacer(Modifier.width(8.dp))
                         CapabilityToggleButton(
                             checked = state.webSearch.checked,
                             labelRes = R.string.web_search_toggle,
+                            iconRes = R.drawable.ic_web,
                             modifier = Modifier.homeResourceId("btn_web_search"),
                             onClick = callbacks.onWebSearchClick,
                         )
@@ -547,12 +554,14 @@ fun HomeInputBar(
                 )
             }
 
+            val composerShape = RoundedCornerShape(26.dp)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clipToBounds()
-                    .background(surfaceVariant, RoundedCornerShape(24.dp))
-                    .padding(4.dp),
+                    .clip(composerShape)
+                    .background(composerBg, composerShape)
+                    .border(1.dp, composerStroke, composerShape)
+                    .padding(horizontal = 6.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (state.voiceModeToggle.visible) {
@@ -567,7 +576,7 @@ fun HomeInputBar(
                         } else {
                             R.string.omni_wechat_switch_voice
                         },
-                        tint = onSurfaceVariant,
+                        tint = textSecondary,
                         width = 48.dp,
                         height = 48.dp,
                         enabled = state.voiceModeToggle.enabled,
@@ -599,7 +608,7 @@ fun HomeInputBar(
                     state = state.documentButton,
                     iconRes = R.drawable.ic_document,
                     contentDescriptionRes = R.string.add_document,
-                    tint = onSurfaceVariant,
+                    tint = textSecondary,
                     width = 40.dp,
                     height = 40.dp,
                     onClick = callbacks.onDocumentClick,
@@ -612,7 +621,7 @@ fun HomeInputBar(
                     state = state.imageButton,
                     iconRes = R.drawable.ic_image,
                     contentDescriptionRes = R.string.add_image,
-                    tint = onSurfaceVariant,
+                    tint = textSecondary,
                     width = 40.dp,
                     height = 40.dp,
                     onClick = callbacks.onImageClick,
@@ -623,7 +632,7 @@ fun HomeInputBar(
                     state = state.cameraButton,
                     iconRes = R.drawable.ic_camera,
                     contentDescriptionRes = R.string.live_camera_title,
-                    tint = onSurfaceVariant,
+                    tint = textSecondary,
                     width = 44.dp,
                     height = 48.dp,
                     onClick = callbacks.onCameraClick,
@@ -632,7 +641,7 @@ fun HomeInputBar(
                     state = state.omniVoiceButton,
                     iconRes = R.drawable.ic_mic,
                     contentDescriptionRes = R.string.omni_voice_title,
-                    tint = onSurfaceVariant,
+                    tint = textSecondary,
                     width = 44.dp,
                     height = 48.dp,
                     onClick = callbacks.onOmniVoiceClick,
@@ -641,7 +650,7 @@ fun HomeInputBar(
                     state = state.videoCallButton,
                     iconRes = R.drawable.ic_videocam,
                     contentDescriptionRes = R.string.omni_video_call_entry,
-                    tint = primary,
+                    tint = textPrimary,
                     width = 44.dp,
                     height = 48.dp,
                     onClick = callbacks.onVideoCallClick,
@@ -650,23 +659,47 @@ fun HomeInputBar(
                     state = state.omniVideoCallButton,
                     iconRes = R.drawable.ic_videocam,
                     contentDescriptionRes = R.string.omni_wechat_call,
-                    tint = primary,
+                    tint = textPrimary,
                     width = 48.dp,
                     height = 48.dp,
                     onClick = callbacks.onOmniVideoCallClick,
                 )
                 if (state.sendButton.visible) {
-                    InputIconButton(
-                        iconRes = R.drawable.ic_send,
-                        contentDescriptionRes = R.string.send,
-                        tint = primary,
-                        width = 40.dp,
-                        height = 40.dp,
-                        enabled = state.sendButton.enabled,
-                        alpha = state.sendButton.alpha,
-                        onClick = callbacks.onSendClick,
-                        modifier = Modifier.homeResourceId("btn_send"),
-                    )
+                    val sendInteraction = remember { MutableInteractionSource() }
+                    val sendDescription = stringResource(R.string.send)
+                    Box(
+                        modifier = Modifier
+                            .homeResourceId("btn_send")
+                            .size(48.dp)
+                            .alpha(state.sendButton.alpha)
+                            .clickable(
+                                enabled = state.sendButton.enabled,
+                                interactionSource = sendInteraction,
+                                indication = ripple(
+                                    bounded = false,
+                                    color = textPrimary.copy(alpha = 0.16f),
+                                ),
+                                role = Role.Button,
+                                onClick = callbacks.onSendClick,
+                            )
+                            .semantics { contentDescription = sendDescription },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(sendBg),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                painter = painterResource(R.drawable.ic_arrow_up),
+                                contentDescription = null,
+                                colorFilter = ColorFilter.tint(sendIcon),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -677,18 +710,18 @@ fun HomeInputBar(
 private fun CapabilityToggleButton(
     checked: Boolean,
     @StringRes labelRes: Int,
+    @DrawableRes iconRes: Int,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val primary = colorResource(R.color.primary)
-    val primaryContainer = colorResource(R.color.primary_container)
-    val onPrimaryContainer = colorResource(R.color.on_primary_container)
-    val onSurfaceVariant = colorResource(R.color.on_surface_variant)
-    val outline = colorResource(R.color.outline)
-    val shape = RoundedCornerShape(14.dp)
-    val containerColor = if (checked) primaryContainer else Color.Transparent
-    val strokeColor = if (checked) primary else outline
-    val textColor = if (checked) onPrimaryContainer else onSurfaceVariant
+    val activeBg = colorResource(R.color.chat_chip_active_bg)
+    val activeText = colorResource(R.color.chat_chip_active_text)
+    val inactiveStroke = colorResource(R.color.chat_chip_stroke)
+    val inactiveText = colorResource(R.color.chat_chip_text)
+    val shape = RoundedCornerShape(16.dp)
+    val containerColor = if (checked) activeBg else Color.Transparent
+    val strokeColor = if (checked) activeBg else inactiveStroke
+    val contentColor = if (checked) activeText else inactiveText
     val label = stringResource(labelRes)
     val interactionSource = remember { MutableInteractionSource() }
 
@@ -698,26 +731,33 @@ private fun CapabilityToggleButton(
             .toggleable(
                 value = checked,
                 interactionSource = interactionSource,
-                indication = ripple(color = onSurfaceVariant.copy(alpha = 0.12f)),
+                indication = ripple(color = inactiveText.copy(alpha = 0.14f)),
                 role = Role.Button,
                 onValueChange = { onClick() },
             )
             .semantics { contentDescription = label },
         contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Row(
             modifier = Modifier
-                .height(28.dp)
+                .height(32.dp)
                 .clip(shape)
                 .background(containerColor, shape)
                 .border(1.dp, strokeColor, shape)
-                .padding(horizontal = 9.dp),
-            contentAlignment = Alignment.Center,
+                .padding(horizontal = 11.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
+            Image(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                colorFilter = ColorFilter.tint(contentColor),
+                modifier = Modifier.size(14.dp),
+            )
+            Spacer(Modifier.width(5.dp))
             Text(
                 text = label,
-                color = textColor,
-                fontSize = 11.sp,
+                color = contentColor,
+                fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
                 letterSpacing = 0.1.sp,
                 maxLines = 1,
@@ -737,15 +777,17 @@ private fun DocumentAttachmentChip(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = colorResource(R.color.secondary_container)
-    val contentColor = colorResource(R.color.on_secondary_container)
-    val primary = colorResource(R.color.primary)
-    val surfaceVariant = colorResource(R.color.surface_variant)
+    val containerColor = colorResource(R.color.chat_composer_bg)
+    val strokeColor = colorResource(R.color.chat_composer_stroke)
+    val contentColor = colorResource(R.color.chat_text_primary)
+    val secondaryColor = colorResource(R.color.chat_text_secondary)
+    val surfaceVariant = colorResource(R.color.chat_hairline)
     val shape = RoundedCornerShape(14.dp)
 
     Row(
         modifier = modifier
             .background(containerColor, shape)
+            .border(1.dp, strokeColor, shape)
             .padding(start = 12.dp, top = 8.dp, end = 6.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -753,7 +795,7 @@ private fun DocumentAttachmentChip(
             painter = painterResource(R.drawable.ic_document),
             contentDescription = null,
             modifier = Modifier.size(20.dp),
-            colorFilter = ColorFilter.tint(primary),
+            colorFilter = ColorFilter.tint(secondaryColor),
         )
         Spacer(Modifier.width(10.dp))
         Column(modifier = Modifier.weight(1f)) {
@@ -768,7 +810,7 @@ private fun DocumentAttachmentChip(
             )
             Text(
                 text = meta,
-                color = contentColor.copy(alpha = 0.82f),
+                color = secondaryColor,
                 fontSize = 11.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -790,7 +832,7 @@ private fun DocumentAttachmentChip(
                         .fillMaxWidth()
                         .height(3.dp)
                         .clip(RoundedCornerShape(2.dp)),
-                    color = primary,
+                    color = contentColor,
                     trackColor = surfaceVariant,
                     strokeCap = StrokeCap.Round,
                     gapSize = 0.dp,
@@ -801,7 +843,7 @@ private fun DocumentAttachmentChip(
         InputIconButton(
             iconRes = R.drawable.ic_close,
             contentDescriptionRes = R.string.doc_remove,
-            tint = contentColor,
+            tint = secondaryColor,
             width = 32.dp,
             height = 32.dp,
             enabled = true,
@@ -817,8 +859,9 @@ private fun TonalChipButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = colorResource(R.color.surface_container_highest)
-    val contentColor = colorResource(R.color.on_surface)
+    val containerColor = colorResource(R.color.chat_user_bubble)
+    val contentColor = colorResource(R.color.chat_text_primary)
+    val strokeColor = colorResource(R.color.chat_composer_stroke)
     val shape = RoundedCornerShape(15.dp)
     val interactionSource = remember { MutableInteractionSource() }
 
@@ -827,7 +870,7 @@ private fun TonalChipButton(
             .height(30.dp)
             .clip(shape)
             .background(containerColor, shape)
-            .border(1.dp, colorResource(R.color.outline_variant), shape)
+            .border(1.dp, strokeColor, shape)
             .clickable(
                 interactionSource = interactionSource,
                 indication = ripple(
@@ -859,10 +902,11 @@ private fun ImageAttachmentChip(
     onRemove: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val containerColor = colorResource(R.color.secondary_container)
-    val contentColor = colorResource(R.color.on_secondary_container)
-    val surfaceVariant = colorResource(R.color.surface_variant)
-    val primary = colorResource(R.color.primary)
+    val containerColor = colorResource(R.color.chat_composer_bg)
+    val strokeColor = colorResource(R.color.chat_composer_stroke)
+    val contentColor = colorResource(R.color.chat_text_primary)
+    val secondaryColor = colorResource(R.color.chat_text_secondary)
+    val thumbBg = colorResource(R.color.chat_user_bubble)
     val imageDescription = stringResource(R.string.image_desc)
     val safeThumbnail = thumbnail?.takeIf { !it.isRecycled }
     val imageBitmap = remember(safeThumbnail) { safeThumbnail?.asImageBitmap() }
@@ -871,6 +915,7 @@ private fun ImageAttachmentChip(
     Row(
         modifier = modifier
             .background(containerColor, shape)
+            .border(1.dp, strokeColor, shape)
             .padding(start = 8.dp, top = 6.dp, end = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -878,7 +923,7 @@ private fun ImageAttachmentChip(
             modifier = Modifier
                 .size(48.dp)
                 .clip(RoundedCornerShape(10.dp))
-                .background(surfaceVariant)
+                .background(thumbBg)
                 .semantics { contentDescription = imageDescription },
             contentAlignment = Alignment.Center,
         ) {
@@ -893,7 +938,7 @@ private fun ImageAttachmentChip(
             if (loading) {
                 CircularProgressIndicator(
                     modifier = Modifier.size(20.dp),
-                    color = primary,
+                    color = contentColor,
                     strokeWidth = 2.dp,
                     trackColor = Color.Transparent,
                 )
@@ -912,7 +957,7 @@ private fun ImageAttachmentChip(
             )
             Text(
                 text = meta,
-                color = contentColor.copy(alpha = 0.82f),
+                color = secondaryColor,
                 fontSize = 11.sp,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -925,7 +970,7 @@ private fun ImageAttachmentChip(
         InputIconButton(
             iconRes = R.drawable.ic_close,
             contentDescriptionRes = R.string.image_attachment_remove,
-            tint = contentColor,
+            tint = secondaryColor,
             width = 32.dp,
             height = 32.dp,
             enabled = true,
@@ -942,15 +987,15 @@ private fun InputTextField(
     focusRequester: FocusRequester,
     modifier: Modifier = Modifier,
 ) {
-    val onSurface = colorResource(R.color.on_surface)
+    val textPrimary = colorResource(R.color.chat_text_primary)
+    val hintColor = colorResource(R.color.chat_text_tertiary)
     val primary = colorResource(R.color.primary)
     val hint = stringResource(state.hintRes)
-    val textColor = if (state.enabled) onSurface else onSurface.copy(alpha = 0.38f)
-    val hintColor = onSurface.copy(alpha = 0.38f)
+    val textColor = if (state.enabled) textPrimary else hintColor
     val selectionColors = remember(primary) {
         TextSelectionColors(
             handleColor = primary,
-            backgroundColor = primary.copy(alpha = 0.6f),
+            backgroundColor = primary.copy(alpha = 0.4f),
         )
     }
     val interactionSource = remember { MutableInteractionSource() }
@@ -963,13 +1008,13 @@ private fun InputTextField(
             modifier = modifier
                 .homeResourceId("et_input")
                 .heightIn(min = 48.dp)
-                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .padding(horizontal = 12.dp, vertical = 12.dp)
                 .focusRequester(focusRequester)
                 .onFocusChanged { callbacks.onInputFocusChanged(it.isFocused) }
                 .semantics { contentDescription = hint },
             textStyle = TextStyle(
                 color = textColor,
-                fontSize = 15.sp,
+                fontSize = 15.5.sp,
             ),
             keyboardOptions = KeyboardOptions(
                 capitalization = KeyboardCapitalization.Sentences,
@@ -978,7 +1023,7 @@ private fun InputTextField(
             singleLine = false,
             maxLines = 4,
             interactionSource = interactionSource,
-            cursorBrush = SolidColor(if (state.enabled) primary else Color.Transparent),
+            cursorBrush = SolidColor(if (state.enabled) textPrimary else Color.Transparent),
             decorationBox = { innerTextField ->
                 Box(
                     modifier = Modifier.fillMaxWidth(),
@@ -988,7 +1033,7 @@ private fun InputTextField(
                         Text(
                             text = hint,
                             color = hintColor,
-                            fontSize = 15.sp,
+                            fontSize = 15.5.sp,
                         )
                     }
                     innerTextField()
@@ -1005,10 +1050,10 @@ private fun HoldToTalkHud(
     modifier: Modifier = Modifier,
 ) {
     val level by holdToTalkLevel
-    val onSurface = colorResource(R.color.on_surface)
+    val onSurface = colorResource(R.color.chat_text_primary)
     val error = colorResource(R.color.error)
-    val outline = colorResource(R.color.outline_variant)
-    val surface = colorResource(R.color.surface)
+    val outline = colorResource(R.color.chat_composer_stroke)
+    val surface = colorResource(R.color.chat_composer_bg)
     val maxSeconds = OmniVoiceSession.MAX_RECORD_SECONDS.toLong()
     val elapsedSeconds by produceState(
         initialValue = if (state.capped) maxSeconds else 0L,
@@ -1105,7 +1150,7 @@ private fun HoldToTalkButton(
     callbacks: HomeInputBarCallbacks,
     modifier: Modifier = Modifier,
 ) {
-    val onSurface = colorResource(R.color.on_surface)
+    val onSurface = colorResource(R.color.chat_text_primary)
     val labelRes = when (state.status) {
         HomeHoldToTalkStatus.HOLD -> R.string.omni_wechat_hold
         HomeHoldToTalkStatus.RELEASE_TO_SEND,
@@ -1283,7 +1328,7 @@ private fun InputIconButton(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val rippleColor = colorResource(R.color.on_surface).copy(alpha = 0.12f)
+    val rippleColor = colorResource(R.color.chat_text_primary).copy(alpha = 0.12f)
     val description = stringResource(contentDescriptionRes)
     val interactionSource = remember { MutableInteractionSource() }
 
