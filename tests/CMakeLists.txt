@@ -888,6 +888,12 @@ target_compile_features(test-image-policy PRIVATE cxx_std_17)
 llama_test(test-image-policy)
 set_tests_properties(test-image-policy PROPERTIES TIMEOUT 30)
 
+add_executable(test-minimax-h3-regression ../tools/imagegen/test_minimax_h3_regression.cpp)
+target_compile_features(test-minimax-h3-regression PRIVATE cxx_std_17)
+target_link_libraries(test-minimax-h3-regression PRIVATE ggml)
+llama_test(test-minimax-h3-regression)
+set_tests_properties(test-minimax-h3-regression PROPERTIES TIMEOUT 30)
+
 # R4a 合并门控真值表（纯函数）：MERGE_READS × MERGE_PREFETCH × io_budget ×
 # read_mode × managed，n>1 的 162 组 + n==1 的 162 组；reason 优先级固定。
 add_executable(test-moe-merge-gate test-moe-merge-gate.cpp)
@@ -1646,6 +1652,7 @@ set(MOBI_L0_CTESTS
     test-kv-snapshot-store
     test-load-mode-params
     test-minicpm5-moe
+    test-minimax-h3-regression
     test-mlock-lifetime
     test-mobi-moe-bridge
     test-moe-adaptive-prefetch
