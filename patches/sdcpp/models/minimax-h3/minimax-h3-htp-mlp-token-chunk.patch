@@ -1,0 +1,97 @@
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cmath>
++#include <cstdlib>
+ #include <set>
+ #include <string>
+ #include <tuple>
+@@ -139,6 +140,22 @@
+         }
+     };
+ 
++    // SD_H3_MLP_TOKEN_CHUNK=<tokens>: opt-in HTP memory mode that evaluates
++    // the DiT block MLP in token-row chunks (unset/0 = off, the default).
++    // Rounded up to a multiple of 32 rows so chunk starts stay aligned to
++    // the HMX row tile. Intended for long clips under a small max_vram.
++    static int64_t h3_htp_mlp_token_chunk() {
++        static const int64_t chunk = [] {
++            const char* env = std::getenv("SD_H3_MLP_TOKEN_CHUNK"); // ci-allow-env: opt-in MiniMax-H3 HTP MLP token chunking toggle (default OFF, read once via function-local static)
++            if (env == nullptr) {
++                return int64_t(0);
++            }
++            char* end = nullptr; const long long v = std::strtoll(env, &end, 10);
++            return end != env && *end == '\0' && v > 0 && v <= (1LL << 60) ? int64_t((v + 31) / 32 * 32) : int64_t(0);
++        }();
++        return chunk;
++    }
++
+     struct MLP : public UnaryBlock {
+         MLP(int64_t hidden_size,
+             int64_t ffn_hidden_size) {
+@@ -146,7 +163,33 @@
+             blocks["fc2"] = std::make_shared<Linear>(ffn_hidden_size, hidden_size, false, false, true, 1.f / 128.f);
+         }
+ 
++        // Opt-in token-row partition of the MLP (0 = off). Set per graph by the
++        // transformer; see h3_htp_mlp_token_chunk().
++        int64_t token_chunk = 0;
++
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) override {
++            // Every MLP output row depends only on the same input row, and the
++            // HTP matmul never splits K, so evaluating row chunks leaves the
++            // arithmetic of each row unchanged. The chunks stay inside the
++            // current graph segment: fc1/fc2 weights are not re-streamed, and
++            // the segment allocator reuses one chunk's fc1/SwiGLU buffers for
++            // the next, bounding that live set to `token_chunk` rows.
++            const int64_t rows = x->ne[1];
++            if (token_chunk <= 0 || rows <= token_chunk || x->ne[2] != 1 || x->ne[3] != 1 ||
++                !ggml_is_contiguous(x)) {
++                return forward_rows(ctx, x);
++            }
++            ggml_tensor* out = nullptr;
++            for (int64_t r0 = 0; r0 < rows; r0 += token_chunk) {
++                const int64_t r1 = std::min<int64_t>(rows, r0 + token_chunk);
++                auto part        = forward_rows(ctx, ggml_ext_slice(ctx->ggml_ctx, x, 1, r0, r1, false));
++                out              = out == nullptr ? part : ggml_concat(ctx->ggml_ctx, out, part, 1);
++            }
++            return out;
++        }
++
++    private:
++        ggml_tensor* forward_rows(GGMLRunnerContext* ctx, ggml_tensor* x) {
+             auto fc1     = std::dynamic_pointer_cast<Linear>(blocks["fc1"]);
+             auto fc2     = std::dynamic_pointer_cast<Linear>(blocks["fc2"]);
+             auto fc1_out = fc1->forward(ctx, x);
+@@ -411,7 +454,8 @@
+ 
+     struct TransformerBlock : public GGMLBlock {
+         Config config;
+-        int64_t block_index = -1;
++        int64_t block_index     = -1;
++        int64_t mlp_token_chunk = 0;
+ 
+         explicit TransformerBlock(const Config& config)
+             : config(config) {
+@@ -478,6 +522,7 @@
+                                        3,
+                                        3,
+                                        4);
++            mlp->token_chunk = mlp_token_chunk;
+             return gated_residual_segments(ctx->ggml_ctx,
+                                            x,
+                                            mlp->forward(ctx, h),
+@@ -729,9 +774,11 @@
+             // Short sequences can keep attention and the MLP within one HTP segment.
+             // Keep the mid-block cuts for longer sequences and batched inputs.
+             const bool split_mid_block = h->ne[1] > 5120 || h->ne[2] > 1;
++            const int64_t mlp_token_chunk = sd_backend_is(ctx->backend, "HTP") ? h3_htp_mlp_token_chunk() : 0;
+             for (int64_t i = 0; i < config.num_layers; ++i) {
+                 auto block = std::dynamic_pointer_cast<TransformerBlock>(blocks["blocks." + std::to_string(i)]);
+                 block->block_index = split_mid_block ? i : -1;
++                block->mlp_token_chunk = mlp_token_chunk;
+                 h          = block->forward(ctx, h, t_emb, segments, pe);
+                 sd::ggml_graph_cut::mark_graph_cut(h,
+                                                    "minimax_h3.blocks." + std::to_string(i),
