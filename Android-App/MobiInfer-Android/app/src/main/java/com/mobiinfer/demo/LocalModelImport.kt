@@ -125,9 +125,16 @@ internal object LocalModelImport {
         if (!marker.isFile) return false
         val members = marker.readLines().toSet()
         if (relative.substringAfter('/') !in members || members.any { !isSupportedPath(it) }) return false
+        // MoeRuntime writes these beside the main GGUF, including for copied bundles.
+        // The import directory is app-private, so both names are reserved app outputs.
+        val runtimeDir = File(directory, relative.substringAfter('/')).parentFile
         for (file in directory.walkTopDown()) {
             if (file.canonicalFile != file.absoluteFile) return false
-            if (file.isFile && file != marker && file.relativeTo(directory).invariantSeparatorsPath !in members) return false
+            val runtimeLog = file.parentFile == runtimeDir &&
+                (file.name == "runtime.log" || file.name == "benchmark.jsonl")
+            if (file.isFile && file != marker && !runtimeLog &&
+                file.relativeTo(directory).invariantSeparatorsPath !in members
+            ) return false
         }
         val trash = File(root, REMOVING + id)
         return !trash.exists() && directory.renameTo(trash) && trash.deleteRecursively()
