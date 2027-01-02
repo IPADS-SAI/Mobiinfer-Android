@@ -801,12 +801,26 @@ object DocumentTextExtractor {
         val differences: Map<Int, String> = emptyMap()
     )
 
-    private fun extractPdf(
+    internal const val MAX_PDF_OPERANDS = 64
+    internal const val MAX_PDF_GRAPHICS_DEPTH = 64
+
+    /** Pending operand count and saved graphics-state depth after running [streams] on one page state. */
+    internal fun pdfTextStateSizesAfter(streams: List<ByteArray>): Pair<Int, Int> {
+        val state = PdfTextState(PdfFont())
+        for (stream in streams) {
+            parseContentStreamText(stream, emptyMap(), state.activeFont, StringBuilder(), state) {}
+        }
+        return state.operands.size to state.savedFonts.size
+    }
+
+    internal fun extractPdf(
         bytes: ByteArray,
         fileName: String,
         contextSizeTokens: Int,
         maxModelContextSize: Int,
-        maxCharsOverride: Int?
+        maxCharsOverride: Int?,
+        // Per-call observation of retained ordered-page text; no shared test state.
+        onPageTextRetained: ((Int) -> Unit)? = null
     ): ExtractionResult {
         if (!isPdfMagic(bytes)) {
             return ExtractionResult.Failure(
@@ -986,7 +1000,8 @@ object DocumentTextExtractor {
             xobjects: Map<String, Int>,
             depth: Int,
             visitedXObjects: MutableSet<Int>,
-            sink: StringBuilder
+            sink: StringBuilder,
+            textState: PdfTextState = PdfTextState(fallbackFont)
         ) {
             if (sink.length >= MAX_FULL_EXTRACT_CHARS) return
             parseContentStreamText(
@@ -994,6 +1009,7 @@ object DocumentTextExtractor {
                 fonts = fonts,
                 fallbackFont = fallbackFont,
                 sink = sink,
+                state = textState,
                 onInvokeXObject = { name ->
                     if (depth >= MAX_PDF_XOBJECT_DEPTH) return@parseContentStreamText
                     val ref = xobjects[name] ?: return@parseContentStreamText
@@ -1014,27 +1030,40 @@ object DocumentTextExtractor {
         }
 
         // Collect pages in reading order via /Root -> /Pages tree (inheriting /Resources)
-        val pageTexts = ArrayList<String>()
+        val pageTexts = ArrayList<Pair<Int, String>>()
         val pages = collectOrderedPages(objects, parsed.rootRef, ::resolveResources)
 
         if (pages.isNotEmpty()) {
-            for (pageInfo in pages) {
+            var collectedChars = 0
+            for ((pageIndex, pageInfo) in pages.withIndex()) {
+                // The final normalization retains only this prefix. Keep up to a second
+                // nonempty page so the existing single-page/header formatting is preserved.
+                if (collectedChars >= MAX_FULL_EXTRACT_CHARS && pageTexts.size >= 2) break
                 val pageObj = objects[pageInfo.objNum] ?: continue
                 val (ownFonts, ownXObjs) = resolveResources(pageObj.dictText)
                 val fonts = pageInfo.inheritedFonts + ownFonts
                 val xobjs = pageInfo.inheritedXObjects + ownXObjs
-                val contentRefs = extractIndirectRefsInValue(pageObj.dictText, "/Contents")
+                val contentsObj = extractIndirectRef(pageObj.dictText, "/Contents")?.let { objects[it] }
+                val contentsDict = if (contentsObj != null && contentsObj.dictText.startsWith("[")) {
+                    // An indirect /Contents value may be an array, not only a stream.
+                    "/Contents ${contentsObj.dictText}"
+                } else {
+                    pageObj.dictText
+                }
+                val contentRefs = extractIndirectRefsInValue(contentsDict, "/Contents")
                 val pageSb = StringBuilder()
                 val visited = HashSet<Int>()
+                val textState = PdfTextState(fallbackFont)
                 for (cRef in contentRefs) {
                     val cObj = objects[cRef] ?: continue
                     val streamBytes = decodeObjectStream(cObj) ?: continue
-                    if (pageSb.isNotEmpty() && !pageSb.endsWith('\n')) pageSb.append('\n')
-                    extractContentStream(streamBytes, fonts, xobjs, 0, visited, pageSb)
+                    extractContentStream(streamBytes, fonts, xobjs, 0, visited, pageSb, textState)
                 }
                 val cleaned = normalizeText(pageSb.toString())
                 if (cleaned.isNotEmpty()) {
-                    pageTexts.add(cleaned)
+                    pageTexts.add((pageIndex + 1) to cleaned)
+                    collectedChars += cleaned.length
+                    onPageTextRetained?.invoke(collectedChars)
                 }
             }
         }
@@ -1072,19 +1101,19 @@ object DocumentTextExtractor {
             }
             val fallbackCleaned = normalizeText(fallbackSb.toString())
             if (fallbackCleaned.isNotEmpty()) {
-                pageTexts.add(fallbackCleaned)
+                pageTexts.add(1 to fallbackCleaned)
             }
         }
 
         val resolvedPageCount = maxOf(pages.size, pageTexts.size).takeIf { it > 0 }
         val combined = when {
             pageTexts.isEmpty() -> ""
-            pageTexts.size == 1 -> pageTexts[0]
+            pageTexts.size == 1 -> pageTexts[0].second
             else -> buildString {
-                pageTexts.forEachIndexed { idx, text ->
+                pageTexts.forEachIndexed { idx, (pageNumber, text) ->
                     if (idx > 0) append("\n\n")
                     append("--- Page ")
-                    append(idx + 1)
+                    append(pageNumber)
                     append(" ---\n")
                     append(text)
                 }
@@ -1655,20 +1684,31 @@ object DocumentTextExtractor {
         data class Op(val name: String) : PdfToken()
     }
 
+    // /Contents streams on the same page share text state and graphics state.
+    // Both stacks are capped: operators read only their last few operands, and real
+    // documents nest q/Q far less deeply (PDF guidance is 28 levels).
+    private class PdfTextState(var activeFont: PdfFont) {
+        val operands = ArrayList<PdfToken>(16)
+        val savedFonts = ArrayList<PdfFont>()
+        var unsavedDepth = 0
+        var inText = false
+        var lastY: Double? = null
+        var curY = 0.0
+        var curX = 0.0
+    }
+
     private fun parseContentStreamText(
         streamBytes: ByteArray,
         fonts: Map<String, PdfFont>,
         fallbackFont: PdfFont,
         sink: StringBuilder,
+        state: PdfTextState = PdfTextState(fallbackFont),
         onInvokeXObject: (String) -> Unit
-    ) {
+    ) = with(state) {
+        // Operands do not carry over between content streams, so earlier streams'
+        // payloads are not retained; fonts, text position and q/Q state do.
+        operands.clear()
         val tokens = tokenizeContentStream(streamBytes)
-        val operands = ArrayList<PdfToken>(16)
-        var inText = false
-        var activeFont: PdfFont = fallbackFont
-        var lastY: Double? = null
-        var curY = 0.0
-        var curX = 0.0
 
         fun ensureNewline() {
             if (sink.isNotEmpty() && !sink.endsWith('\n')) {
@@ -1686,10 +1726,17 @@ object DocumentTextExtractor {
         for (tok in tokens) {
             if (sink.length >= MAX_FULL_EXTRACT_CHARS) break
             if (tok !is PdfToken.Op) {
+                if (operands.size == MAX_PDF_OPERANDS) operands.removeAt(0)
                 operands.add(tok)
                 continue
             }
             when (tok.name) {
+                "q" -> if (savedFonts.size < MAX_PDF_GRAPHICS_DEPTH) savedFonts.add(activeFont) else unsavedDepth++
+                "Q" -> if (unsavedDepth > 0) {
+                    unsavedDepth--
+                } else if (savedFonts.isNotEmpty()) {
+                    activeFont = savedFonts.removeAt(savedFonts.lastIndex)
+                }
                 "BT" -> {
                     inText = true
                     curX = 0.0
@@ -2029,6 +2076,7 @@ object DocumentTextExtractor {
 
     private fun decodeSingleByte(code: Int, macRoman: Boolean): Char {
         if (code in 0x20..0x7E) return code.toChar()
+        if (macRoman && code in 0x80..0xFF) return MAC_ROMAN_80_FF[code - 0x80]
         if (!macRoman && code in 0x80..0x9F) {
             return WIN_ANSI_80_9F[code - 0x80]
         }
@@ -2042,6 +2090,18 @@ object DocumentTextExtractor {
         ' ', '\u2018', '\u2019', '\u201C', '\u201D', '\u2022', '\u2013', '\u2014',
         '\u02DC', '\u2122', '\u0161', '\u203A', '\u0153', ' ', '\u017E', '\u0178'
     )
+
+    // Extended Mac OS Roman fallback, including codes undefined by PDF MacRomanEncoding.
+    // Preserve legacy glyph mappings for Omega (U+2126), space and currency.
+    private const val MAC_ROMAN_80_FF =
+        "\u00C4\u00C5\u00C7\u00C9\u00D1\u00D6\u00DC\u00E1\u00E0\u00E2\u00E4\u00E3\u00E5\u00E7\u00E9\u00E8" +
+        "\u00EA\u00EB\u00ED\u00EC\u00EE\u00EF\u00F1\u00F3\u00F2\u00F4\u00F6\u00F5\u00FA\u00F9\u00FB\u00FC" +
+        "\u2020\u00B0\u00A2\u00A3\u00A7\u2022\u00B6\u00DF\u00AE\u00A9\u2122\u00B4\u00A8\u2260\u00C6\u00D8" +
+        "\u221E\u00B1\u2264\u2265\u00A5\u00B5\u2202\u2211\u220F\u03C0\u222B\u00AA\u00BA\u2126\u00E6\u00F8" +
+        "\u00BF\u00A1\u00AC\u221A\u0192\u2248\u2206\u00AB\u00BB\u2026\u0020\u00C0\u00C3\u00D5\u0152\u0153" +
+        "\u2013\u2014\u201C\u201D\u2018\u2019\u00F7\u25CA\u00FF\u0178\u2044\u00A4\u2039\u203A\uFB01\uFB02" +
+        "\u2021\u00B7\u201A\u201E\u2030\u00C2\u00CA\u00C1\u00CB\u00C8\u00CD\u00CE\u00CF\u00CC\u00D3\u00D4" +
+        "\uF8FF\u00D2\u00DA\u00DB\u00D9\u0131\u02C6\u02DC\u00AF\u02D8\u02D9\u02DA\u00B8\u02DD\u02DB\u02C7"
 
     // ------------------------------------------------------------------ PDF Dict Helpers
 
