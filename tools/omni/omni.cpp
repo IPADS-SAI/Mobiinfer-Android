@@ -16535,6 +16535,8 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
     std::vector<float> tts_output;
     tts_output.resize(1/* batch_size */ * (ctx_omni->params->n_ctx /* seq_len */ * 2) * 256);
     bool llm_finish = false;
+    // A sampled <|im_end|> is already in KV; the simplex turn close must not add another.
+    bool reply_closed = false;
     bool llm_first_token_logged = false;
     
     // 🔧 [修复双工缺字问题] 记录当前 chunk 是否是 turn 的结束
@@ -16661,6 +16663,8 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
                 
                 if (omni_is_end_token(ctx_omni, sampled_token)){
                     llm_finish = true;
+                    reply_closed = !ctx_omni->duplex_mode &&
+                        common_token_to_piece(ctx_omni->ctx_llama, sampled_token, true) == "<|im_end|>";
                     
                     // 🔧 [与 Python 对齐] 设置 llm_generation_done 标志
                     // TTS 线程会检查这个标志来决定是否添加 text_eos_embed
@@ -16955,8 +16959,11 @@ bool stream_decode(struct omni_context * ctx_omni, std::string debug_dir, int ro
         // 🔧 [整合] 为下一轮准备 <|im_end|>\n<|im_start|>user\n
         // 第一轮的 <|im_start|>user\n 在 sys prompt 末尾
         // 后续轮次需要在 decode 结束时添加，结束当前 assistant 回复并开始新一轮 user 输入
-        eval_string(ctx_omni, ctx_omni->params, "<|im_end|>\n<|im_start|>user\n", ctx_omni->params->n_batch, &ctx_omni->n_past, false);
-        print_with_timestamp("📍 为下一轮准备: eval <|im_end|>\\n<|im_start|>user\\n, n_past=%d\n", ctx_omni->n_past);
+        // If the model closed the reply with <|im_end|>, that token is already in KV.
+        const char * next_user = reply_closed ? "\n<|im_start|>user\n" : "<|im_end|>\n<|im_start|>user\n";
+        eval_string(ctx_omni, ctx_omni->params, next_user, ctx_omni->params->n_batch, &ctx_omni->n_past, false);
+        print_with_timestamp("📍 为下一轮准备: eval %s, n_past=%d\n",
+                             reply_closed ? "\\n<|im_start|>user\\n" : "<|im_end|>\\n<|im_start|>user\\n", ctx_omni->n_past);
     }
     
     // ==================== response unit 注册 ====================
