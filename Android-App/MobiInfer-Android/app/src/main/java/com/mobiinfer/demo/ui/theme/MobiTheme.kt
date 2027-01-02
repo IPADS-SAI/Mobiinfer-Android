@@ -18,6 +18,7 @@ import androidx.compose.ui.unit.sp
 data class MobiColors(
     val background: Color,
     val backgroundGrouped: Color,
+    val surface: Color,
     val surfaceRaised: Color,
     val fillSelected: Color,
     val field: Color,
@@ -39,6 +40,7 @@ data class MobiColors(
         val Light = MobiColors(
             background = Color(0xFFFFFFFF),
             backgroundGrouped = Color(0xFFF5F5F5),
+            surface = Color(0xFFFFFFFF),
             surfaceRaised = Color(0xFFFFFFFF),
             fillSelected = Color(0xFFEDEDED),
             field = Color(0xFFF5F5F5),
@@ -59,6 +61,7 @@ data class MobiColors(
         val Dark = MobiColors(
             background = Color(0xFF121212),
             backgroundGrouped = Color(0xFF1C1C1C),
+            surface = Color(0xFF1C1C1C),
             surfaceRaised = Color(0xFF262626),
             fillSelected = Color(0xFF2A2A2A),
             field = Color(0xFF1C1C1C),

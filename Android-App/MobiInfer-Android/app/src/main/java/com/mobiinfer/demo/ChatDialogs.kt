@@ -11,8 +11,8 @@ import kotlinx.coroutines.withContext
 
 /**
  * Stateless confirmation and prompt dialog builders extracted from
- * [MainActivity] (clear chat, rename conversation, delete conversation,
- * insufficient-storage warning).
+ * [MainActivity] (clear chat, rename conversation, insufficient-storage
+ * warning).
  */
 internal object ChatDialogs {
 
@@ -80,23 +80,6 @@ internal object ChatDialogs {
                     }
                 }
             }
-            .setNegativeButton(R.string.cancel, null)
-            .show()
-    }
-
-    fun showDeleteConversationDialog(
-        activity: AppCompatActivity,
-        count: Int,
-        onConfirmed: () -> Unit,
-    ) {
-        if (activity.isDestroyed || activity.isFinishing) return
-        AlertDialog.Builder(activity)
-            .setTitle(R.string.delete_conversation_title)
-            .setMessage(
-                if (count == 1) activity.getString(R.string.delete_conversation_confirm)
-                else activity.getString(R.string.delete_conversations_confirm, count)
-            )
-            .setPositiveButton(R.string.delete) { _, _ -> onConfirmed() }
             .setNegativeButton(R.string.cancel, null)
             .show()
     }
