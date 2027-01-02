@@ -852,7 +852,7 @@ struct MossLocalDepth::Impl {
 
         if (params.backend != nullptr) {
             primary_backend = params.backend;
-            use_sched       = true;
+            use_sched       = !ggml_backend_is_cpu(params.backend);
         } else {
             primary_backend = owned_cpu_backend.get();
             use_sched       = false;
@@ -1160,7 +1160,8 @@ struct MossLocalDepth::Impl {
             if (kv_poisoned) {
                 return set_err(err, "Local Depth KV state is poisoned after an earlier failure; call reset_kv()");
             }
-            if (kv_len < 0 || kv_len + spec.n_tokens > static_cast<int64_t>(cfg.max_seq_len)) {
+            if (kv_len < 0 || kv_len > static_cast<int64_t>(cfg.max_seq_len) ||
+                spec.n_tokens > static_cast<int64_t>(cfg.max_seq_len) - kv_len) {
                 return set_err(err, "Local Depth KV cache capacity exceeded");
             }
         } else if (spec.n_tokens > static_cast<int64_t>(cfg.max_seq_len)) {

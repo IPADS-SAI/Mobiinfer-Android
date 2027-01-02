@@ -3,6 +3,7 @@
 #include "ggml-cpu.h"
 #include "gguf.h"
 #include "llama.h"
+#include "src/llama-ext.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1068,6 +1069,10 @@ struct MossTtsRuntime::Impl {
         if (!global_ctx) {
             return set_err(err, "failed to create Global Qwen3 llama_context (embeddings/hidden-state mode)");
         }
+        // Switch to masked hidden-state extraction so multi-token prefill only computes and
+        // copies the final token's output row instead of all tokens in the batch.
+        llama_set_embeddings(global_ctx.get(), false);
+        llama_set_embeddings_masked(global_ctx.get(), true);
         n_ctx   = llama_n_ctx(global_ctx.get());
         n_batch = llama_n_batch(global_ctx.get());
 
@@ -1237,7 +1242,7 @@ struct MossTtsRuntime::Impl {
             batch.pos[i]       = pos_start + i;
             batch.n_seq_id[i]  = 1;
             batch.seq_id[i][0] = 0;
-            batch.logits[i]    = 1; // embeddings=true requires all tokens marked as outputs
+            batch.logits[i]    = (i + 1 == n_tokens) ? 1 : 0; // embeddings_masked=true: extract only tail hidden state
         }
 
         const int ret = llama_decode(global_ctx.get(), batch);

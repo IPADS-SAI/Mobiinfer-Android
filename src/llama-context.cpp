@@ -855,6 +855,11 @@ bool llama_context::set_sampler(llama_seq_id seq_id, llama_sampler * sampler) {
         return false;
     }
 
+    if (sampler && model.arch == LLM_ARCH_QWEN3 && model.output == nullptr) {
+        LLAMA_LOG_WARN("%s: backend sampling not supported when qwen3 model has no output.weight\n", __func__);
+        return false;
+    }
+
     if (sampler && model.split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
         static bool warned = false;
         if (!warned) {

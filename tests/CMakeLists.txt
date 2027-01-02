@@ -493,8 +493,8 @@ unset(LLAMA_TEST_NAME)
 llama_build_and_test(test-mtmd-bounds.cpp)
 target_link_libraries(test-mtmd-bounds PRIVATE mtmd)
 
-# MOSS-Audio-Tokenizer (v2 / Nano) streaming 48 kHz stereo audio codec
 if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    # MOSS-Audio-Tokenizer (v2 / Nano) streaming 48 kHz stereo audio codec
     add_executable(test-moss-audio-codec test-moss-audio-codec.cpp)
     target_include_directories(test-moss-audio-codec PRIVATE
         ${PROJECT_SOURCE_DIR}/tools/omni/moss_tts
@@ -503,17 +503,17 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     target_compile_features(test-moss-audio-codec PRIVATE cxx_std_17)
     llama_test(test-moss-audio-codec)
     set_tests_properties(test-moss-audio-codec PROPERTIES TIMEOUT 60)
-endif()
 
-# MOSS-TTS Local Depth, Qwen3 skip-lm_head, runtime, templates, sampler, and parity tests
-add_executable(test-moss-tts-forward test-moss-tts-forward.cpp)
-target_include_directories(test-moss-tts-forward PRIVATE
-    ${PROJECT_SOURCE_DIR}/tools/omni/moss_tts
-    ${PROJECT_SOURCE_DIR}/ggml/src)
-target_link_libraries(test-moss-tts-forward PRIVATE moss-tts-runtime llama ggml)
-target_compile_features(test-moss-tts-forward PRIVATE cxx_std_17)
-llama_test(test-moss-tts-forward)
-set_tests_properties(test-moss-tts-forward PROPERTIES TIMEOUT 60)
+    # MOSS-TTS Local Depth, Qwen3 skip-lm_head, runtime, templates, sampler, and parity tests
+    add_executable(test-moss-tts-forward test-moss-tts-forward.cpp)
+    target_include_directories(test-moss-tts-forward PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/omni/moss_tts
+        ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-moss-tts-forward PRIVATE moss-tts-runtime llama ggml)
+    target_compile_features(test-moss-tts-forward PRIVATE cxx_std_17)
+    llama_test(test-moss-tts-forward)
+    set_tests_properties(test-moss-tts-forward PROPERTIES TIMEOUT 60)
+endif()
 
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
