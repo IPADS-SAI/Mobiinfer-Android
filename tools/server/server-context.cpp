@@ -2305,8 +2305,10 @@ void server_context_impl::update_slots() {
                 // TODO: set result.probs
 
                 slot.n_decoded += 1;
+                slot.n_spec_pending = (int32_t) (ids.size() - 1 - i);
 
                 if (!process_token(result, slot)) {
+                    slot.n_spec_pending = 0;
                     slot.print_timings();
                     send_final_response(slot);
                     metrics.on_prediction(slot);
@@ -2315,6 +2317,7 @@ void server_context_impl::update_slots() {
                     break;
                 }
             }
+            slot.n_spec_pending = 0;
 
             slot.print_timings_tg();
 

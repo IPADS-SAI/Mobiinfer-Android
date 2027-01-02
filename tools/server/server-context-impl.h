@@ -104,6 +104,10 @@ struct server_slot {
     int32_t n_remaining = -1;
     int32_t i_batch     = -1;
 
+    // accepted speculative tokens already appended to prompt.tokens but not yet passed
+    // through process_token(); excluded from the context-capacity check
+    int32_t n_spec_pending = 0;
+
     int32_t n_prompt_tokens_cache     = 0;
     int32_t n_prompt_tokens_processed = 0;
 
