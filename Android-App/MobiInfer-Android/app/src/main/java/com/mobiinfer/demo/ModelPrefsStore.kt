@@ -86,6 +86,8 @@ object ModelPrefsStore {
     const val KV_PRECISION_Q8_0 = "q8_0"
     const val KV_PRECISION_TQ4_0 = "tq4_0"
     const val KV_CACHE_PREF_FILE = "kv_cache_type.pref"
+    const val KEY_INFERENCE_BACKEND_PREFERENCE = "inference_backend_preference"
+    const val INFERENCE_BACKEND_PREF_FILE = "inference_backend.pref"
     const val KEY_MODEL_SWITCHED = "model_switched"
     const val KEY_ENABLE_THINKING = "enable_thinking"
     const val KEY_SAMPLING_TEMPERATURE = "sampling_temperature"
@@ -321,6 +323,7 @@ object ModelPrefsStore {
             backendProbed = LlamaEngine.isBackendProbed(),
             activeBackend = LlamaEngine.getActiveBackend(),
             temporaryFallback = LlamaEngine.isTemporaryBackendFallback(),
+            unverifiedNpuHardware = LlamaEngine.isUnverifiedNpuHardware(),
         )
 
     internal fun shouldShowNonNpuDeviceNotice(
@@ -329,9 +332,13 @@ object ModelPrefsStore {
         activeBackend: RuntimeBackend,
         socModel: String = currentSocModel(),
         temporaryFallback: Boolean = false,
+        userPreference: InferenceBackendPreference = getInferenceBackendPreference(preferences),
+        unverifiedNpuHardware: Boolean = false,
     ): Boolean =
         backendProbed && !temporaryFallback &&
             !activeBackend.isHexagonNpu &&
+            userPreference != InferenceBackendPreference.VULKAN &&
+            !unverifiedNpuHardware &&
             detectLegacySnapdragonChip(socModel) == null &&
             !preferences.getBoolean(KEY_NON_NPU_NOTICE_SHOWN, false)
 
@@ -886,6 +893,66 @@ object ModelPrefsStore {
 
     fun syncKvCachePrecisionPrefFile(context: Context) {
         syncKvCachePrecisionPrefFile(context.cacheDir, getKvCachePrecision(context))
+    }
+
+    fun getInferenceBackendPreference(context: Context): InferenceBackendPreference =
+        getInferenceBackendPreference(prefs(context))
+
+    internal fun getInferenceBackendPreference(preferences: SharedPreferences): InferenceBackendPreference =
+        InferenceBackendPreference.fromPrefValue(
+            preferences.getString(KEY_INFERENCE_BACKEND_PREFERENCE, InferenceBackendPreference.AUTO.prefValue)
+        )
+
+    fun setInferenceBackendPreference(context: Context, preference: InferenceBackendPreference) {
+        setInferenceBackendPreference(prefs(context), preference)
+        syncInferenceBackendPrefFile(context, currentSocModel())
+    }
+
+    internal fun setInferenceBackendPreference(
+        preferences: SharedPreferences,
+        preference: InferenceBackendPreference,
+    ) {
+        val previous = getInferenceBackendPreference(preferences)
+        preferences.edit()
+            .putString(KEY_INFERENCE_BACKEND_PREFERENCE, preference.prefValue)
+            .apply {
+                if (preference != previous) {
+                    putBoolean(KEY_RUNTIME_RELOAD, true)
+                }
+            }
+            .apply()
+    }
+
+    fun syncInferenceBackendPrefFile(
+        context: Context,
+        socModel: String = currentSocModel(),
+        preference: InferenceBackendPreference = getInferenceBackendPreference(context),
+    ) {
+        syncInferenceBackendPrefFile(context.cacheDir, preference, socModel)
+    }
+
+    internal fun syncInferenceBackendPrefFile(
+        cacheDir: File,
+        preference: InferenceBackendPreference,
+        socModel: String,
+    ) {
+        val token = InferenceBackendPolicy.resolveNativeBackendPrefToken(preference, socModel)
+        val target = File(cacheDir, INFERENCE_BACKEND_PREF_FILE)
+        try {
+            if (token.isEmpty()) {
+                if (target.exists()) target.delete()
+                return
+            }
+            cacheDir.mkdirs()
+            val tmp = File(cacheDir, "$INFERENCE_BACKEND_PREF_FILE.tmp")
+            tmp.writeText(token, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(token, Charsets.UTF_8)
+                tmp.delete()
+            }
+        } catch (_: Exception) {
+            // Non-fatal: native backend resolver falls back to built-in default resolution.
+        }
     }
 
     internal fun syncKvCachePrecisionPrefFile(cacheDir: File, mode: String) {

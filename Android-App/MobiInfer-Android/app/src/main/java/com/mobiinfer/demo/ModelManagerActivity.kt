@@ -81,6 +81,7 @@ class ModelManagerActivity : AppCompatActivity() {
     private var orphanedCleanupInProgress = false
     private val reprobeController = CapabilityCardBinder.ReprobeController()
     private var reprobeJob: Job? = null
+    private var backendSwitchJob: Job? = null
     private var staticCapabilityFallback: DeviceCapabilityProfile? = null
     private var capabilityDetailsExpanded = false
 
@@ -207,6 +208,7 @@ class ModelManagerActivity : AppCompatActivity() {
             }
         }
         setupDeviceCapabilityCard()
+        setupInferenceBackend()
         setupModelList()
         ModelImportController(this, ::refreshStates)
         setupOrphanedModelStorage()
@@ -306,7 +308,9 @@ class ModelManagerActivity : AppCompatActivity() {
                         renderTabContent()
                         refreshImageToolSwitch()
                         renderDeviceCapabilityCard()
+                        refreshInferenceBackendUi()
                         updateMemoryBudgetVisibility()
+                        refreshContextPresets()
                         if (selectedTab == ModelManagerTab.IMAGE) {
                             refreshImageParameters()
                             imageApiController.refresh()
@@ -421,6 +425,16 @@ class ModelManagerActivity : AppCompatActivity() {
         badge.setTextColor(getColor(badgeTextRes))
 
         findViewById<View>(R.id.banner_capability_hyperos).isVisible = ui.hyperOsDmaBufCapped
+        val unverifiedNpuBanner = findViewById<View?>(R.id.banner_capability_unverified_npu)
+        unverifiedNpuBanner?.isVisible = ui.unverifiedNpuHardware
+        if (ui.unverifiedNpuHardware) {
+            val noticeRes = if (LlamaEngine.getActiveBackend().isHexagonNpu) {
+                R.string.home_chipset_unverified_npu_manual
+            } else {
+                R.string.home_chipset_unverified_npu_vulkan
+            }
+            findViewById<TextView?>(R.id.tv_capability_unverified_npu_notice)?.setText(noticeRes)
+        }
 
         val quarantineBanner = findViewById<View>(R.id.banner_capability_quarantine)
         quarantineBanner.isVisible = ui.hasSessionQuarantine
@@ -565,9 +579,13 @@ class ModelManagerActivity : AppCompatActivity() {
                         hexagonUnsupportedByPolicy = isMediaTek,
                     )
                 },
+                preferenceProvider = {
+                    LlamaEngine.getInferenceBackendPreference(this@ModelManagerActivity)
+                },
                 onStateUpdated = { state, _ ->
                     if (!isDestroyed && !isFinishing) {
                         renderDeviceCapabilityCard()
+                        refreshInferenceBackendUi()
                         if (state !is CapabilityCardBinder.ReprobeState.Probing) {
                             if (selectedTab == ModelManagerTab.OMNI) renderTabContent()
                             refreshImageToolSwitch()
@@ -579,6 +597,162 @@ class ModelManagerActivity : AppCompatActivity() {
                     }
                 },
             )
+        }
+    }
+
+    private fun setupInferenceBackend() {
+        val options: List<Pair<InferenceBackendPreference, MaterialButton>> = listOf(
+            InferenceBackendPreference.AUTO to findViewById(R.id.btn_backend_auto),
+            InferenceBackendPreference.NPU to findViewById(R.id.btn_backend_npu),
+            InferenceBackendPreference.VULKAN to findViewById(R.id.btn_backend_vulkan),
+        )
+        for ((pref, btn) in options) {
+            btn.setOnClickListener { onInferenceBackendSelected(pref) }
+        }
+        refreshInferenceBackendUi()
+    }
+
+    private fun inferenceBackendOptionLabelRes(preference: InferenceBackendPreference): Int = when (preference) {
+        InferenceBackendPreference.AUTO -> R.string.inference_backend_option_auto
+        InferenceBackendPreference.NPU -> R.string.inference_backend_option_npu
+        InferenceBackendPreference.VULKAN -> R.string.inference_backend_option_vulkan
+    }
+
+    private fun refreshInferenceBackendUi() {
+        if (isDestroyed || isFinishing) return
+        val valueView = findViewById<TextView?>(R.id.tv_inference_backend_value) ?: return
+        val statusView = findViewById<TextView?>(R.id.tv_inference_backend_status) ?: return
+        val btnAuto = findViewById<MaterialButton?>(R.id.btn_backend_auto) ?: return
+        val btnNpu = findViewById<MaterialButton?>(R.id.btn_backend_npu) ?: return
+        val btnVulkan = findViewById<MaterialButton?>(R.id.btn_backend_vulkan) ?: return
+
+        val probed = LlamaEngine.isBackendProbed()
+        val activeBackend = LlamaEngine.getActiveBackend()
+        val selectedPref = LlamaEngine.getInferenceBackendPreference(this)
+        val profile = reprobeController.latestProfile
+            ?: effectiveRuntimeCapabilities()?.profile
+            ?: CapabilityProbeCoordinator.cachedProfile()
+        val socModel = LlamaEngine.deviceSocModel
+        val mediaTek = LlamaEngine.isMediaTekDevice()
+        val npuAvailable = !probed || InferenceBackendPolicy.canSelectNpu(
+            profile = profile,
+            socModel = socModel,
+            mediaTek = mediaTek,
+            activeBackend = activeBackend,
+        )
+        val vulkanAvailable = !probed || InferenceBackendPolicy.canSelectVulkan(
+            profile = profile,
+            activeBackend = activeBackend,
+        )
+        val switching = backendSwitchJob?.isActive == true
+
+        styleContextPresetButton(btnAuto, selectedPref == InferenceBackendPreference.AUTO)
+        styleContextPresetButton(btnNpu, selectedPref == InferenceBackendPreference.NPU)
+        styleContextPresetButton(btnVulkan, selectedPref == InferenceBackendPreference.VULKAN)
+
+        btnAuto.isEnabled = !switching
+        btnNpu.isEnabled = !switching
+        btnVulkan.isEnabled = !switching
+        btnNpu.alpha = if (npuAvailable) 1f else 0.45f
+        btnVulkan.alpha = if (vulkanAvailable) 1f else 0.45f
+
+        val activeShortLabel = when {
+            !probed -> getString(R.string.home_chipset_checking)
+            activeBackend.isHexagonNpu -> getString(R.string.inference_backend_option_npu)
+            activeBackend == RuntimeBackend.GPU_VULKAN -> getString(R.string.inference_backend_option_vulkan)
+            else -> activeBackend.badge
+        }
+        valueView.text = activeShortLabel
+
+        val unverifiedNpu = probed && InferenceBackendPolicy.hasUnverifiedNpuHardware(profile, socModel)
+        when {
+            switching -> {
+                statusView.setTextColor(getColor(R.color.primary))
+                statusView.setText(R.string.inference_backend_status_switching)
+            }
+            !probed -> {
+                statusView.setTextColor(getColor(R.color.settings_text_secondary))
+                statusView.setText(R.string.home_chipset_checking)
+            }
+            unverifiedNpu && activeBackend == RuntimeBackend.GPU_VULKAN &&
+                selectedPref == InferenceBackendPreference.AUTO -> {
+                statusView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                statusView.setText(R.string.home_chipset_unverified_npu_vulkan)
+            }
+            unverifiedNpu && activeBackend.isHexagonNpu -> {
+                statusView.setTextColor(getColor(R.color.welcome_chipset_standard))
+                statusView.setText(R.string.home_chipset_unverified_npu_manual)
+            }
+            else -> {
+                val activeDesc = LlamaEngine.getActiveBackendDescription().ifBlank { activeShortLabel }
+                statusView.setTextColor(getColor(R.color.settings_text_secondary))
+                statusView.text = getString(R.string.inference_backend_status_active, activeDesc)
+            }
+        }
+    }
+
+    private fun onInferenceBackendSelected(preference: InferenceBackendPreference) {
+        if (isDestroyed || isFinishing) return
+        if (backendSwitchJob?.isActive == true) return
+        val current = LlamaEngine.getInferenceBackendPreference(this)
+        if (current == preference) return
+
+        val probed = LlamaEngine.isBackendProbed()
+        val profile = reprobeController.latestProfile
+            ?: effectiveRuntimeCapabilities()?.profile
+            ?: CapabilityProbeCoordinator.cachedProfile()
+        val socModel = LlamaEngine.deviceSocModel
+        val mediaTek = LlamaEngine.isMediaTekDevice()
+        val activeBackend = LlamaEngine.getActiveBackend()
+
+        if (probed && preference == InferenceBackendPreference.NPU &&
+            !InferenceBackendPolicy.canSelectNpu(profile, socModel, mediaTek, activeBackend)
+        ) {
+            Toast.makeText(this, R.string.inference_backend_npu_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+        if (probed && preference == InferenceBackendPreference.VULKAN &&
+            !InferenceBackendPolicy.canSelectVulkan(profile, activeBackend)
+        ) {
+            Toast.makeText(this, R.string.inference_backend_vulkan_unavailable, Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        backendSwitchJob = lifecycleScope.launch {
+            refreshInferenceBackendUi()
+            val result = try {
+                engine.switchInferenceBackend(preference)
+            } finally {
+                backendSwitchJob = null
+                if (!isDestroyed && !isFinishing) {
+                    refreshInferenceBackendUi()
+                }
+            }
+            if (isDestroyed || isFinishing) return@launch
+            if (result.busyRejected) {
+                Toast.makeText(
+                    this@ModelManagerActivity,
+                    R.string.inference_backend_busy_toast,
+                    Toast.LENGTH_SHORT,
+                ).show()
+                return@launch
+            }
+            findViewById<Toolbar?>(R.id.toolbar)?.let(::updateBackendSubtitle)
+            renderTabContent()
+            refreshImageToolSwitch()
+            renderDeviceCapabilityCard()
+            refreshInferenceBackendUi()
+            updateMemoryBudgetVisibility()
+            refreshContextPresets()
+            refreshStates()
+            val label = getString(inferenceBackendOptionLabelRes(preference))
+            val message = if (result.restartRequired) {
+                getString(R.string.inference_backend_restart_required_toast, label)
+            } else {
+                val activeLabel = result.description.ifBlank { label }
+                getString(R.string.inference_backend_switched_toast, activeLabel)
+            }
+            Toast.makeText(this@ModelManagerActivity, message, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -2770,6 +2944,7 @@ class ModelManagerActivity : AppCompatActivity() {
         // Selection may have changed on the home page.
         modelAdapter.updateSelection(selectedModelForTab()?.id ?: "")
         renderDeviceCapabilityCard()
+        refreshInferenceBackendUi()
         updateMemoryBudgetVisibility()
         refreshImageScale()
         refreshImageParameters()

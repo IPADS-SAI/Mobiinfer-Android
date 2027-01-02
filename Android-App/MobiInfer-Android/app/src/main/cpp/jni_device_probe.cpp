@@ -351,8 +351,14 @@ bool probe_hexagon_session_usable(ggml_backend_dev_t htp0) {
     return usable;
 }
 
-RuntimeBackend resolve_runtime_backend(bool allow_htp, std::string & desc_out) {
+RuntimeBackend resolve_runtime_backend(
+        bool allow_htp,
+        std::string & desc_out,
+        const std::string & app_backend_pref) {
     std::string force = read_android_force_backend_prop();
+    if (force.empty()) {
+        force = app_backend_pref;
+    }
     std::transform(force.begin(), force.end(), force.begin(), [](unsigned char c) {
         return static_cast<char>(std::tolower(c));
     });
