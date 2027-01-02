@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "models/minimax-h3",
   "layer_toml_sha256": "0ff360eca5bba71533a82379528fddbba655f6d2b3a7e88b3236c222b3102bc9",
-  "series_sha256": "95ac80a8be87c411750b506e0ec56c72767086d7891344524e98c69c62583c2a",
+  "series_sha256": "a589c8609f86f6bc85a929eb44026a08672c179d858408f6e251f8ad9a789c09",
   "patches": [
     {
       "name": "minimax-h3-dit-vae-names.patch",
@@ -11,6 +11,10 @@
     {
       "name": "minimax-h3-htp-mlp-token-chunk.patch",
       "sha256": "6983458d0df4ccf45ae7a3e6a5ed44e6a9421e96def19ee52f8ad99d12992f89"
+    },
+    {
+      "name": "minimax-h3-dit-span-views-and-prologue-cuts.patch",
+      "sha256": "37e9f410b10b526f5861b09fcb84167645ebd005d4c180edf457324a6abc5c09"
     }
   ],
   "overlays": [

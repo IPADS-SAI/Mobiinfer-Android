@@ -1,0 +1,71 @@
+diff --git a/ggml/src/ggml-alloc.c b/ggml/src/ggml-alloc.c
+--- a/ggml/src/ggml-alloc.c
++++ b/ggml/src/ggml-alloc.c
+@@ -451,6 +451,29 @@ static void ggml_vbuffer_reset(struct vbuffer * buf) {
+     }
+ }
+ 
++static bool ggml_vbuffer_resize_chunks(struct vbuffer * buf, ggml_backend_buffer_type_t buft,
++                                       struct ggml_dyn_tallocr * talloc) {
++    for (int c = talloc->n_chunks; c < GGML_VBUFFER_MAX_CHUNKS && buf->chunks[c]; ++c) {
++        ggml_backend_buffer_free(buf->chunks[c]);
++        buf->chunks[c] = NULL;
++    }
++    for (int c = 0; c < talloc->n_chunks; ++c) {
++        const size_t size = ggml_dyn_tallocr_max_size(talloc, c);
++        if (buf->chunks[c] && ggml_backend_buffer_get_size(buf->chunks[c]) >= size) {
++            continue;
++        }
++        ggml_backend_buffer_free(buf->chunks[c]);
++        buf->chunks[c] = ggml_backend_buft_alloc_buffer(buft, size);
++        if (!buf->chunks[c]) {
++            GGML_LOG_ERROR("%s: failed to allocate %s buffer chunk %d of size %zu\n",
++                           __func__, ggml_backend_buft_name(buft), c, size);
++            return false;
++        }
++        ggml_backend_buffer_set_usage(buf->chunks[c], GGML_BACKEND_BUFFER_USAGE_COMPUTE);
++    }
++    return true;
++}
++
+ 
+ /////////////////////////////////////
+ 
+@@ -901,6 +924,13 @@ static bool ggml_gallocr_reserve_n_impl(
+         }
+     }
+ 
++    const char * chunk_reuse_env = getenv("SD_GALLOC_CHUNK_REUSE"); // ci-allow-env: allocator A/B toggle
++    // A scheduler can still consume an earlier graph's buffers after a
++    // reservation that does not need that backend. Only resize direct
++    // single-buffer workspaces here and keep their reservation for empty graphs.
++    const bool reuse_chunks = !no_alloc && galloc->n_buffers == 1 &&
++                              galloc->buf_tallocs[0]->n_chunks > 0 &&
++                              (chunk_reuse_env == NULL || strcmp(chunk_reuse_env, "0") != 0);
+     // reallocate buffers if needed
+     for (int i = 0; i < galloc->n_buffers; i++) {
+         // if the buffer type is used multiple times, we reuse the same buffer
+@@ -911,6 +941,23 @@ static bool ggml_gallocr_reserve_n_impl(
+             }
+         }
+ 
++        if (reuse_chunks) {
++            struct vbuffer * buf = galloc->buffers[i];
++            if (buf == NULL) {
++                buf = (struct vbuffer *) calloc(1, sizeof(struct vbuffer));
++            }
++            if (buf == NULL || !ggml_vbuffer_resize_chunks(buf, galloc->bufts[i], galloc->buf_tallocs[i])) {
++                // Invalidate the reservation so a failed growth cannot leave a
++                // usable-looking allocation plan.
++                ggml_vbuffer_free(buf);
++                galloc->buffers[i] = NULL;
++                galloc->n_nodes = -1;
++                return false;
++            }
++            galloc->buffers[i] = buf;
++            continue;
++        }
++
+         // even if there are no tensors allocated in this buffer, we still need to allocate it to initialize views
+         bool realloc = galloc->buffers[i] == NULL;
+         size_t new_size = 0;

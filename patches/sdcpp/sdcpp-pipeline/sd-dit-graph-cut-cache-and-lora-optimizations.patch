@@ -1,0 +1,1067 @@
+diff --git a/src/core/ggml_graph_cut.cpp b/src/core/ggml_graph_cut.cpp
+--- a/src/core/ggml_graph_cut.cpp
++++ b/src/core/ggml_graph_cut.cpp
+@@ -1038,14 +1038,298 @@ namespace sd::ggml_graph_cut {
+         return sizes[0];
+     }
+ 
++    static size_t cut_add_bytes(size_t a, size_t b) {
++        return b > SIZE_MAX - a ? SIZE_MAX : a + b;
++    }
++
++    static bool coalesce_budget_limit(size_t max_backend_bytes, size_t* limit_out) {
++        if (max_backend_bytes == 0) {
++            return false;
++        }
++        // Keep the coalescing policy identical across embedders that lower
++        // the runtime capacity margin: the plan is built once per model and
++        // must stay conservative for the device budget reported here.
++        const size_t margin = std::max(sd_runtime_capacity_margin_bytes(),
++                                       static_cast<size_t>(512) * 1024 * 1024);
++        // Extra slack for buffers the per-segment estimate does not see
++        // (runner caches, scheduler host-side split copies, backend scratch
++        // above the runtime margin).
++        constexpr size_t kHeadroom = 96ULL * 1024ULL * 1024ULL;
++        if (max_backend_bytes <= margin || max_backend_bytes - margin <= kHeadroom) {
++            return false;
++        }
++        *limit_out = max_backend_bytes - margin - kHeadroom;
++        return true;
++    }
++
++    static ggml_tensor* canonical_param_for(const ggml_tensor* tensor,
++                                            const std::unordered_set<const ggml_tensor*>& params) {
++        for (const ggml_tensor* current = tensor; current != nullptr; current = current->view_src) {
++            if (params.find(current) != params.end()) {
++                return const_cast<ggml_tensor*>(current);
++            }
++        }
++        return nullptr;
++    }
++
++    static size_t segment_param_bytes(ggml_backend_t backend,
++                                      ggml_cgraph* gf,
++                                      const Segment& segment,
++                                      const std::unordered_set<const ggml_tensor*>& params) {
++        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
++        if (buft == nullptr) {
++            return SIZE_MAX;
++        }
++        const size_t alignment = ggml_backend_buft_get_alignment(buft);
++        if (alignment == 0) {
++            return SIZE_MAX;
++        }
++        std::unordered_set<const ggml_tensor*> seen;
++        size_t total = 0;
++        for (ggml_tensor* tensor : param_tensors(gf, segment)) {
++            ggml_tensor* canonical = canonical_param_for(tensor, params);
++            ggml_tensor* param     = canonical != nullptr ? canonical : tensor;
++            if (param == nullptr || !seen.insert(param).second) {
++                continue;
++            }
++            total = cut_add_bytes(total, GGML_PAD(ggml_backend_buft_get_alloc_size(buft, param), alignment));
++        }
++        return total;
++    }
++
++    static size_t cut_peak_bytes(ggml_backend_t backend,
++                                 ggml_cgraph* gf,
++                                 const Segment& segment) {
++        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
++        if (buft == nullptr) {
++            return SIZE_MAX;
++        }
++        const size_t alignment = ggml_backend_buft_get_alignment(buft);
++        if (alignment == 0) {
++            return SIZE_MAX;
++        }
++        auto tensor_cut_bytes = [&](ggml_tensor* tensor) {
++            ggml_tensor* source = cache_source_tensor(tensor);
++            if (source == nullptr) {
++                return size_t{0};
++            }
++            return GGML_PAD(ggml_backend_buft_get_alloc_size(buft, source), alignment);
++        };
++        size_t total = 0;
++        std::unordered_set<std::string> seen_inputs;
++        for (const auto& input : segment.input_refs) {
++            if (input.type != Segment::INPUT_PREVIOUS_CUT ||
++                !seen_inputs.insert(input.display_name).second) {
++                continue;
++            }
++            total = cut_add_bytes(total, tensor_cut_bytes(input_tensor(gf, input)));
++        }
++        std::unordered_set<std::string> seen_outputs;
++        for (int node_index : segment.output_node_indices) {
++            ggml_tensor* output = ggml_graph_node(gf, node_index);
++            if (output == nullptr || !is_graph_cut_tensor(output) ||
++                !seen_outputs.insert(output->name).second) {
++                continue;
++            }
++            total = cut_add_bytes(total, tensor_cut_bytes(output));
++        }
++        return total;
++    }
++
++    static bool input_ref_less(const Segment::InputRef& a, const Segment::InputRef& b) {
++        if (a.type != b.type) {
++            return a.type < b.type;
++        }
++        if (a.display_name != b.display_name) {
++            return a.display_name < b.display_name;
++        }
++        if (a.leaf_index != b.leaf_index) {
++            return a.leaf_index < b.leaf_index;
++        }
++        return a.node_index < b.node_index;
++    }
++
++    // Merge adjacent cut segments while the measured compute buffer plus the
++    // segment's weights and live cut cache still fit the device budget. Each
++    // segment boundary costs a weight buffer alloc/free and graph rebuild, so
++    // coalescing reduces per-segment host overhead without exceeding memory.
++    static void coalesce_segments(ggml_backend_t backend,
++                                  ggml_cgraph* gf,
++                                  Plan& plan,
++                                  const std::unordered_set<const ggml_tensor*>& params_tensor_set,
++                                  const char* log_desc) {
++        size_t merge_limit = 0;
++        if (!coalesce_budget_limit(plan.budget_bytes, &merge_limit) || plan.segments.size() < 2) {
++            return;
++        }
++        auto referenced_after = [&](size_t start_index, int node_index) {
++            for (size_t j = start_index; j < plan.segments.size(); ++j) {
++                for (const auto& input : plan.segments[j].input_refs) {
++                    if (input.type == Segment::INPUT_PREVIOUS_CUT && input.node_index == node_index) {
++                        return true;
++                    }
++                }
++            }
++            return false;
++        };
++
++        std::vector<Segment> out;
++        out.reserve(plan.segments.size());
++        size_t running_max_ws = 0;
++        size_t merged_count   = 0;
++        size_t current_index  = 0;
++        Segment current       = plan.segments[0];
++
++        auto try_merge = [&](const Segment& right, size_t right_index, Segment* result) -> bool {
++            Segment candidate;
++            candidate.group_name = current.group_name + "+" + right.group_name;
++            {
++                std::unordered_set<int> internal(current.internal_node_indices.begin(),
++                                                 current.internal_node_indices.end());
++                internal.insert(right.internal_node_indices.begin(), right.internal_node_indices.end());
++                candidate.internal_node_indices.assign(internal.begin(), internal.end());
++                std::sort(candidate.internal_node_indices.begin(), candidate.internal_node_indices.end());
++            }
++            std::unordered_set<int> left_outputs(current.output_node_indices.begin(),
++                                                 current.output_node_indices.end());
++            std::unordered_set<int> output_seen;
++            for (int node_index : right.output_node_indices) {
++                if (output_seen.insert(node_index).second) {
++                    candidate.output_node_indices.push_back(node_index);
++                }
++            }
++            for (int node_index : current.output_node_indices) {
++                const auto* output = ggml_graph_node(gf, node_index);
++                const bool exposed = (output->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
++                if ((exposed || referenced_after(right_index + 1, node_index)) &&
++                    output_seen.insert(node_index).second) {
++                    candidate.output_node_indices.push_back(node_index);
++                }
++            }
++            std::sort(candidate.output_node_indices.begin(), candidate.output_node_indices.end());
++
++            std::vector<Segment::InputRef> refs;
++            refs.reserve(current.input_refs.size() + right.input_refs.size());
++            for (const auto& ref : current.input_refs) {
++                refs.push_back(ref);
++            }
++            for (const auto& ref : right.input_refs) {
++                if (ref.type == Segment::INPUT_PREVIOUS_CUT &&
++                    left_outputs.find(ref.node_index) != left_outputs.end()) {
++                    continue;
++                }
++                refs.push_back(ref);
++            }
++            std::sort(refs.begin(), refs.end(), input_ref_less);
++            refs.erase(std::unique(refs.begin(),
++                                   refs.end(),
++                                   [](const Segment::InputRef& a, const Segment::InputRef& b) {
++                                       return a.type == b.type && a.display_name == b.display_name &&
++                                              a.leaf_index == b.leaf_index && a.node_index == b.node_index;
++                                   }),
++                       refs.end());
++            candidate.input_refs = std::move(refs);
++
++            if (candidate.internal_node_indices.empty() || candidate.output_node_indices.empty()) {
++                return false;
++            }
++            candidate.compute_buffer_size =
++                measure_segment_compute_buffer(backend, gf, candidate, log_desc);
++            const size_t params   = segment_param_bytes(backend, gf, candidate, params_tensor_set);
++            const size_t cut_peak = cut_peak_bytes(backend, gf, candidate);
++            if (params == SIZE_MAX || cut_peak == SIZE_MAX) {
++                return false;
++            }
++            const size_t max_ws = std::max(running_max_ws, candidate.compute_buffer_size);
++            // Async segment prefetch keeps the next segment's weights resident
++            // while the current one runs, so protected weight bytes can reach
++            // two merged segments at once (up to 2 * params per segment).
++            const size_t param_bound =
++                plan.prefetch_reserved ? cut_add_bytes(params, params) : params;
++            const size_t total = cut_add_bytes(cut_add_bytes(max_ws, param_bound), cut_peak);
++            if (total > merge_limit) {
++                return false;
++            }
++            *result = std::move(candidate);
++            return true;
++        };
++
++        while (current_index + 1 < plan.segments.size()) {
++            Segment merged;
++            // Segmented execution requires at least two segments. Keep the last
++            // boundary if the first segment already contains all prior cuts.
++            const bool keep_final_boundary = out.empty() && current_index + 2 == plan.segments.size();
++            if (!keep_final_boundary && try_merge(plan.segments[current_index + 1], current_index + 1, &merged)) {
++                current = std::move(merged);
++                ++current_index;
++                ++merged_count;
++                continue;
++            }
++            running_max_ws = std::max(running_max_ws, current.compute_buffer_size);
++            out.push_back(std::move(current));
++            ++current_index;
++            current = plan.segments[current_index];
++        }
++        running_max_ws = std::max(running_max_ws, current.compute_buffer_size);
++        out.push_back(std::move(current));
++
++        if (merged_count > 0) {
++            bool pairs_fit = true;
++            if (plan.prefetch_reserved) {
++                // Prefetch protects the current and next segment weights at
++                // the same time while the current segment runs. Verify every
++                // adjacent pair with the exact final segment shapes, since
++                // greedy merging can produce differently sized neighbours.
++                size_t prefix_max_ws = 0;
++                for (size_t i = 0; i < out.size(); ++i) {
++                    prefix_max_ws = std::max(prefix_max_ws, out[i].compute_buffer_size);
++                    if (i + 1 >= out.size()) {
++                        continue;
++                    }
++                    const size_t p0   = segment_param_bytes(backend, gf, out[i], params_tensor_set);
++                    const size_t p1   = segment_param_bytes(backend, gf, out[i + 1], params_tensor_set);
++                    const size_t cut  = cut_peak_bytes(backend, gf, out[i]);
++                    if (p0 == SIZE_MAX || p1 == SIZE_MAX || cut == SIZE_MAX) {
++                        pairs_fit = false;
++                        break;
++                    }
++                    const size_t need = cut_add_bytes(cut_add_bytes(p0, p1),
++                                                      cut_add_bytes(prefix_max_ws, cut));
++                    if (need > merge_limit) {
++                        pairs_fit = false;
++                        break;
++                    }
++                }
++            }
++            if (!pairs_fit) {
++                if (log_desc != nullptr) {
++                    LOG_VERBOSE("%s keeping original graph cuts: coalesced segments exceed prefetch double-buffer budget",
++                                log_desc);
++                }
++                return;
++            }
++            if (log_desc != nullptr) {
++                LOG_VERBOSE("%s coalesced graph cut segments: %zu -> %zu (budget %.1f MB, limit %.1f MB, prefetch_db=%d)",
++                            log_desc, plan.segments.size(), out.size(),
++                            plan.budget_bytes / (1024.0 * 1024.0), merge_limit / (1024.0 * 1024.0),
++                            plan.prefetch_reserved ? 1 : 0);
++            }
++            plan.segments = std::move(out);
++        }
++    }
++
+     Plan build_plan(ggml_backend_t backend,
+                     ggml_cgraph* gf,
+                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                    const char* log_desc) {
++                    const char* log_desc,
++                    size_t max_backend_bytes,
++                    bool prefetch_reserved) {
+         GGML_ASSERT(backend != nullptr);
+         GGML_ASSERT(gf != nullptr);
+         Plan plan;
+-        plan.available    = true;
++        plan.available         = true;
++        plan.budget_bytes      = max_backend_bytes;
++        plan.prefetch_reserved = prefetch_reserved;
+         const int n_nodes = ggml_graph_n_nodes(gf);
+         if (n_nodes <= 0) {
+             return plan;
+@@ -1145,6 +1429,8 @@ namespace sd::ggml_graph_cut {
+                           log_desc);
+         }
+ 
++        coalesce_segments(backend, gf, plan, params_tensor_set, log_desc);
++
+         std::unordered_set<std::string> future_cut_names;
+         for (auto segment = plan.segments.rbegin(); segment != plan.segments.rend(); ++segment) {
+             segment->future_cut_names = future_cut_names;
+@@ -1173,7 +1459,9 @@ namespace sd::ggml_graph_cut {
+                              ggml_cgraph* gf,
+                              PlanCache* cache,
+                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                             const char* log_desc) {
++                             const char* log_desc,
++                             size_t max_backend_bytes,
++                             bool prefetch_reserved) {
+         GGML_ASSERT(backend != nullptr);
+         GGML_ASSERT(gf != nullptr);
+         GGML_ASSERT(cache != nullptr);
+@@ -1181,14 +1469,17 @@ namespace sd::ggml_graph_cut {
+         const auto layout = graph_layout(gf, false, true);
+         auto& plans       = cache->graph_cut_plans;
+         for (auto it = plans.begin(); it != plans.end(); ++it) {
+-            if (it->available && plan_matches_graph(gf, *it, layout)) {
++            if (it->available && it->budget_bytes == max_backend_bytes &&
++                it->prefetch_reserved == prefetch_reserved &&
++                plan_matches_graph(gf, *it, layout)) {
+                 plans.splice(plans.begin(), plans, it);
+                 return plans.front();
+             }
+         }
+ 
+         int64_t t_plan_begin = ggml_time_ms();
+-        plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc));
++        plans.push_front(build_plan(backend, gf, params_tensor_set, log_desc, max_backend_bytes,
++                                    prefetch_reserved));
+         if (plans.size() > PlanCache::MAX_PLANS) {
+             plans.pop_back();
+         }
+diff --git a/src/core/ggml_graph_cut.h b/src/core/ggml_graph_cut.h
+--- a/src/core/ggml_graph_cut.h
++++ b/src/core/ggml_graph_cut.h
+@@ -42,6 +42,8 @@ namespace sd::ggml_graph_cut {
+         bool has_cuts              = false;
+         bool valid                 = true;
+         size_t compute_buffer_size = 0;
++        size_t budget_bytes        = 0;
++        bool prefetch_reserved     = false;
+         std::vector<uint64_t> layout;
+         std::vector<std::string> leaf_names;
+         std::vector<std::pair<int, std::string>> cut_markers;
+@@ -118,13 +120,17 @@ namespace sd::ggml_graph_cut {
+     Plan build_plan(ggml_backend_t backend,
+                     ggml_cgraph* gf,
+                     const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                    const char* log_desc);
++                    const char* log_desc,
++                    size_t max_backend_bytes = 0,
++                    bool prefetch_reserved = false);
+     // The returned reference is valid until its cache entry is evicted or the cache is destroyed.
+     const Plan& resolve_plan(ggml_backend_t backend,
+                              ggml_cgraph* gf,
+                              PlanCache* cache,
+                              const std::unordered_set<const ggml_tensor*>& params_tensor_set,
+-                             const char* log_desc);
++                             const char* log_desc,
++                             size_t max_backend_bytes = 0,
++                             bool prefetch_reserved = false);
+ 
+ }  // namespace sd::ggml_graph_cut
+ 
+diff --git a/src/core/ggml_runner.cpp b/src/core/ggml_runner.cpp
+--- a/src/core/ggml_runner.cpp
++++ b/src/core/ggml_runner.cpp
+@@ -508,11 +508,15 @@ void GGMLRunner::copy_data_to_backend_tensor(ggml_cgraph* gf, bool clear_after_c
+ 
+ const GGMLRunner::GraphCutPlan& GGMLRunner::resolve_graph_cut_plan(ggml_cgraph* gf) {
+     GGML_ASSERT(gf != nullptr);
++    auto manager = residency_manager.lock();
++    const bool prefetch_reserved = manager != nullptr && manager->prefetch_enabled();
+     return sd::ggml_graph_cut::resolve_plan(runtime_backend,
+                                             gf,
+                                             &graph_cut_plan_cache_,
+                                             params_tensor_set_,
+-                                            get_desc().c_str());
++                                            get_desc().c_str(),
++                                            max_graph_vram_bytes,
++                                            prefetch_reserved);
+ }
+ 
+ const GGMLRunner::GraphCutPlan& GGMLRunner::resolve_graph_cut_layer_split_plan(ggml_cgraph* gf) {
+diff --git a/src/core/runner_cache.cpp b/src/core/runner_cache.cpp
+--- a/src/core/runner_cache.cpp
++++ b/src/core/runner_cache.cpp
+@@ -82,6 +82,17 @@ namespace sd {
+         return bytes;
+     }
+ 
++    std::map<size_t, size_t> CachedBufferPool::counts_by_size(ggml_backend_buffer_type_t buft) const {
++        std::map<size_t, size_t> counts;
++        for (const auto& entry : free_buffers_) {
++            if (entry.first.first != buft) {
++                continue;
++            }
++            counts[entry.first.second] += entry.second.size();
++        }
++        return counts;
++    }
++
+     void CachedBufferPool::clear() {
+         for (auto& entry : free_buffers_) {
+             for (ggml_backend_buffer_t buffer : entry.second) {
+@@ -344,16 +355,50 @@ namespace sd {
+             return SIZE_MAX;
+         }
+         const size_t alignment = ggml_backend_buft_get_alignment(buffer_type);
+-        size_t total_size      = 0;
++        if (alignment == 0 || (alignment & (alignment - 1)) != 0) {
++            size_t total_size = 0;
++            for (size_t output_idx = 0; output_idx < segment.output_node_indices.size(); ++output_idx) {
++                ggml_tensor* output = ggml_graph_cut::output_tensor(graph, segment, output_idx);
++                if (output == nullptr || !ggml_graph_cut::is_graph_cut_tensor(output) ||
++                    !segment.future_cut_names.count(output->name)) {
++                    continue;
++                }
++                ggml_tensor* source      = ggml_graph_cut::cache_source_tensor(output);
++                const size_t tensor_size = GGML_PAD(
++                    ggml_backend_buft_get_alloc_size(buffer_type, source), alignment);
++                total_size = tensor_size > SIZE_MAX - total_size ? SIZE_MAX : total_size + tensor_size;
++            }
++            return total_size;
++        }
++        // capture() recycles buffers from the pool (including the buffer of a
++        // replaced tensor with the same name) instead of allocating a new
++        // one. resident_bytes() already charges those buffers, so only the
++        // shortfall beyond them is a new allocation; charging the full output
++        // size on top of the resident pool double-counted every cut tensor
++        // and forced needless workspace releases/reallocations.
++        std::map<size_t, size_t> available = pool_.counts_by_size(buffer_type);
++        size_t total_size                  = 0;
+         for (size_t output_idx = 0; output_idx < segment.output_node_indices.size(); ++output_idx) {
+             ggml_tensor* output = ggml_graph_cut::output_tensor(graph, segment, output_idx);
+             if (output == nullptr || !ggml_graph_cut::is_graph_cut_tensor(output) ||
+                 !segment.future_cut_names.count(output->name)) {
+                 continue;
+             }
++            auto existing = tensors_.find(output->name);
++            if (existing != tensors_.end()) {
++                auto buffer = existing->second != nullptr ? existing->second->buffer : nullptr;
++                if (buffer != nullptr && ggml_backend_buffer_get_type(buffer) == buffer_type) {
++                    available[ggml_backend_buffer_get_size(buffer)]++;
++                }
++            }
+             ggml_tensor* source      = ggml_graph_cut::cache_source_tensor(output);
+             const size_t tensor_size = GGML_PAD(
+                 ggml_backend_buft_get_alloc_size(buffer_type, source), alignment);
++            auto reusable = available.find(tensor_size);
++            if (reusable != available.end() && reusable->second > 0) {
++                reusable->second--;
++                continue;
++            }
+             total_size = tensor_size > SIZE_MAX - total_size ? SIZE_MAX : total_size + tensor_size;
+         }
+         return total_size;
+diff --git a/src/core/runner_cache.h b/src/core/runner_cache.h
+--- a/src/core/runner_cache.h
++++ b/src/core/runner_cache.h
+@@ -39,6 +39,7 @@ namespace sd {
+         ggml_backend_buffer_t take(ggml_backend_buffer_type_t buft, size_t size);
+         void put(ggml_backend_buffer_t buffer);
+         size_t resident_bytes(ggml_backend_dev_t device) const;
++        std::map<size_t, size_t> counts_by_size(ggml_backend_buffer_type_t buft) const;
+         void clear();
+     };
+ 
+diff --git a/src/model/adapter/lora.hpp b/src/model/adapter/lora.hpp
+--- a/src/model/adapter/lora.hpp
++++ b/src/model/adapter/lora.hpp
+@@ -126,6 +126,20 @@ struct LoraModel : public GGMLRunner {
+             return false;
+         for (const auto& entry : tensors)
+             registered_params.push_back(entry.second);
++        // Adapters that store a fused two-half lora_up weight in the opposite
++        // half order are loaded with the halves swapped once, so the resident
++        // parameter itself is in canonical order and keeps the regular
++        // parameter fast paths (e.g. HTP F16 weight pre-tiling). Tensors that
++        // cannot be transformed keep the per-call swap fallback below.
++        for (auto it = swapped_lora_up_tensors.begin(); it != swapped_lora_up_tensors.end();) {
++            auto tensor_it = lora_tensors.find(*it);
++            if (tensor_it != lora_tensors.end() && tensor_it->second != nullptr &&
++                model_manager->set_param_swap_halves(tensor_it->second)) {
++                it = swapped_lora_up_tensors.erase(it);
++            } else {
++                ++it;
++            }
++        }
+         return model_manager->validate_registered_tensors();
+     }
+ 
+@@ -289,7 +303,9 @@ struct LoraModel : public GGMLRunner {
+             scale_value *= multiplier;
+ 
+             auto curr_updown = ggml_ext_merge_lora(ctx, lora_down, lora_up, lora_mid);
+-            curr_updown      = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            if (scale_value != 1.0f) {
++                curr_updown = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            }
+ 
+             if (updown == nullptr) {
+                 updown = curr_updown;
+@@ -329,7 +345,9 @@ struct LoraModel : public GGMLRunner {
+             float scale_value = 1.0f;
+             scale_value *= multiplier;
+ 
+-            curr_updown = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            if (scale_value != 1.0f) {
++                curr_updown = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            }
+ 
+             if (updown == nullptr) {
+                 updown = curr_updown;
+@@ -438,7 +456,9 @@ struct LoraModel : public GGMLRunner {
+             ggml_tensor* updown_1 = ggml_ext_merge_lora(ctx, hada_1_down, hada_1_up, hada_1_mid);
+             ggml_tensor* updown_2 = ggml_ext_merge_lora(ctx, hada_2_down, hada_2_up, hada_2_mid);
+             auto curr_updown      = ggml_mul_inplace(ctx, updown_1, updown_2);
+-            curr_updown           = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            if (scale_value != 1.0f) {
++                curr_updown = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            }
+             if (updown == nullptr) {
+                 updown = curr_updown;
+             } else {
+@@ -554,7 +574,9 @@ struct LoraModel : public GGMLRunner {
+             scale_value *= multiplier;
+ 
+             auto curr_updown = ggml_ext_kronecker(ctx, lokr_w1, lokr_w2);
+-            curr_updown      = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            if (scale_value != 1.0f) {
++                curr_updown = ggml_ext_scale(ctx, curr_updown, scale_value, true);
++            }
+ 
+             if (updown == nullptr) {
+                 updown = curr_updown;
+@@ -619,12 +641,88 @@ struct LoraModel : public GGMLRunner {
+         return diff;
+     }
+ 
++    // True when the linear's output scale 1/scale is an exact power of two and
++    // can therefore be moved across the LoRA + main residual ADD without any
++    // rounding change (see forward_with_lora).
++    static bool linear_out_scale_foldable(float scale) {
++        if (scale == 1.f) {
++            return true;
++        }
++        if (!std::isfinite(scale) || scale == 0.f) {
++            return false;
++        }
++        int e_scale = 0;
++        int e_inv   = 0;
++        const float m_scale = std::frexp(scale, &e_scale);
++        const float m_inv   = std::frexp(1.f / scale, &e_inv);
++        if (m_scale != 0.5f || m_inv != 0.5f) {
++            return false;
++        }
++        // Keep well away from FP32 overflow/subnormal thresholds: the HMX F32
++        // matmul results are exact FP16 values (|v| <= 65504 or 0).
++        return e_inv >= -32 && e_inv <= 32;
++    }
++
++    // Eligibility for the raw-output linear path: a plain single-key LoRA
++    // (no raw-diff / LoHa / LoKr tensors, no stacked `.1.` key), an exact
++    // identity out scale (scale_value == 1) and no conv path. When this
++    // holds, moving the power-of-two 1/scale multiply behind the main+LoRA
++    // ADD is bit-identical and lets the HTP planner fuse the ADD into the
++    // lora_up matmul output epilogue (residual streamed from DDR).
++    bool linear_raw_out_eligible(const std::string& model_tensor_name) const {
++        const std::string prefix = "lora." + model_tensor_name + ".";
++        bool has_up              = false;
++        bool has_down            = false;
++        for (const auto& kv : lora_tensors) {
++            if (!starts_with(kv.first, prefix)) {
++                continue;
++            }
++            const std::string suffix = kv.first.substr(prefix.size());
++            if (suffix == "lora_up") {
++                has_up = true;
++            } else if (suffix == "lora_down") {
++                has_down = true;
++            } else if (suffix == "lora_mid" || suffix == "alpha" || suffix == "scale") {
++                // allowed
++            } else {
++                // raw diff, hada_*, lokr_*, stacked-key `.1.` entries, etc.
++                return false;
++            }
++        }
++        if (!has_up || !has_down) {
++            return false;
++        }
++        auto down_it = lora_tensors.find(prefix + "lora_down");
++        if (down_it == lora_tensors.end() || down_it->second == nullptr) {
++            return false;
++        }
++        ggml_tensor* lora_down = down_it->second;
++        int64_t rank           = lora_down->ne[ggml_n_dims(lora_down) - 1];
++        if (rank <= 0) {
++            return false;
++        }
++        float scale_value      = metadata_alpha >= 0.f ? metadata_alpha / rank : 1.f;
++        auto iter              = lora_tensors.find(prefix + "scale");
++        if (iter != lora_tensors.end()) {
++            scale_value = scalar_value(iter->second);
++        } else {
++            iter = lora_tensors.find(prefix + "alpha");
++            if (iter != lora_tensors.end()) {
++                scale_value = scalar_value(iter->second) / rank;
++            }
++        }
++        scale_value *= multiplier;
++        return scale_value == 1.0f;
++    }
++
+     ggml_tensor* get_out_diff(ggml_context* ctx,
+                               ggml_backend_t backend,
+                               ggml_tensor* x,
+                               ggml_tensor* model_weight,
+                               WeightAdapter::ForwardParams forward_params,
+-                              const std::string& model_tensor_name) {
++                              const std::string& model_tensor_name,
++                              ggml_tensor* x_prescaled = nullptr,
++                              bool raw_out = false) {
+         ggml_tensor* out_diff = nullptr;
+         int index             = 0;
+ 
+@@ -847,14 +945,20 @@ struct LoraModel : public GGMLRunner {
+                 }
+             }
+             scale_value *= multiplier;
++            if (raw_out && (is_conv2d || scale_value != 1.0f)) {
++                return nullptr;
++            }
+ 
+             ggml_tensor* lx;
+             if (!is_conv2d) {
+-                lx = ggml_ext_linear(ctx, x, lora_down, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++                const bool   use_raw   = raw_out && x_prescaled != nullptr;
++                const float  lin_scale = use_raw ? 1.f : forward_params.linear.scale;
++                ggml_tensor* lin_x     = use_raw ? x_prescaled : x;
++                lx                     = ggml_ext_linear(ctx, lin_x, lora_down, nullptr, forward_params.linear.force_prec_f32, lin_scale);
+                 if (lora_mid) {
+-                    lx = ggml_ext_linear(ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++                    lx = ggml_ext_linear(ctx, lx, lora_mid, nullptr, forward_params.linear.force_prec_f32, lin_scale);
+                 }
+-                lx = ggml_ext_linear(ctx, lx, lora_up, nullptr, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++                lx = ggml_ext_linear(ctx, lx, lora_up, nullptr, forward_params.linear.force_prec_f32, lin_scale);
+             } else {  // OP_CONV2D
+                 lx = ggml_ext_conv_2d(ctx,
+                                       x,
+@@ -902,7 +1006,8 @@ struct LoraModel : public GGMLRunner {
+                                       forward_params.conv2d.scale);
+             }
+ 
+-            auto curr_out_diff = ggml_ext_scale(ctx, lx, scale_value, true);
++            auto curr_out_diff = raw_out ? lx
++                                         : (scale_value != 1.0f ? ggml_ext_scale(ctx, lx, scale_value, true) : lx);
+             if (out_diff == nullptr) {
+                 out_diff = curr_out_diff;
+             } else {
+@@ -1093,7 +1198,28 @@ public:
+         }
+         ggml_tensor* out;
+         if (forward_params.op_type == ForwardParams::op_type_t::OP_LINEAR) {
+-            out = ggml_ext_linear(ctx, x, w, b, forward_params.linear.force_prec_f32, forward_params.linear.scale);
++            const float scale = forward_params.linear.scale;
++            // Raw-output linear path (HTP): factor the linear's power-of-two
++            // output scale out of both branches so the main + LoRA residual ADD
++            // directly consumes the lora_up matmul and can be fused into its
++            // output epilogue.  fl(p*o) + fl(u*o) == fl(p + u)*o for an exact
++            // power-of-two o on the FP16-rounded HMX results, so this is
++            // bit-identical to the separate scaled branches.
++            if (b == nullptr && lora_models.size() == 1 && lora_models[0] != nullptr &&
++                sd_backend_is(backend, "HTP") && x != nullptr && x->type == GGML_TYPE_F32 &&
++                x->ne[2] == 1 && x->ne[3] == 1 && LoraModel::linear_out_scale_foldable(scale) &&
++                lora_models[0]->linear_raw_out_eligible(prefix + "weight")) {
++                ggml_tensor* x_scaled = scale != 1.f ? ggml_ext_scale(ctx, x, scale) : x;
++                ggml_tensor* out_diff = lora_models[0]->get_out_diff(ctx, backend, x, w, forward_params, prefix + "weight", x_scaled, true);
++                if (out_diff != nullptr) {
++                    // Destination is the lora_up matmul output buffer so the
++                    // residual (main raw matmul output) never aliases it.
++                    ggml_tensor* out_raw = ggml_ext_linear(ctx, x_scaled, w, nullptr, forward_params.linear.force_prec_f32, 1.f);
++                    out_raw = ggml_add_inplace(ctx, out_diff, out_raw);
++                    return scale == 1.f ? out_raw : ggml_ext_scale(ctx, out_raw, 1.f / scale, true);
++                }
++            }
++            out = ggml_ext_linear(ctx, x, w, b, forward_params.linear.force_prec_f32, scale);
+         } else {  // OP_CONV2D
+             out = ggml_ext_conv_2d(ctx,
+                                    x,
+diff --git a/src/model_manager.cpp b/src/model_manager.cpp
+--- a/src/model_manager.cpp
++++ b/src/model_manager.cpp
+@@ -15,6 +15,7 @@
+ #ifdef GGML_USE_HEXAGON
+ #include "ggml-hexagon.h"
+ #endif
++#include "core/tensor_half_swap.h"
+ #include "core/util.h"
+ #include "model/adapter/lora.hpp"
+ 
+@@ -345,6 +346,28 @@ bool ModelManager::unregister_param_tensors(ModelComponent component, size_t* re
+     return unregister_tensor_states(states, registered_tensor_size);
+ }
+ 
++bool ModelManager::set_param_swap_halves(ggml_tensor* tensor) {
++    if (tensor == nullptr) {
++        return false;
++    }
++    auto it = tensor_states_by_tensor_.find(tensor);
++    if (it == tensor_states_by_tensor_.end() || it->second == nullptr) {
++        return false;
++    }
++    TensorState& state = *it->second;
++    if (state.sources.empty() || state.tensor != tensor || tensor->view_src != nullptr ||
++        tensor->ne[1] < 2 || (tensor->ne[1] & 1) != 0 || tensor->ne[2] != 1 || tensor->ne[3] != 1 ||
++        !ggml_is_contiguous(tensor)) {
++        return false;
++    }
++    const size_t nbytes = ggml_nbytes(tensor);
++    if (nbytes < 2 || (nbytes & 1u) != 0) {
++        return false;
++    }
++    state.swap_halves_on_load = true;
++    return true;
++}
++
+ bool ModelManager::unregister_param_tensors(const std::vector<ggml_tensor*>& tensors) {
+     std::unordered_set<TensorState*> states;
+     for (auto tensor : tensors) {
+@@ -1338,8 +1361,13 @@ bool ModelManager::load_tensor_parts(TensorState& state) {
+         return false;
+     }
+     if (!buffer.empty()) {
++        if (state.swap_halves_on_load) {
++            swap_tensor_buffer_halves(buffer.data(), size);
++        }
+         // Upload the assembled tensor once, including for row-split backend buffers.
+         ggml_backend_tensor_set(state.tensor, buffer.data(), 0, size);
++    } else if (state.swap_halves_on_load) {
++        swap_tensor_buffer_halves(state.tensor->data, size);
+     }
+ #ifdef GGML_USE_HEXAGON
+     ggml_backend_hexagon_mmap_preload_tensor_loaded(state.tensor);
+@@ -1354,15 +1382,32 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+     using ReadGroup = std::pair<ModelLoader::FileId, SDVersion>;
+     using ReadBatch = std::map<std::string, std::vector<ggml_tensor*>>;
+     std::map<ReadGroup, std::vector<ReadBatch>> groups;
++    std::map<ReadGroup, ReadBatch> swap_batches;
++    struct SwapStage {
++        TensorState* state          = nullptr;
++        ggml_tensor* stage          = nullptr;
++        std::vector<uint8_t> buffer;
++        bool host_direct            = false;
++    };
++    std::vector<SwapStage> swap_stages;
+     size_t part_count = 0;
++    size_t swap_count = 0;
+     for (const auto* state : states) {
+-        if (state != nullptr && state->sources.size() > 1 && ggml_backend_buffer_is_host(state->tensor->buffer)) {
++        if (state == nullptr || state->tensor == nullptr) {
++            continue;
++        }
++        if (state->swap_halves_on_load && state->sources.size() == 1) {
++            swap_count++;
++        } else if (state->sources.size() > 1 && ggml_backend_buffer_is_host(state->tensor->buffer)) {
+             part_count += state->sources.size();
+         }
+     }
++    swap_stages.reserve(swap_count);
+     auto parts_ctx = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
+         part_count > 0 ? ggml_init({part_count * ggml_tensor_overhead(), nullptr, true}) : nullptr, ggml_free);
+-    if (part_count > 0 && !parts_ctx) {
++    auto swap_ctx = std::unique_ptr<ggml_context, decltype(&ggml_free)>(
++        swap_count > 0 ? ggml_init({swap_count * ggml_tensor_overhead(), nullptr, true}) : nullptr, ggml_free);
++    if ((part_count > 0 && !parts_ctx) || (swap_count > 0 && !swap_ctx)) {
+         return false;
+     }
+     auto add_destination = [&](const TensorState& state, const std::string& name, ggml_tensor* tensor) {
+@@ -1379,9 +1424,51 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+         }
+         (*batch)[name].push_back(tensor);
+     };
++    auto name_staged = [&](const ReadGroup& group, const std::string& name) {
++        auto git = groups.find(group);
++        if (git != groups.end()) {
++            for (const auto& batch : git->second) {
++                if (batch.count(name) != 0) {
++                    return true;
++                }
++            }
++        }
++        auto sit = swap_batches.find(group);
++        return sit != swap_batches.end() && sit->second.count(name) != 0;
++    };
+     for (auto* state : states) {
+         if (state == nullptr)
+             continue;
++        if (state->swap_halves_on_load) {
++            const ReadGroup group{state->source_file, state->source_version};
++            if (state->sources.size() == 1 && !name_staged(group, state->sources.front().name)) {
++                const auto& source = state->sources.front();
++                auto* stage        = ggml_new_tensor(swap_ctx.get(), state->tensor->type, source.n_dims, source.ne);
++                const size_t size  = ggml_nbytes(state->tensor);
++                if (stage == nullptr || ggml_nbytes(stage) != size) {
++                    return false;
++                }
++                SwapStage staged;
++                staged.state = state;
++                staged.stage = stage;
++                if (state->tensor->buffer == nullptr || ggml_backend_buffer_is_host(state->tensor->buffer)) {
++                    staged.host_direct = true;
++                    stage->data        = state->tensor->data;
++                    stage->buffer      = state->tensor->buffer;
++                } else {
++                    staged.buffer.resize(size);
++                    stage->data = staged.buffer.data();
++                }
++                swap_batches[group][source.name].push_back(stage);
++                swap_stages.push_back(std::move(staged));
++                continue;
++            }
++            // Multi-source or duplicate-name parameters use the per-tensor path.
++            if (!load_tensor_parts(*state)) {
++                return false;
++            }
++            continue;
++        }
+         if (state->sources.size() > 1) {
+             if (ggml_backend_buffer_is_host(state->tensor->buffer)) {
+                 const size_t size = ggml_nbytes(state->tensor);
+@@ -1407,6 +1494,11 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+         }
+         add_destination(*state, state->name, state->tensor);
+     }
++    // Swap-halves tensors are staged in their own batch so the regular
++    // parameter batch keeps its parallel direct-upload path.
++    for (auto& entry : swap_batches) {
++        groups[entry.first].push_back(std::move(entry.second));
++    }
+     for (auto& group : groups) {
+         for (auto& batch : group.second) {
+             std::set<std::string> names;
+@@ -1442,6 +1534,17 @@ bool ModelManager::load_tensors(const std::vector<TensorState*>& states, bool lo
+             }
+         }
+     }
++    for (const auto& staged : swap_stages) {
++        const size_t size = ggml_nbytes(staged.state->tensor);
++        uint8_t* data     = static_cast<uint8_t*>(staged.stage->data);
++        if (data == nullptr) {
++            return false;
++        }
++        swap_tensor_buffer_halves(data, size);
++        if (!staged.host_direct) {
++            ggml_backend_tensor_set(staged.state->tensor, data, 0, size);
++        }
++    }
+     for (auto* state : states) {
+         if (state != nullptr)
+             state->loaded_to_params_backend = true;
+@@ -1653,6 +1756,11 @@ void ModelManager::attach_pooled_params_buffers(ParamsAllocPlan& plan) {
+         }
+         chunk.pooled_buffer = take_pooled_params_buffer(chunk.buffer_type, chunk.size);
+     }
++    // The pool exists only for the single upcoming allocation of this reuse
++    // scope. Any buffer the plan could not claim will never be reused here;
++    // release it before a fresh allocation so pooled device memory cannot
++    // transiently overlap a new segment buffer beyond the accounted budget.
++    release_pooled_params_buffers();
+ }
+ 
+ void ModelManager::release_pooled_params_buffers() {
+@@ -1994,6 +2102,12 @@ size_t ModelManager::compute_backend_resident_bytes(ggml_backend_t compute_backe
+             }
+         }
+     }
++    // Recycled params buffers still hold device memory until claimed or
++    // released. Count them as resident so capacity and max_vram accounting
++    // never ignores their footprint.
++    for (const auto& entry : params_buffer_pool_) {
++        add_buffer(entry.buffer);
++    }
+     for (const auto& block : compute_staging_blocks_) {
+         if (block != nullptr) {
+             add_buffer(block->buffer);
+@@ -2307,7 +2421,38 @@ ModelManager::CapacityCheck ModelManager::check_capacity(
+         return result;
+     }
+     auto add             = [](size_t a, size_t b) { return b > SIZE_MAX - a ? SIZE_MAX : a + b; };
+-    const size_t missing = compute_backend_alloc_size(states, true);
++    // Pooled buffers are already counted in compute_backend_resident_bytes().
++    // They can be claimed by the upcoming allocation or released before a
++    // fresh one (attach_pooled_params_buffers drops leftovers), so at most
++    // min(pooled, missing) of the missing weight bytes need new device memory.
++    const size_t pooled_reclaimable = [&]() {
++        ggml_backend_dev_t device = ggml_backend_get_device(request.compute_backend);
++        if (device == nullptr) {
++            return size_t{0};
++        }
++        size_t total = 0;
++        for (const auto& entry : params_buffer_pool_) {
++            if (entry.buffer == nullptr || ggml_backend_buffer_is_host(entry.buffer)) {
++                continue;
++            }
++            ggml_backend_buffer_type_t buft =
++                entry.buft != nullptr ? entry.buft : ggml_backend_buffer_get_type(entry.buffer);
++            auto split_devices     = split_buffer_devices_.find(buft);
++            const bool on_device   = split_devices == split_buffer_devices_.end()
++                                         ? buft != nullptr && ggml_backend_buft_get_device(buft) == device
++                                         : std::any_of(split_devices->second.begin(),
++                                                       split_devices->second.end(),
++                                                       [&](const auto& dev_entry) {
++                                                           return ggml_backend_get_device(dev_entry.first) == device;
++                                                       });
++            if (on_device) {
++                total = add(total, entry.size);
++            }
++        }
++        return total;
++    }();
++    const size_t missing_raw = compute_backend_alloc_size(states, true);
++    const size_t missing     = missing_raw > pooled_reclaimable ? missing_raw - pooled_reclaimable : 0;
+     // Backend scratch buffers and pipelines are not included in graph measurements.
+     // Overridable because the right value is device specific: a margin that is a
+     // little too large evicts a whole segment (hundreds of MB of re-upload per
+@@ -2479,10 +2624,10 @@ bool ModelManager::ensure_compute_backend_capacity(
+     collect_background_prefetch_states(protected_states);
+ 
+     std::unordered_set<TensorState*> eviction_states;
+-    auto add_evictable_state = [&](TensorState* state) {
++    auto add_evictable_state = [&](TensorState* state) -> bool {
+         if (state == nullptr || state->compute_backend != compute_backend ||
+             state->pin_count > 0 || protected_states.find(state) != protected_states.end()) {
+-            return;
++            return false;
+         }
+         const bool reloadable = state->residency_mode == ResidencyMode::Disk ||
+                                 state->compute_backend != state->params_backend;
+@@ -2490,18 +2635,30 @@ bool ModelManager::ensure_compute_backend_capacity(
+                                     ? state->loaded_to_params_backend
+                                     : state->staged_to_compute_backend;
+         if (reloadable && resident) {
+-            eviction_states.insert(state);
++            return eviction_states.insert(state).second;
+         }
++        return false;
+     };
+-    size_t last_eviction_count   = 0;
++    size_t last_eviction_count = 0;
++    bool capacity_fits         = false;
+     auto release_eviction_states = [&]() {
++        bool released = false;
+         if (eviction_states.size() != last_eviction_count) {
+             last_eviction_count = eviction_states.size();
++            const size_t blocks_before =
++                params_storage_blocks_.size() + compute_staging_blocks_.size();
+             release_compute_staging_blocks(false, &eviction_states);
+             release_params_storage_blocks(false, &eviction_states);
++            released = params_storage_blocks_.size() + compute_staging_blocks_.size() != blocks_before;
++        }
++        // Only a storage release changes residency or reclaimable pool bytes.
++        // Adding eviction candidates whose block is still pinned/in use does
++        // not, so re-evaluating the capacity check on every candidate only
++        // multiplies the full required-set scan by the whole stale state list.
++        if (released) {
++            capacity_fits = fits();
+         }
+-        // Device memory reports can lag behind releases even when no new candidates are added.
+-        return fits();
++        return capacity_fits;
+     };
+ 
+     // Caller-declared transient weights whose outputs are cached across calls
+@@ -2521,8 +2678,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+                              return lhs->last_use_epoch > rhs->last_use_epoch;
+                          });
+         for (TensorState* state : prefer_candidates) {
+-            add_evictable_state(state);
+-            if (release_eviction_states()) {
++            if (add_evictable_state(state) && release_eviction_states()) {
+                 return true;
+             }
+         }
+@@ -2575,8 +2731,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+                                  return lhs->last_use_epoch > rhs->last_use_epoch;
+                              });
+             for (TensorState* state : stale_candidates) {
+-                add_evictable_state(state);
+-                if (release_eviction_states()) {
++                if (add_evictable_state(state) && release_eviction_states()) {
+                     return true;
+                 }
+             }
+@@ -2588,10 +2743,11 @@ bool ModelManager::ensure_compute_backend_capacity(
+         if (!resolve_required_tensor_states(candidate_params, candidate_states)) {
+             return false;
+         }
++        bool added = false;
+         for (TensorState* state : candidate_states) {
+-            add_evictable_state(state);
++            added = add_evictable_state(state) || added;
+         }
+-        if (release_eviction_states()) {
++        if (added && release_eviction_states()) {
+             return true;
+         }
+     }
+@@ -2609,8 +2765,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+                          return lhs->last_use_epoch < rhs->last_use_epoch;
+                      });
+     for (TensorState* state : global_candidates) {
+-        add_evictable_state(state);
+-        if (release_eviction_states()) {
++        if (add_evictable_state(state) && release_eviction_states()) {
+             return true;
+         }
+     }
+@@ -2652,8 +2807,7 @@ bool ModelManager::ensure_compute_backend_capacity(
+         }
+         state->residency_mode = ResidencyMode::Disk;
+         demoted_states.push_back(state);
+-        add_evictable_state(state);
+-        if (release_eviction_states()) {
++        if (add_evictable_state(state) && release_eviction_states()) {
+             revert_demotions();
+             return true;
+         }
+diff --git a/src/model_manager.h b/src/model_manager.h
+--- a/src/model_manager.h
++++ b/src/model_manager.h
+@@ -56,6 +56,12 @@ private:
+ 
+         bool loaded_to_params_backend  = false;
+         bool staged_to_compute_backend = false;
++        // Swap the two halves of the tensor's dim-1 rows on every load. Used
++        // by adapters that store a concatenated two-half weight in the
++        // opposite half order; applying the swap once at load time keeps the
++        // stored tensor itself in the model's canonical order so backends can
++        // pre-pack/tile it as a regular parameter.
++        bool swap_halves_on_load       = false;
+         uint64_t applied_lora_epoch    = UINT64_MAX;
+         uint64_t last_use_epoch        = 0;
+     };
+@@ -289,6 +295,10 @@ public:
+                                 SDVersion source_version                               = VERSION_COUNT);
+ 
+     ggml_tensor* resolve_param_tensor(ggml_tensor* tensor) const override;
++    // Request a dim-1 half swap of a registered 2D parameter on every load.
++    // Returns false (leaving the parameter untouched) when the tensor layout
++    // cannot be transformed by an exact byte-half swap.
++    bool set_param_swap_halves(ggml_tensor* tensor);
+     bool unregister_param_tensors(const std::vector<ggml_tensor*>& tensors);
+ 
+     bool unregister_param_tensors(ModelComponent component,

@@ -1,0 +1,73 @@
+diff --git a/src/model/diffusion/minimax_h3.hpp b/src/model/diffusion/minimax_h3.hpp
+--- a/src/model/diffusion/minimax_h3.hpp
++++ b/src/model/diffusion/minimax_h3.hpp
+@@ -292,7 +292,11 @@ namespace MiniMaxH3 {
+             }
+             auto proj = out_proj->forward(ctx, out);
+             if (rescale_out_proj) {
+-                proj = ggml_ext_scale(ctx->ggml_ctx, proj, h3_htp_out_proj_rescale);
++                // In-place: proj is owned by this attention block (its fresh
++                // matmul/LoRA-sum buffer), and an in-place SCALE lets the HTP
++                // planner fold the exponent restore into the producer epilogue
++                // without changing any buffer lifetime.
++                proj = ggml_ext_scale(ctx->ggml_ctx, proj, h3_htp_out_proj_rescale, true);
+             }
+             return proj;
+         }
+@@ -405,7 +409,9 @@ namespace MiniMaxH3 {
+                                                 hidden_size * expand,
+                                                 timestep_rows * modalities);
+         auto selected         = ggml_ext_slice(ctx, reshaped, 1, row, row + 1);
+-        return ggml_ext_chunk(ctx, selected, expand, 0);
++        // Keep the per-modality rows as views into the projection tensor: the
++        // row-broadcast kernels read them through their own data pointer.
++        return ggml_ext_chunk(ctx, selected, expand, 0, false);
+     }
+ 
+     static ggml_tensor* modulate_segments(ggml_context* ctx,
+@@ -425,7 +431,7 @@ namespace MiniMaxH3 {
+                                        expand,
+                                        modalities,
+                                        segment.modulation_row);
+-            auto part = ggml_ext_slice(ctx, x, 1, segment.start, segment.end);
++            auto part = ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false);
+             part      = ggml_add(ctx,
+                                  ggml_add(ctx, part, ggml_mul(ctx, part, mods[scale_index])),
+                                  mods[shift_index]);
+@@ -444,8 +450,8 @@ namespace MiniMaxH3 {
+         ggml_tensor* out = nullptr;
+         for (const auto& segment : segments) {
+             auto mods = modulation_row(ctx, projection, hidden_size, 6, 3, segment.modulation_row);
+-            auto base = ggml_ext_slice(ctx, x, 1, segment.start, segment.end);
+-            auto add  = ggml_ext_slice(ctx, update, 1, segment.start, segment.end);
++            auto base = ggml_ext_slice(ctx, x, 1, segment.start, segment.end, false);
++            auto add  = ggml_ext_slice(ctx, update, 1, segment.start, segment.end, false);
+             auto part = ggml_add(ctx, base, ggml_mul(ctx, add, mods[gate_index]));
+             out       = out == nullptr ? part : ggml_concat(ctx, out, part, 1);
+         }
+@@ -661,6 +667,12 @@ namespace MiniMaxH3 {
+             auto pe = ggml_concat(ctx->ggml_ctx, c, ns, 0);
+             pe      = ggml_concat(ctx->ggml_ctx, pe, s, 0);
+             pe      = ggml_concat(ctx->ggml_ctx, pe, c, 0);
++            if (sd_backend_is(ctx->backend, "HTP")) {
++                // The tables are shared by every block. Without a cut the
++                // prologue producer chain (including the CPU sin/cos split) is
++                // re-expanded into each block segment and recomputed per layer.
++                sd::ggml_graph_cut::mark_graph_cut(pe, "minimax_h3.rope_pe", "rope");
++            }
+             return ggml_reshape_4d(ctx->ggml_ctx, pe, 2, 2, angles->ne[0], angles->ne[1]);
+         }
+ 
+@@ -771,6 +783,12 @@ namespace MiniMaxH3 {
+                                         curve_upper_indices,
+                                         curve_fractions);
+             auto pe    = build_rope(ctx, position_ids);
++            if (sd_backend_is(ctx->backend, "HTP")) {
++                // Shared prologue tensor referenced by every block and the
++                // final layer; without a cut its producer nodes were
++                // re-expanded (and recomputed) inside every block segment.
++                sd::ggml_graph_cut::mark_graph_cut(t_emb, "minimax_h3.time_emb", "timestep");
++            }
+             // Short sequences can keep attention and the MLP within one HTP segment.
+             // Keep the mid-block cuts for longer sequences and batched inputs.
+             const bool split_mid_block = h->ne[1] > 5120 || h->ne[2] > 1;

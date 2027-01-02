@@ -133,11 +133,11 @@ jobs:
           LD_LIBRARY_PATH="build/imagegen-host/bin:build/imagegen-host:${LD_LIBRARY_PATH:-}" \
             ./build/imagegen-host/test-dsp-error-propagation
 
-      - name: Build and run Krea 2 fusion & MiniMax-H3 CPU regressions
+      - name: Build and run ImageGen CPU regressions
         run: |
           set -euo pipefail
-          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression
-          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression)$' \
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression test-dit-galloc test-h3-dit-qk-chain
+          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression|test-dit-galloc|test-h3-dit-qk-chain)$' \
             --output-on-failure --no-tests=error
 
       - name: Show ccache statistics

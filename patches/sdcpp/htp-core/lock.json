@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "c8586b9df2566d846be8d0c3391f4426323b2421324813218076269f8c2aa98d",
+  "series_sha256": "1dd1ac259d45c9f40bdee4a3e425da33c57d0e84e66e43ac0965c02547aaaa69",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -43,6 +43,10 @@
     {
       "name": "hexagon-htp-fa-exp2-oscale-vk-pipeline.patch",
       "sha256": "24ecf66ab9470903d72fdb3a7a628a68fdd310fe54a2c2476b14024476ad63cc"
+    },
+    {
+      "name": "hexagon-htp-dit-fusion-hmx-solver-and-scale-fold.patch",
+      "sha256": "b3d3154da12f9978c8580b53cfadc321af8523f78e0a2221259cd9ae73e285dd"
     }
   ],
   "overlays": [
@@ -50,6 +54,11 @@
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-dit-matchers.h",
       "mode": "100644",
       "sha256": "b341943cc2cab864181f25f1f0b5bdb30631c7620675315aa5c79c94ec6a4d6d"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-dit-qk-chain.h",
+      "mode": "100644",
+      "sha256": "827c3148c79078f2cae63f5423b6e51db3b28a8429de02ab4c9fd68146f841d5"
     },
     {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-image-skel.h",
@@ -105,6 +114,11 @@
       "path": "ggml/src/ggml-hexagon/htp/htp-dcache.h",
       "mode": "100644",
       "sha256": "ae8bcee9efab46aad4ba4959908ca1dc01ed4117729b50119ea1598113fe02e9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/hvx-rope-exact.h",
+      "mode": "100644",
+      "sha256": "0c609dd439c5bb6df075285c4b8f9733bcf8c7b244eef33d3319234df1a27778"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",

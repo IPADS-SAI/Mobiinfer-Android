@@ -1,5 +1,6 @@
 layer_id = "sdcpp-pipeline"
 owned_prefixes = [
+  "src/model/adapter/",
   "examples/",
   "include/",
   "src/conditioning/",
