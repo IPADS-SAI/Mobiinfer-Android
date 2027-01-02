@@ -1690,6 +1690,7 @@ struct llama_moe_slot_runtime::impl {
     size_t window_bytes = 0;
     int32_t ownership_group = 1;
     int32_t n_arena_groups = 0;
+    std::vector<std::pair<size_t, size_t>> arena_group_ranges;
 
     // B fixed-VA（task-23，env-gated；默认空 = off）：
     //   fixedva_layers：启用的层（layer id）；group=layer 时 group 的 arena 固定 VA。

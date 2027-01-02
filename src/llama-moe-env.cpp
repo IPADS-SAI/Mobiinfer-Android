@@ -474,6 +474,7 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
             cfg.ownership_group         = (int32_t) v;
         }
     }
+    cfg.ownership_max_mib = get_int_clamped("LLAMA_MOE_OWNERSHIP_MAX_MIB", 0, 0, 16384);
     cfg.park_window  = get_flag("LLAMA_MOE_PARK_WINDOW", true);
     cfg.prewarm_path       = get_str("LLAMA_MOE_PREWARM");
     cfg.prewarm_pin        = get_flag("LLAMA_MOE_PREWARM_PIN", true);

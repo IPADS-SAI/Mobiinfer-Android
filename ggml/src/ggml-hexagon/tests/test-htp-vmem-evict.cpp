@@ -43,7 +43,7 @@ struct SimSlot {
     uint64_t                   size  = 0;
     uint32_t                   fd    = 0xFFFFFFFFu;
     uint32_t                   flags = 0;
-    struct htp_vmem_evict_meta evict = { 0, 0, 0 };
+    struct htp_vmem_evict_meta evict = { 0, 0, 0, 0 };
 };
 
 struct BufDesc {
@@ -224,19 +224,20 @@ static void test_slot0_pingpong_and_invariants() {
     //     slot 10 has freshly-mapped large (170 MiB, age <= 4), slot 11 has non-stale huge lm_head (510 MiB),
     //     slot 12 has stale huge prefill buf (510 MiB, age > 256 -> Tier 0!).
     const uint64_t cur_seq = 500;
-    table[0]  = { 4 * MiB,   10, 0,           { 499, 100, 100 } }; // hot small scratch
-    table[1]  = { 512 * MiB, 11, FL_EXTENDED, { 1,   0,   0   } }; // v81/v85 extended (immune!)
-    table[2]  = { 512 * MiB, 12, FL_RESERVED, { 1,   0,   0   } }; // in-flight unmap (immune!)
-    table[3]  = { 512 * MiB, 13, FL_LEAKED,   { 1,   0,   0   } }; // leaked (immune!)
-    table[4]  = { 417 * MiB, 14, 0,           { 500, 0,   0   } }; // active in m_reuse (immune!)
-    table[5]  = { 200 * MiB, 15, 0,           { 490, 0,   0   } }; // mature probation large (age=10 > 4 -> Tier 1)
-    table[6]  = { 8 * MiB,   16, 0,           { 100, 50,  0   } }; // stale small (age=400 > 256 -> Tier 0)
-    table[7]  = { 256 * MiB, 17, 0,           { 499, 20,  5   } }; // hot-looping large (Tier 4)
-    table[8]  = { 256 * MiB, 18, 0,           { 490, 5,   0   } }; // mature cyclic non-hot XL (Tier 2.0)
-    table[9]  = { 76 * MiB,  19, 0,           { 495, 5,   0   } }; // mature cyclic non-hot large (Tier 2.1)
-    table[10] = { 170 * MiB, 20, 0,           { 499, 0,   0   } }; // freshly mapped large (age=1 <= 4 -> Tier 2.2 grace!)
-    table[11] = { 510 * MiB, 21, 0,           { 480, 0,   0   } }; // non-stale huge lm_head (>= 384 MiB -> Tier 2.2 anti-defrag!)
-    table[12] = { 510 * MiB, 22, 0,           { 100, 5,   0   } }; // stale huge prefill buf (age=400 > 256 -> Tier 0 largest first!)
+    table[0]  = { 4 * MiB,   10, 0,           { 499, 100, 100, 100 } }; // hot small scratch
+    table[1]  = { 512 * MiB, 11, FL_EXTENDED, { 1,   0,   0,   0   } }; // v81/v85 extended (immune!)
+    table[2]  = { 512 * MiB, 12, FL_RESERVED, { 1,   0,   0,   0   } }; // in-flight unmap (immune!)
+    table[3]  = { 512 * MiB, 13, FL_LEAKED,   { 1,   0,   0,   0   } }; // leaked (immune!)
+    table[4]  = { 417 * MiB, 14, 0,           { 500, 0,   0,   0   } }; // active in m_reuse (immune!)
+    table[5]  = { 200 * MiB, 15, 0,           { 490, 0,   0,   0   } }; // mature probation large (age=10 > 2 -> Tier 1)
+    table[6]  = { 8 * MiB,   16, 0,           { 100, 50,  0,   0   } }; // stale small (age=400 > 256 -> Tier 0)
+    table[7]  = { 256 * MiB, 17, 0,           { 499, 20,  5,   5   } }; // active hot-looping large (Tier 4.0)
+    table[8]  = { 256 * MiB, 18, 0,           { 490, 5,   0,   0   } }; // mature cyclic non-hot XL (Tier 2.0)
+    table[9]  = { 76 * MiB,  19, 0,           { 495, 5,   0,   0   } }; // mature cyclic non-hot large (Tier 2.1)
+    table[10] = { 170 * MiB, 20, 0,           { 499, 0,   0,   0   } }; // freshly mapped large (age=1 <= 2 -> Tier 2.3 grace!)
+    table[11] = { 510 * MiB, 21, 0,           { 480, 0,   0,   0   } }; // non-stale huge lm_head (>= 384 MiB -> Tier 2.2 MRU)
+    table[12] = { 510 * MiB, 22, 0,           { 100, 5,   0,   0   } }; // stale huge prefill buf (age=400 > 256 -> Tier 0 largest first!)
+    table[13] = { 1021 * MiB, 23, 0,          { 480, 25,  0,   25  } }; // persistent multi-layer huge dense slab (age=20 <= 128 -> Tier 4.1!)
     htp_mmap_mask_set(m_skip, 4);
 
     // Exact tier eviction order check:
@@ -273,8 +274,12 @@ static void test_slot0_pingpong_and_invariants() {
     htp_mmap_mask_set(m_skip, (uint32_t) v4);
 
     const int32_t v5 = pick_victim_prod(table, m_skip, cur_seq);
-    CHECK(v5 == 7, "Tier 4 hot-looping large should be evicted last (got %d)", v5);
+    CHECK(v5 == 7, "Tier 4.0 active hot-looping large should be evicted before Tier 4.1 persistent huge (got %d)", v5);
     htp_mmap_mask_set(m_skip, (uint32_t) v5);
+
+    const int32_t v5b = pick_victim_prod(table, m_skip, cur_seq);
+    CHECK(v5b == 13, "Tier 4.1 persistent multi-layer huge slab should be evicted last (got %d)", v5b);
+    htp_mmap_mask_set(m_skip, (uint32_t) v5b);
 
     const int32_t v6 = pick_victim_prod(table, m_skip, cur_seq);
     CHECK(v6 == -1, "Extended/Reserved/Leaked/m_reuse slots must NEVER be evicted (got %d)", v6);
@@ -283,7 +288,7 @@ static void test_slot0_pingpong_and_invariants() {
     SimSlot full_tbl[MAX_MMAPS];
     htp_mmap_mask_clear(m_skip);
     for (uint32_t i = 0; i < MAX_MMAPS; ++i) {
-        full_tbl[i] = { 16 * MiB, 1000u + i, (i & 1u) ? FL_EXTENDED : 0u, { 10u + (i % 7u), i % 3u, 0u } };
+        full_tbl[i] = { 16 * MiB, 1000u + i, (i & 1u) ? FL_EXTENDED : 0u, { 10u + (i % 7u), i % 3u, 0u, 0u } };
     }
     htp_mmap_mask_set(m_skip, 0);
     htp_mmap_mask_set(m_skip, 510);
@@ -332,9 +337,9 @@ static void test_slot0_pingpong_and_invariants() {
     htp_vmem_evict_note_reuse(&meta, 12u); // gap=2 <= 4
     CHECK(meta.reuse_hits == 1u && meta.hot_streak == 1u && meta.last_used_seq == 12u, "short-gap reuse");
     htp_vmem_evict_note_reuse(&meta, 15u); // gap=3 <= 4
-    CHECK(meta.reuse_hits == 2u && meta.hot_streak == 2u && meta.last_used_seq == 15u, "hot streak increment");
-    htp_vmem_evict_note_reuse(&meta, 30u); // gap=15 > 4 -> resets hot_streak
-    CHECK(meta.reuse_hits == 3u && meta.hot_streak == 0u && meta.last_used_seq == 30u, "long-gap resets hot_streak");
+    CHECK(meta.reuse_hits == 2u && meta.hot_streak == 2u && meta.peak_streak == 2u && meta.last_used_seq == 15u, "hot streak increment");
+    htp_vmem_evict_note_reuse(&meta, 30u); // gap=15 > 4 -> resets hot_streak, preserves peak_streak
+    CHECK(meta.reuse_hits == 3u && meta.hot_streak == 0u && meta.peak_streak == 2u && meta.last_used_seq == 30u, "long-gap resets hot_streak");
     std::printf("  [1] All unit invariants PASSED\n");
 }
 
@@ -509,6 +514,43 @@ static std::vector<std::vector<BufDesc>> make_decode_split_disjoint_dense_trace(
     return batches;
 }
 
+static std::vector<std::vector<BufDesc>> make_grouped_moe_1gib_dense_trace(int n_tok) {
+    // Mirrors SM8750/v79 40-layer MoE with 1021 MiB dense slab (L0..L27), 259 MiB dense slab
+    // (L28..L39), 336 MiB lm_head, 273 MiB token_embd, 40 MiB KV, and 10 grouped MoE arenas
+    // (378..635 MiB each). Tier 4.1 must keep the 1021 MiB dense slab resident across L28..L39.
+    uint32_t fd = 1;
+    std::vector<BufDesc> smalls, rs_bufs, moes;
+    for (int i = 0; i < 10; ++i) smalls.push_back({ fd++, 18 * MiB, 0 });
+    for (int i = 0; i < 30; ++i) rs_bufs.push_back({ fd++, 2 * MiB, 0 });
+    BufDesc dense_a = { fd++, 1021 * MiB, 0 };
+    BufDesc dense_b = { fd++, 259 * MiB, 0 };
+    BufDesc embd    = { fd++, 273 * MiB, 0 };
+    BufDesc lm_head = { fd++, 336 * MiB, 0 };
+    BufDesc kv      = { fd++, 40 * MiB, 0 };
+    const uint64_t grp_mb[10] = { 540, 540, 540, 483, 483, 541, 483, 483, 483, 378 };
+    for (int g = 0; g < 10; ++g) moes.push_back({ fd++, grp_mb[g] * MiB, 0 });
+
+    std::vector<std::vector<BufDesc>> batches;
+    for (int tok = 0; tok < n_tok; ++tok) {
+        std::vector<BufDesc> b0 = smalls;
+        b0.push_back(embd);
+        b0.push_back(dense_a);
+        batches.push_back(std::move(b0));
+        for (int l = 0; l < 40; ++l) {
+            std::vector<BufDesc> b = smalls;
+            b.push_back(l < 28 ? dense_a : dense_b);
+            b.push_back(moes[l / 4]);
+            b.push_back((l % 4 == 3) ? kv : rs_bufs[l - l / 4]);
+            batches.push_back(std::move(b));
+        }
+        std::vector<BufDesc> b_end = smalls;
+        b_end.push_back(dense_b);
+        b_end.push_back(lm_head);
+        batches.push_back(std::move(b_end));
+    }
+    return batches;
+}
+
 static void test_trace_replays() {
     std::printf("\n=== [2] 40-Layer Qwen4 & Workload Trace Replay (Baseline slot0 vs Pure LRU vs Production) ===\n");
     struct Case {
@@ -525,6 +567,7 @@ static void test_trace_replays() {
     cases.push_back({ "D:  Prefill->Decode Dead Bufs",   make_prefill_to_decode_trace(), true, true });
     cases.push_back({ "E:  Zipf Skewed Hot+Cold",        make_zipf_trace(),             true,  false });
     cases.push_back({ "F:  Split-Overlap OwnGrp1 W=80",  make_decode_split_disjoint_dense_trace(16), true, true });
+    cases.push_back({ "G:  Grouped MoE + 1GiB Dense",    make_grouped_moe_1gib_dense_trace(24), true, true });
 
     for (const auto & c : cases) {
         const SimStats s0  = replay_trace(c.batches, Policy::Slot0);
