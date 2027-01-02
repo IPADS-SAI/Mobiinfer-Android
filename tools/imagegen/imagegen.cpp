@@ -786,9 +786,10 @@ IMAGEGEN_API struct imagegen_ctx * imagegen_init_v2(const struct imagegen_params
                     imagegen_trace("h3 prefetch: ignoring invalid SD_H3_DISABLE_PREFETCH='%s'",
                                    prefetch_env ? prefetch_env : "");
                 }
-                if (prefetch_dec.overrode_legacy) {
-                    imagegen_trace("h3 prefetch: legacy disable_prefetch=1 overridden -> enabled "
-                                   "(source=%s; set SD_H3_DISABLE_PREFETCH=1 to disable)",
+                if (prefetch_dec.overrode_param) {
+                    imagegen_trace("h3 prefetch: param disable_prefetch=%d overridden -> %d (source=%s)",
+                                   params->disable_prefetch ? 1 : 0,
+                                   prefetch_dec.disable_prefetch ? 1 : 0,
                                    prefetch_dec.source);
                 } else {
                     imagegen_trace("h3 prefetch: disable_prefetch=%d source=%s",

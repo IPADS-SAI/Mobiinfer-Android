@@ -1315,52 +1315,58 @@ static void test_android_image_runtime() {
 
 static void test_h3_prefetch_policy() {
     using namespace imagegen_policy;
-    // Non-H3 models preserve the legacy disable_prefetch switch regardless of env.
+    // Non-H3 models always preserve params->disable_prefetch regardless of env.
     {
         const auto d = resolve_h3_prefetch_policy(false, true, "0");
         CHECK(d.disable_prefetch == true);
-        CHECK(std::strcmp(d.source, "legacy_param") == 0);
-        CHECK(!d.overrode_legacy && !d.invalid_env);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
     }
     {
         const auto d = resolve_h3_prefetch_policy(false, false, "1");
         CHECK(d.disable_prefetch == false);
-        CHECK(std::strcmp(d.source, "legacy_param") == 0);
-        CHECK(!d.overrode_legacy && !d.invalid_env);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
     }
-    // H3 video defaults prefetch ON even when legacy callers pass disable_prefetch=true.
+    // H3 video preserves caller's explicit disable_prefetch when env is unset/empty.
     {
         const auto d = resolve_h3_prefetch_policy(true, true, nullptr);
-        CHECK(d.disable_prefetch == false);
-        CHECK(std::strcmp(d.source, "h3_default") == 0);
-        CHECK(d.overrode_legacy && !d.invalid_env);
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
     }
     {
         const auto d = resolve_h3_prefetch_policy(true, false, "");
         CHECK(d.disable_prefetch == false);
-        CHECK(std::strcmp(d.source, "h3_default") == 0);
-        CHECK(!d.overrode_legacy && !d.invalid_env);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && !d.invalid_env);
     }
-    // Explicit env opt-out values.
+    // Explicit env opt-out values override param=false.
     for (const char * v : {"1", "true", "TRUE", " on ", "Yes"}) {
-        const auto d = resolve_h3_prefetch_policy(true, true, v);
+        const auto d = resolve_h3_prefetch_policy(true, false, v);
         CHECK(d.disable_prefetch == true);
         CHECK(std::strcmp(d.source, "env") == 0);
-        CHECK(!d.overrode_legacy && !d.invalid_env);
+        CHECK(d.overrode_param && !d.invalid_env);
     }
-    // Explicit env opt-in values.
+    // Explicit env opt-in values override param=true.
     for (const char * v : {"0", "false", "OFF", " no "}) {
         const auto d = resolve_h3_prefetch_policy(true, true, v);
         CHECK(d.disable_prefetch == false);
         CHECK(std::strcmp(d.source, "env") == 0);
-        CHECK(d.overrode_legacy && !d.invalid_env);
+        CHECK(d.overrode_param && !d.invalid_env);
     }
-    // Invalid env value falls back to H3 default (enabled) and flags invalid_env.
+    // Invalid env value falls back to caller's param and flags invalid_env.
+    {
+        const auto d = resolve_h3_prefetch_policy(true, true, "maybe");
+        CHECK(d.disable_prefetch == true);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && d.invalid_env);
+    }
     {
         const auto d = resolve_h3_prefetch_policy(true, false, "maybe");
         CHECK(d.disable_prefetch == false);
-        CHECK(std::strcmp(d.source, "h3_default") == 0);
-        CHECK(!d.overrode_legacy && d.invalid_env);
+        CHECK(std::strcmp(d.source, "param") == 0);
+        CHECK(!d.overrode_param && d.invalid_env);
     }
 }
 

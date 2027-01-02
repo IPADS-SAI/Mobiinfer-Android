@@ -83,7 +83,7 @@ struct imagegen_params {
     const char * llm_vision_path;       // optional vision projector (e.g. mmproj-Qwen3VL-4B-Instruct-F16.gguf)
     const char * weights_override_path; // optional full-weight override / adapter file (pi-H3 adapter)
     const char * max_vram;              // optional per-device GiB budget for managed weights/buffers (H3 on 12GB phones)
-    bool disable_prefetch;              // legacy switch; MiniMax-H3 video defaults prefetch on (SD_H3_DISABLE_PREFETCH=1 to opt out)
+    bool disable_prefetch;              // disable async next-segment prefetch (Android H3 defaults false; SD_H3_DISABLE_PREFETCH overrides when set)
 };
 
 // sample_pass counts sampling batches inside one generate_image() call (a
