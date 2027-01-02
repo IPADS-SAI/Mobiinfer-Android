@@ -1732,6 +1732,10 @@ class MainActivity : AppCompatActivity() {
                     conversationDrawerController.onConversationSelectionToggled(conversationId)
                 }
 
+                override fun onMultiSelectConversation(conversationId: String) {
+                    conversationDrawerController.onConversationMultiSelectClicked(conversationId)
+                }
+
                 override fun onOpenRolePresets() {
                     closeDrawer()
                     rolePresetSheetController.show()

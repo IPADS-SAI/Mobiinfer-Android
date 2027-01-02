@@ -17,11 +17,16 @@ import androidx.compose.ui.unit.sp
 @Immutable
 data class MobiColors(
     val background: Color,
+    val backgroundGrouped: Color,
+    val surfaceRaised: Color,
+    val fillSelected: Color,
     val field: Color,
     val textPrimary: Color,
     val textSecondary: Color,
     val textTertiary: Color,
+    val textDestructive: Color,
     val border: Color,
+    val divider: Color,
     val segmentTrack: Color,
     val segmentThumb: Color,
     val segmentThumbShadow: Boolean,
@@ -33,11 +38,16 @@ data class MobiColors(
     companion object {
         val Light = MobiColors(
             background = Color(0xFFFFFFFF),
+            backgroundGrouped = Color(0xFFF5F5F5),
+            surfaceRaised = Color(0xFFFFFFFF),
+            fillSelected = Color(0xFFEDEDED),
             field = Color(0xFFF5F5F5),
             textPrimary = Color(0xFF1A1A1A),
             textSecondary = Color(0xFF525252),
             textTertiary = Color(0xFF6B6B6B),
+            textDestructive = Color(0xFFD0343A),
             border = Color(0xFFDCDCDC),
+            divider = Color(0xFFECECEC),
             segmentTrack = Color(0xFFECECEC),
             segmentThumb = Color(0xFFFFFFFF),
             segmentThumbShadow = true,
@@ -48,11 +58,16 @@ data class MobiColors(
         )
         val Dark = MobiColors(
             background = Color(0xFF121212),
+            backgroundGrouped = Color(0xFF1C1C1C),
+            surfaceRaised = Color(0xFF262626),
+            fillSelected = Color(0xFF2A2A2A),
             field = Color(0xFF1C1C1C),
             textPrimary = Color(0xFFF2F2F2),
             textSecondary = Color(0xFFB8B8B8),
             textTertiary = Color(0xFF9C9C9C),
+            textDestructive = Color(0xFFFF6369),
             border = Color(0xFF3A3A3A),
+            divider = Color(0xFF262626),
             segmentTrack = Color(0xFF2A2A2A),
             segmentThumb = Color(0xFF3F3F3F),
             segmentThumbShadow = false,
@@ -84,11 +99,12 @@ object MobiPlaybackColors {
 val LocalMobiColors = staticCompositionLocalOf { MobiColors.Light }
 
 object MobiShapes {
+    val LargeRadius = 28.dp
     val Small = ContinuousCornerShape(14.dp)
     val Medium = ContinuousCornerShape(20.dp)
     val Content = ContinuousCornerShape(22.dp)
     val Card = ContinuousCornerShape(24.dp)
-    val Large = ContinuousCornerShape(28.dp)
+    val Large = ContinuousCornerShape(LargeRadius)
     val Dialog = ContinuousCornerShape(34.dp)
 }
 

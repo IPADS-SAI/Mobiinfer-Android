@@ -164,6 +164,8 @@
     <string name="batch_delete_conversations">批量删除</string>
     <string name="select_all_conversations">全选</string>
     <string name="deselect_all_conversations">取消全选</string>
+    <string name="drawer_conversation_actions">会话操作</string>
+    <string name="drawer_multi_select">多选</string>
     <string name="delete_conversations_count">删除（%1$d）</string>
     <string name="delete_conversations_confirm">确定要删除选中的 %1$d 个会话及其记录吗？</string>
     <string name="reply_stopped">已停止回复</string>
