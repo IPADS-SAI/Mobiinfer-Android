@@ -1,9 +1,8 @@
 package com.mobiinfer.demo.ui.home
 
-import android.view.View
-import android.widget.ImageView
 import androidx.annotation.StringRes
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
@@ -34,7 +33,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.res.colorResource
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.res.stringResource
@@ -49,7 +47,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.mobiinfer.demo.R
 
 /**
@@ -162,11 +159,11 @@ internal fun HomeTopChrome(
     modifier: Modifier = Modifier,
 ) {
     val state = readState()
-    val surface = colorResource(R.color.surface)
+    val canvas = colorResource(R.color.chat_canvas)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .background(surface),
+            .background(canvas),
     ) {
         HomeTopBar(
             state = state.topBar,
@@ -201,37 +198,35 @@ fun HomeTopBar(
     onMenuClick: () -> Unit,
     onNewChatClick: () -> Unit,
     onModelSelectClick: () -> Unit,
-    onLanguageClick: () -> Unit,
+    onLanguageClick: () -> Unit = {},
     onSettingsClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val surface = colorResource(R.color.surface)
-    val onSurface = colorResource(R.color.on_surface)
-    val onSurfaceVariant = colorResource(R.color.on_surface_variant)
-    val title = stringResource(state.titleRes)
-    val modelSubtitle = stringResource(R.string.model_label, state.modelName)
+    val canvas = colorResource(R.color.chat_canvas)
+    val textPrimary = colorResource(R.color.chat_text_primary)
+    val textTertiary = colorResource(R.color.chat_text_tertiary)
+    val titleText = state.modelName.ifBlank { stringResource(state.titleRes) }
     val modelDescription = stringResource(R.string.select_model_named, state.modelName)
     val menuDescription = stringResource(R.string.conversations)
-    val languageLabel = stringResource(R.string.language_toggle_label)
-    val languageDescription = stringResource(R.string.settings_language)
     val settingsDescription = stringResource(R.string.model_management)
     val modelInteraction = remember { MutableInteractionSource() }
+    // Kept for caller compatibility; language switching now lives in the drawer footer.
+    @Suppress("UNUSED_EXPRESSION")
+    onLanguageClick
 
-    // Reset MaterialTheme's bodyLarge (letterSpacing/lineHeight) so the legacy
-    // TextView defaults stay in effect unless a style sets them explicitly.
     CompositionLocalProvider(LocalTextStyle provides TextStyle.Default) {
         Row(
             modifier = modifier
                 .fillMaxWidth()
-                .height(64.dp)
-                .background(surface),
+                .height(56.dp)
+                .background(canvas)
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Spacer(Modifier.width(8.dp))
             TopBarIconButton(
                 iconRes = R.drawable.ic_menu,
                 contentDescription = menuDescription,
-                tint = onSurfaceVariant,
+                tint = textPrimary,
                 onClick = onMenuClick,
                 modifier = Modifier.homeResourceId("btn_menu"),
             )
@@ -239,103 +234,63 @@ fun HomeTopBar(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .padding(start = 8.dp),
+                    .padding(horizontal = 4.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
-                Column(modifier = Modifier.fillMaxWidth()) {
-                    Row(
-                        modifier = Modifier.heightIn(min = 32.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        // @mipmap/ic_launcher is an adaptive-icon XML on API 26+;
-                        // painterResource only handles VectorDrawable/raster XML,
-                        // so the ImageView keeps the exact legacy rendering.
-                        AndroidView(
-                            factory = { context ->
-                                ImageView(context).apply {
-                                    scaleType = ImageView.ScaleType.CENTER_INSIDE
-                                    setImageResource(R.mipmap.ic_launcher)
-                                    importantForAccessibility =
-                                        View.IMPORTANT_FOR_ACCESSIBILITY_NO
-                                }
-                            },
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clearAndSetSemantics {},
+                Row(
+                    modifier = Modifier
+                        .homeResourceId("btn_model_select")
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(
+                            interactionSource = modelInteraction,
+                            indication = ripple(color = textPrimary.copy(alpha = 0.10f)),
+                            role = Role.Button,
+                            onClick = onModelSelectClick,
                         )
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = title,
-                            color = onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = TextStyle(
-                                fontSize = 17.sp,
-                                fontWeight = FontWeight.Bold,
-                                platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            ),
-                        )
-                    }
-                    Box(
+                        .semantics { contentDescription = modelDescription }
+                        .padding(horizontal = 8.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = titleText,
                         modifier = Modifier
-                            .fillMaxWidth()
-                            // Legacy tv_title_model has layout_marginTop="-4dp".
-                            .overlapTop(4.dp)
-                            .height(24.dp)
-                            .clickable(
-                                interactionSource = modelInteraction,
-                                indication = ripple(color = onSurfaceVariant.copy(alpha = 0.12f)),
-                                role = Role.Button,
-                                onClick = onModelSelectClick,
-                            )
-                            .semantics { contentDescription = modelDescription }
-                            .padding(end = 8.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        Text(
-                            text = modelSubtitle,
-                            color = onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            style = TextStyle(
-                                fontSize = 11.sp,
-                                platformStyle = PlatformTextStyle(includeFontPadding = false),
-                            ),
-                        )
-                    }
+                            .weight(1f, fill = false)
+                            .homeResourceId("tv_title_model"),
+                        color = textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        style = TextStyle(
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Medium,
+                            platformStyle = PlatformTextStyle(includeFontPadding = false),
+                        ),
+                    )
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        painter = painterResource(R.drawable.ic_expand_more),
+                        contentDescription = null,
+                        tint = textTertiary,
+                        modifier = Modifier.size(18.dp),
+                    )
                 }
             }
             Row(verticalAlignment = Alignment.CenterVertically) {
                 TopBarIconButton(
                     iconRes = R.drawable.ic_add,
                     contentDescription = stringResource(R.string.new_conversation),
-                    tint = onSurfaceVariant,
+                    tint = textPrimary,
                     onClick = onNewChatClick,
+                    iconSize = 22.dp,
                     modifier = Modifier.homeResourceId("btn_new_chat"),
-                )
-                TopBarIconButton(
-                    iconRes = R.drawable.ic_expand_more,
-                    contentDescription = modelDescription,
-                    tint = onSurfaceVariant,
-                    onClick = onModelSelectClick,
-                    iconSize = 16.dp,
-                    modifier = Modifier.homeResourceId("btn_model_select"),
-                )
-                TopBarTextButton(
-                    text = languageLabel,
-                    description = languageDescription,
-                    color = onSurfaceVariant,
-                    onClick = onLanguageClick,
                 )
                 TopBarIconButton(
                     iconRes = R.drawable.ic_settings,
                     contentDescription = settingsDescription,
-                    tint = onSurfaceVariant,
+                    tint = textPrimary,
                     onClick = onSettingsClick,
+                    iconSize = 22.dp,
                     modifier = Modifier.homeResourceId("btn_model_manager"),
                 )
-                // Legacy btn_model_manager has layout_marginEnd="4dp".
-                Spacer(Modifier.width(4.dp))
             }
         }
     }
@@ -409,10 +364,12 @@ private fun HomeApiCapsule(
     modifier: Modifier = Modifier,
 ) {
     if (!state.visible) return
-    val normalContainer = colorResource(R.color.secondary_container)
-    val workingContainer = colorResource(R.color.primary_container)
-    val labelColor = colorResource(R.color.on_secondary_container)
-    val primary = colorResource(R.color.primary)
+    val normalContainer = colorResource(R.color.chat_composer_bg)
+    val workingContainer = colorResource(R.color.chat_user_bubble)
+    val strokeColor = colorResource(R.color.chat_composer_stroke)
+    val labelColor = colorResource(R.color.chat_text_primary)
+    val actionColor = colorResource(R.color.chat_text_secondary)
+    val primary = colorResource(R.color.chat_text_primary)
     val error = colorResource(R.color.error)
     val idleDot = colorResource(R.color.monitor_dot_idle)
     val servingDot = colorResource(R.color.monitor_dot_serving)
@@ -424,6 +381,7 @@ private fun HomeApiCapsule(
         HomeCapsuleDotState.Error -> errorDot
     }
     val triggerInteraction = remember { MutableInteractionSource() }
+    val capsuleShape = RoundedCornerShape(14.dp)
 
     CompositionLocalProvider(LocalTextStyle provides TextStyle.Default) {
         Box(
@@ -434,7 +392,8 @@ private fun HomeApiCapsule(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(containerColor, RoundedCornerShape(14.dp))
+                    .background(containerColor, capsuleShape)
+                    .border(1.dp, strokeColor, capsuleShape)
                     .padding(start = 4.dp, top = 2.dp, end = 6.dp, bottom = 2.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -483,7 +442,7 @@ private fun HomeApiCapsule(
                 }
                 CapsuleActionButton(
                     text = copyLabel,
-                    color = primary,
+                    color = actionColor,
                     enabled = state.actionsEnabled,
                     onClick = onCopyClick,
                 )
@@ -492,7 +451,7 @@ private fun HomeApiCapsule(
                     color = error,
                     enabled = state.actionsEnabled,
                     onClick = onStopClick,
-                    rippleColor = primary,
+                    rippleColor = actionColor,
                 )
             }
         }
@@ -564,10 +523,12 @@ fun HomeLoadingOverlay(
     message: String = stringResource(R.string.status_loading),
 ) {
     if (!visible) return
-    val surface = colorResource(R.color.surface)
-    val onSurface = colorResource(R.color.on_surface)
-    val primary = colorResource(R.color.primary)
+    val surface = colorResource(R.color.chat_composer_bg)
+    val stroke = colorResource(R.color.chat_composer_stroke)
+    val onSurface = colorResource(R.color.chat_text_primary)
+    val spinnerColor = colorResource(R.color.chat_text_primary)
     val scrimInteraction = remember { MutableInteractionSource() }
+    val panelShape = RoundedCornerShape(16.dp)
 
     CompositionLocalProvider(LocalTextStyle provides TextStyle.Default) {
         Box(
@@ -585,8 +546,9 @@ fun HomeLoadingOverlay(
         ) {
             Column(
                 modifier = Modifier
-                    .shadow(8.dp)
-                    .background(surface)
+                    .shadow(8.dp, panelShape)
+                    .background(surface, panelShape)
+                    .border(1.dp, stroke, panelShape)
                     .padding(28.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -595,9 +557,9 @@ fun HomeLoadingOverlay(
                     contentAlignment = Alignment.Center,
                 ) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(40.dp),
-                        color = primary,
-                        strokeWidth = 4.dp,
+                        modifier = Modifier.size(36.dp),
+                        color = spinnerColor,
+                        strokeWidth = 3.dp,
                     )
                 }
                 Text(
@@ -642,51 +604,5 @@ private fun TopBarIconButton(
             tint = tint,
             modifier = Modifier.size(iconSize),
         )
-    }
-}
-
-/** 40dp language text action (legacy TextView btn_language). */
-@Composable
-private fun TopBarTextButton(
-    text: String,
-    description: String,
-    color: Color,
-    onClick: () -> Unit,
-) {
-    val interactionSource = remember { MutableInteractionSource() }
-    Box(
-        modifier = Modifier
-            .size(40.dp)
-            .clickable(
-                interactionSource = interactionSource,
-                indication = ripple(bounded = false, color = color.copy(alpha = 0.12f)),
-                role = Role.Button,
-                onClick = onClick,
-            )
-            .semantics { contentDescription = description },
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = text,
-            color = color,
-            style = TextStyle(
-                fontSize = 11.sp,
-                platformStyle = PlatformTextStyle(includeFontPadding = true),
-            ),
-        )
-    }
-}
-
-/**
- * Applies the legacy negative top margin (layout_marginTop="-4dp") between the
- * title row and the 24dp model subtitle row: the child draws 4dp higher while
- * the parent column reserves 4dp less height.
- */
-private fun Modifier.overlapTop(overlap: Dp): Modifier = layout { measurable, constraints ->
-    val placeable = measurable.measure(constraints)
-    val overlapPx = overlap.roundToPx()
-    val height = (placeable.height - overlapPx).coerceIn(constraints.minHeight, constraints.maxHeight)
-    layout(placeable.width, height) {
-        placeable.placeRelative(0, -overlapPx)
     }
 }

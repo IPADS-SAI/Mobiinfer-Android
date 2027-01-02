@@ -141,7 +141,7 @@ internal fun HomeScreen(
             Box(
                 modifier = modifier
                     .fillMaxSize()
-                    .background(colorResource(R.color.background)),
+                    .background(colorResource(R.color.chat_canvas)),
             ) {
                 Column(
                     modifier = Modifier
