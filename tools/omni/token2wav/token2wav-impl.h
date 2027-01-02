@@ -2028,7 +2028,8 @@ struct hg2_istft16 {
                                         const hg2_stft16_params & params,
                                         ggml_tensor *             real_ftb,
                                         ggml_tensor *             imag_ftb,
-                                        ggml_tensor **            out_y_tb);
+                                        ggml_tensor **            out_y_tb,
+                                        bool                      use_cpu_custom_ops = false);
 };
 }  // namespace hifigan2
 }  // namespace vocoder
