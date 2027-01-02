@@ -1124,6 +1124,15 @@ if (UNIX)
     target_compile_features(test-jni-c-abi-guard PRIVATE cxx_std_17)
     llama_test(test-jni-c-abi-guard)
     set_tests_properties(test-jni-c-abi-guard PROPERTIES TIMEOUT 10)
+
+    add_executable(test-jni-concurrency
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-concurrency.cpp)
+    target_include_directories(test-jni-concurrency PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+    target_compile_features(test-jni-concurrency PRIVATE cxx_std_17)
+    target_link_libraries(test-jni-concurrency PRIVATE Threads::Threads)
+    llama_test(test-jni-concurrency)
+    set_tests_properties(test-jni-concurrency PROPERTIES TIMEOUT 30)
 endif()
 
 # Compiles the Android dense session sources on the host. Unused lifecycle
@@ -1709,6 +1718,7 @@ set(MOBI_L0_CTESTS
     test-image-policy
     test-image-video-guard
     test-jni-c-abi-guard
+    test-jni-concurrency
     test-jni-dense-turns
     test-jni-moe-plan
     test-jni-qwen-text
