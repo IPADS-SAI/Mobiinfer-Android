@@ -216,6 +216,21 @@ int main() {
     // 1. Wire-ABI contract checks
     static_assert(sizeof(struct htp_fa_kernel_params) <= 128, "htp_fa_kernel_params exceeds 128B ABI slot");
     static_assert(HTP_FA_FLAG_UNMASKED_DIRECT == (1u << 0), "HTP_FA_FLAG_UNMASKED_DIRECT must stay bit 0");
+    static_assert(HTP_FA_FLAG_EXP2_FAST == (1u << 1), "HTP_FA_FLAG_EXP2_FAST must stay bit 1");
+    static_assert(HTP_FA_FLAG_O_SCALE == (1u << 2), "HTP_FA_FLAG_O_SCALE must stay bit 2");
+    static_assert((HTP_FA_FLAG_UNMASKED_DIRECT & HTP_FA_FLAG_EXP2_FAST) == 0u, "FA flags must not overlap");
+    static_assert((HTP_FA_FLAG_UNMASKED_DIRECT & HTP_FA_FLAG_O_SCALE) == 0u, "FA flags must not overlap");
+    static_assert((HTP_FA_FLAG_EXP2_FAST & HTP_FA_FLAG_O_SCALE) == 0u, "FA flags must not overlap");
+    {
+        struct htp_fa_kernel_params kp {};
+        kp.flags = HTP_FA_FLAG_UNMASKED_DIRECT | HTP_FA_FLAG_EXP2_FAST;
+        kp.m1    = 0.25f;
+        assert(htp_fa_get_o_scale(&kp) == 1.0f);
+        const float factor = 0.125f;
+        std::memcpy(&kp.m1, &factor, sizeof(float));
+        kp.flags |= HTP_FA_FLAG_O_SCALE;
+        assert(htp_fa_get_o_scale(&kp) == factor);
+    }
 
     // 2. Strict locked-Bc & Br-expansion matrix across heterogeneous configs
     const ChunkCase cases[] = {
