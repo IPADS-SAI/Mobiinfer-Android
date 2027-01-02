@@ -235,11 +235,12 @@ bool MoeRuntime::acquireBorrowedLlm(mobiinfer::BorrowedLlmHandles & out, int32_t
         (void) llama_moe_reclaim_growth(c, headroom_mb);
     }
 
-    out.model    = m;
-    out.ctx      = c;
-    out.n_ctx    = static_cast<int32_t>(llama_n_ctx(c));
-    out.n_batch  = static_cast<int32_t>(llama_n_batch(c));
-    out.n_ubatch = static_cast<int32_t>(llama_n_ubatch(c));
+    out.model       = m;
+    out.ctx         = c;
+    out.n_ctx       = static_cast<int32_t>(llama_n_ctx(c));
+    out.n_batch     = static_cast<int32_t>(llama_n_batch(c));
+    out.n_ubatch    = static_cast<int32_t>(llama_n_ubatch(c));
+    out.moe_experts = impl->params.moe_experts;
     impl->cancel_requested.store(false, std::memory_order_release);
     impl->llm_borrowed.store(true, std::memory_order_release);
     LOGi("MoE runtime: parked worker and leased resident LLM to Omni (n_ctx=%d, n_batch=%d, n_ubatch=%d)",

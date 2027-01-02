@@ -618,6 +618,15 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 p.n_ctx    = borrowed.n_ctx;
                 p.n_batch  = borrowed.n_batch;
                 p.n_ubatch = borrowed.n_ubatch;
+                // Propagate external MoE expert path so persistent prefix snapshots
+                // compute the exact same model_fingerprint as standalone mode and
+                // detect external expert weight swaps (omni_init skips target load
+                // when borrowed == true).
+                if (!borrowed.moe_experts.empty()) {
+                    p.moe_experts = borrowed.moe_experts;
+                } else if (!experts_dir.empty()) {
+                    p.moe_experts = experts_dir;
+                }
                 if (borrowed.model != nullptr) {
                     const int32_t n_dev = llama_model_n_devices(borrowed.model);
                     p.devices.clear();
@@ -995,6 +1004,17 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
 
             const std::string base_dir = !cache_dir.empty() ? cache_dir :
                 (!model_dir.empty() ? model_dir : parentDirOf(llm_path));
+            // Persist across process restarts, outside the disposable session directory.
+            // An explicit env value (including empty/disabled) takes precedence.
+            if (!mobiinfer::android_env_is_set("OMNI_PREFIX_SNAPSHOT_DIR") &&
+                mobiinfer::android_prop_get(mobiinfer::prop_keys::kOmniPrefixSnapshot) == "1") {
+                const std::string snapshot_dir = base_dir + "/omni-prefix-snapshot";
+                if (base_dir.empty() || !handle->env_guard.set("OMNI_PREFIX_SNAPSHOT_DIR", snapshot_dir)) {
+                    LOG_E("nativeInit: could not enable prefix snapshots; using normal prefill");
+                } else {
+                    LOG_I("nativeInit: prefix snapshot directory=%s", snapshot_dir.c_str());
+                }
+            }
             std::string work_pattern = (base_dir.empty() ? "." : base_dir) + "/omni-session.XXXXXX";
             if (!mkdtemp(work_pattern.data())) {
                 LOG_E("nativeInit: could not create Omni session directory");

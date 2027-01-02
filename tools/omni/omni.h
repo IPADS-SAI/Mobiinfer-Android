@@ -471,6 +471,7 @@ struct omni_context {
     // A key marks the existing rollover snapshot as reusable across calls on this engine.
     bool retain_duplex_prefix = false;
     std::optional<OmniDuplexPrefixKey> duplex_prefix_key;
+    std::shared_ptr<struct OmniPrefixSnapshot> prefix_snapshot;
     std::shared_ptr<const audition_prefix_state> duplex_audio_prefix;
     // A retained duplex prefix set aside while an uncached system prompt
     // (the post-call transcription) owns the rollover snapshot.

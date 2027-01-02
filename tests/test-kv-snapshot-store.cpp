@@ -1135,6 +1135,18 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
         CHECK(!store.has_snapshot(key, spec_tgt, &spec_dft_wrong_type, /*require_draft=*/true),
               "has_snapshot(require_draft=true) false on draft KV type mismatch");
 
+        // The background-writer API must produce the same paired sequence files.
+        std::vector<uint8_t> target(llama_state_seq_get_size(ctx_tgt_ref.get(), 0));
+        std::vector<uint8_t> draft(llama_state_seq_get_size(ctx_dft_ref.get(), 0));
+        CHECK(llama_state_seq_get_data(ctx_tgt_ref.get(), target.data(), target.size(), 0) == target.size(), "capture target");
+        CHECK(llama_state_seq_get_data(ctx_dft_ref.get(), draft.data(), draft.size(), 0) == draft.size(), "capture draft");
+        CHECK(!store.save_captured_snapshot({}, prefix, spec_tgt), "empty capture rejected");
+        CHECK(!store.save_captured_snapshot(target, prefix, spec_tgt, draft), "missing draft spec rejected");
+        auto bad_capture = target;
+        bad_capture[0] ^= 1;
+        CHECK(!store.save_captured_snapshot(bad_capture, prefix, spec_tgt), "invalid capture header rejected");
+        CHECK(store.save_captured_snapshot(target, prefix, spec_tgt, draft, &spec_dft), "save captured pair");
+
         const auto st = store.stats();
         CHECK(st.entry_count == 1 && st.total_bytes == tgt_bytes + dft_bytes,
               "total_bytes accounts for target + draft (%llu vs %llu)",
@@ -1151,7 +1163,7 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
     const auto ref_dft_logits = last_logits(ctx_dft_ref.get());
 
     // 7B: Reopen store from disk (v2 index persistence), restore BOTH target & draft bit-exact!
-    {
+    for (bool retain_capture : {false, true}) {
         llama_kv_snapshot_store_config cfg;
         cfg.snapshot_dir = dir.path.string();
         cfg.max_bytes    = 64ULL * 1024ULL * 1024ULL;
@@ -1163,14 +1175,25 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
         auto ctx_t = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
         auto ctx_d = make_qwen4_ctx(model, 512, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0);
         bool dft_restored = false;
+        llama_kv_snapshot_capture capture;
         std::vector<llama_token> out_toks;
         CHECK(store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, &out_toks, prefix.data(), prefix.size(),
-                                          ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored),
+                                          ctx_d.get(), &spec_dft, /*require_draft=*/true, &dft_restored, retain_capture ? &capture : nullptr),
               "reopened store restores target + draft cleanly");
         CHECK(dft_restored && out_toks == prefix, "dft_restored=true and tokens match");
         CHECK(llama_memory_seq_pos_max(llama_get_memory(ctx_d.get()), 0) == (llama_pos) (prefix.size() - 1),
               "restored ctx_dft has full prefix cells");
 
+        if (retain_capture) {
+            for (const auto & pair : {std::make_pair(ctx_t.get(), &capture.target), std::make_pair(ctx_d.get(), &capture.draft)}) {
+                std::vector<uint8_t> fresh(llama_state_seq_get_size(pair.first, 0));
+                CHECK(llama_state_seq_get_data(pair.first, fresh.data(), fresh.size(), 0) == fresh.size(), "recapture");
+                CHECK(fresh == *pair.second, "disk capture equals fresh target/draft serialization");
+                llama_memory_clear(llama_get_memory(pair.first), true);
+                CHECK(llama_state_seq_set_data(pair.first, pair.second->data(), pair.second->size(), 0) == pair.second->size(),
+                      "reuse retained capture after clearing context");
+            }
+        }
         CHECK(decode_tokens(ctx_t.get(), suffix, (int) prefix.size()) == 0, "restored target suffix");
         CHECK(decode_tokens(ctx_d.get(), suffix, (int) prefix.size()) == 0, "restored draft suffix");
         CHECK(max_abs_diff(ref_tgt_logits, last_logits(ctx_t.get())) == 0.0f,
@@ -1182,8 +1205,9 @@ static void test_draft_sidecar_roundtrip_and_safety(llama_model * model) {
         auto ctx_d_f16 = make_qwen4_ctx(model, 512, GGML_TYPE_F16, GGML_TYPE_F16);
         bool dft_restored_bad = true;
         CHECK(!store.load_session_snapshot(ctx_t.get(), 0, key, spec_tgt, nullptr, prefix.data(), prefix.size(),
-                                           ctx_d_f16.get(), &spec_dft_wrong_type, /*require_draft=*/true, &dft_restored_bad),
+                                           ctx_d_f16.get(), &spec_dft_wrong_type, /*require_draft=*/true, &dft_restored_bad, &capture),
               "require_draft rejects mismatched draft KV type");
+        CHECK(capture.target.empty() && capture.draft.empty(), "failed load clears capture outputs");
         CHECK(!dft_restored_bad, "dft_restored_bad false on type mismatch");
     }
 

@@ -13,6 +13,7 @@ struct BorrowedLlmHandles {
     int32_t         n_ctx    = 0;
     int32_t         n_batch  = 0;
     int32_t         n_ubatch = 0;
+    std::string     moe_experts;
 };
 
 // Parks the resident MoeRuntime worker if its loaded model path matches
