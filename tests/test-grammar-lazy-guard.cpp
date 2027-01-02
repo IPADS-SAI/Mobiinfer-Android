@@ -516,6 +516,35 @@ void test_p2_1b_regex_anchor_and_capture_group_unbounded_semantics(const Synthet
 
 } // namespace
 
+// A grammar that fails to parse must be reported, never dropped: before the fix
+// common_sampler_init() returned a sampler without any grammar, so a request with a
+// broken response_format / tool grammar silently produced unconstrained output.
+static void test_invalid_grammar_is_an_error(SyntheticFixture & fx) {
+    for (const bool lazy : {false, true}) {
+        common_params_sampling sparams;
+        sparams.temp     = 0.0f;
+        sparams.top_k    = 1;
+        sparams.samplers = { COMMON_SAMPLER_TYPE_TOP_K, COMMON_SAMPLER_TYPE_TEMPERATURE };
+        sparams.grammar  = { COMMON_GRAMMAR_TYPE_USER, "root ::= [\xE5" }; // unterminated character class
+        sparams.grammar_lazy = lazy;
+        if (lazy) {
+            sparams.grammar_triggers = { { COMMON_GRAMMAR_TRIGGER_TYPE_WORD, "<tool_call>" } };
+        }
+        bool threw = false;
+        common_sampler * smpl = nullptr;
+        try {
+            smpl = common_sampler_init(fx.model.get(), sparams);
+        } catch (const std::exception &) {
+            threw = true;
+        }
+        CHECK(threw && smpl == nullptr, lazy ? "invalid lazy grammar must be an error, not unconstrained sampling"
+                                              : "invalid grammar must be an error, not unconstrained sampling");
+        if (smpl) {
+            common_sampler_free(smpl);
+        }
+    }
+}
+
 int main() {
     llama_backend_init();
 
@@ -529,6 +558,7 @@ int main() {
             test_p2_1b_bounded_trigger_buffer_and_straddling_replay(fx);
             test_p2_1b_token_only_trigger_zero_buffer_growth(fx);
             test_p2_1b_regex_anchor_and_capture_group_unbounded_semantics(fx);
+            test_invalid_grammar_is_an_error(fx);
         }
     }
 
