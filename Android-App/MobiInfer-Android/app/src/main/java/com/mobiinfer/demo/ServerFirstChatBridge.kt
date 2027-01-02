@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import com.mobiinfer.demo.diagnostics.ServerRequestDiagnostics
+import com.mobiinfer.demo.imagegen.ImagePromptMarker
 import com.mobiinfer.demo.imagegen.ImageTool
 import com.mobiinfer.demo.tools.AgentToolsProtocol
 import com.mobiinfer.demo.tools.ToolExecutionResult
@@ -1191,7 +1192,22 @@ internal class ServerFirstChatBridge {
                         out.add(LocalServerChatClient.ChatMessage.User(turn.text, uris))
                     }
                     "assistant" -> {
-                        val (embeddedReasoning, clean) = splitThinkBlock(turn.text)
+                        val imageRecord = ImagePromptMarker.parseToolRecord(turn.text)
+                        if (imageRecord != null) {
+                            val (prompt, result, rest) = imageRecord
+                            val call = LocalServerChatClient.ToolCall(
+                                id = nextFallbackCallId(),
+                                name = ImageTool.NAME,
+                                arguments = buildPromptArgumentsJson(prompt),
+                            )
+                            out.add(LocalServerChatClient.ChatMessage.Assistant(content = null, toolCalls = listOf(call)))
+                            out.add(LocalServerChatClient.ChatMessage.Tool(toolCallId = call.id, content = result, name = ImageTool.NAME))
+                            pendingAssistantCalls = emptyList()
+                            restoredCallIds.clear()
+                            if (rest.isBlank()) continue
+                        }
+                        val assistantText = imageRecord?.third ?: turn.text
+                        val (embeddedReasoning, clean) = splitThinkBlock(assistantText)
                         val reasoning = turn.reasoningContent?.trim()?.takeIf { it.isNotEmpty() }
                             ?: embeddedReasoning.takeIf { it.isNotEmpty() }
                         val followedByTool = (idx + 1 < turns.size) && turns[idx + 1].first.role == "tool"

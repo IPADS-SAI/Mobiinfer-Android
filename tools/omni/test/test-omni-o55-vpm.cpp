@@ -227,6 +227,33 @@ static bool check_live_rgb(vision_ctx * ctx) {
     return true;
 }
 
+// The HF processor snaps dimensions with Python round(), including ties to even.
+// Keep both axes and an odd tie in this table: these are geometry expectations,
+// independent of the C++ resize interpolation used by the pixel parity tests.
+static bool check_reference_geometry(vision_ctx * ctx) {
+    struct test_case { int width, height, expected_width, expected_height; };
+    for (const test_case & tc : {
+            test_case{16, 25, 32, 32}, // resized height 40: 2.5 * 16 rounds to 32
+            test_case{32, 20, 32, 32}, // resized width 40: 2.5 * 16 rounds to 32
+            test_case{16, 49, 16, 64}, // resized height 56: 3.5 * 16 rounds to 64
+            test_case{32, 32, 32, 32}, // already aligned
+        }) {
+        vision_image_u8 src{tc.width, tc.height,
+                            std::vector<uint8_t>(3 * tc.width * tc.height, 127)};
+        vision_image_f32_batch batch;
+        CHECK(vision_image_preprocess(ctx, &src, &batch));
+        CHECK(batch.entries.size() == 1);
+        const auto & image = *batch.entries.front();
+        if (image.nx != tc.expected_width || image.ny != tc.expected_height) {
+            std::fprintf(stderr, "reference geometry %dx%d: got %dx%d, expected %dx%d\n",
+                         tc.width, tc.height, image.nx, image.ny,
+                         tc.expected_width, tc.expected_height);
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool test_vpm(const std::filesystem::path & path, int scale, ggml_type matrix_type) {
     CHECK(write_vpm(path, scale, matrix_type));
     vision_context_params params;
@@ -236,6 +263,9 @@ static bool test_vpm(const std::filesystem::path & path, int scale, ggml_type ma
     const std::unique_ptr<vision_ctx, decltype(&vision_free)> cold(vision_init(path.string().c_str(), params), vision_free);
     CHECK(ctx && cold);
     CHECK(vision_get_scale_factor(ctx.get()) == scale);
+    if (scale == 4) {
+        CHECK(check_reference_geometry(ctx.get()));
+    }
     CHECK(check_slices(ctx.get()));
     CHECK(check_live_rgb(ctx.get()));
 

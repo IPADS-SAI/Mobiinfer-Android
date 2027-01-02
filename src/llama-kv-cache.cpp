@@ -1,4 +1,5 @@
 #include "llama-kv-cache.h"
+#include "llama-moe-slot.h"
 #include "llama-kv-cache-internal.h"
 
 #include "llama-impl.h"
@@ -541,7 +542,7 @@ void llama_kv_cache::clear(bool data) {
             }
             for (auto & g : storage_groups) {
                 if (g.buf) {
-                    ggml_backend_buffer_clear(g.buf.get(), 0);
+                    g.buf.clear();
                 }
             }
         }
@@ -620,7 +621,7 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_kv_cache::memory_breakdown() 
                 GGML_ASSERT(ggml_backend_buffer_get_base(g.buf.get()) == nullptr);
                 ret[buft] += ggml_backend_alloc_ctx_tensors_from_buft_size(g.ctx.get(), buft);
             } else {
-                ret[buft] += ggml_backend_buffer_get_size(g.buf.get());
+                ret[buft] += g.buf.size();
             }
         }
         return ret;
@@ -716,7 +717,7 @@ size_t llama_kv_cache::release_buffers() {
     if (paged_enabled) {
         for (auto & g : storage_groups) {
             if (g.buf) {
-                freed += ggml_backend_buffer_get_size(g.buf.get());
+                freed += g.buf.size();
                 if (g.ctx) {
                     for (ggml_tensor * t = ggml_get_first_tensor(g.ctx.get()); t != nullptr; t = ggml_get_next_tensor(g.ctx.get(), t)) {
                         t->data   = nullptr;
@@ -1261,7 +1262,7 @@ size_t llama_kv_cache::total_size() const {
     if (paged_enabled) {
         for (const auto & g : storage_groups) {
             if (g.buf) {
-                size += ggml_backend_buffer_get_size(g.buf.get());
+                size += g.buf.size();
             }
         }
         return size;
@@ -1364,6 +1365,7 @@ bool llama_kv_cache::resize_storage_group(
         created.push_back({ ikv, k, v, std::move(k_stream), std::move(v_stream) });
     }
 
+    llama_physical::storage new_buf;
     ggml_backend_buffer_t raw_buf = nullptr;
     if (hparams.no_alloc) {
         raw_buf = ggml_backend_buft_alloc_buffer(group.buft, /*size =*/ 0);
@@ -1373,7 +1375,15 @@ bool llama_kv_cache::resize_storage_group(
             }
         }
     } else {
-        raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(new_ctx.get(), group.buft);
+        if (physical_pool && new_alloc_cells > page_size) {
+            const size_t need = ggml_backend_alloc_ctx_tensors_from_buft_size(new_ctx.get(), group.buft);
+            new_buf.part = physical_pool->physical_kv(group.buft, need);
+            if (new_buf.part) {
+                raw_buf = new_buf.get();
+                if (!llama_physical::bind(new_ctx.get(), raw_buf, new_buf.part->offset, need)) return false;
+            }
+        }
+        if (!raw_buf) raw_buf = ggml_backend_alloc_ctx_tensors_from_buft(new_ctx.get(), group.buft);
     }
 
     if (!raw_buf) {
@@ -1382,7 +1392,7 @@ bool llama_kv_cache::resize_storage_group(
         return false;
     }
 
-    ggml_backend_buffer_ptr new_buf(raw_buf);
+    if (!new_buf.part) new_buf.owned.reset(raw_buf);
 
     if (!hparams.no_alloc) {
         if (!group.buf || old_alloc_cells == 0 || copy_cells == 0) {
@@ -1405,10 +1415,20 @@ bool llama_kv_cache::resize_storage_group(
                     }
                 }
             } else {
-                ggml_backend_buffer_clear(new_buf.get(), 0);
+                new_buf.clear();
             }
         } else {
             uint64_t group_copy_bytes = 0;
+            auto copy = [&](ggml_tensor * dst, size_t to, const ggml_tensor * src, size_t from,
+                            size_t bytes, size_t unit) {
+                llama_kv_copy_tensor_bytes(dst, to, src, from, bytes, unit, staging);
+                if (new_buf.part && new_buf.part->owner->verify && bytes) {
+                    std::vector<uint8_t> a(bytes), b(bytes);
+                    ggml_backend_tensor_get(src, a.data(), from, bytes);
+                    ggml_backend_tensor_get(dst, b.data(), to, bytes);
+                    GGML_ASSERT(a == b);
+                }
+            };
             for (const auto & item : created) {
                 const auto & old_layer = layers[item.ikv];
 
@@ -1420,7 +1440,7 @@ bool llama_kv_cache::resize_storage_group(
                     for (uint32_t s = 0; s < n_stream; ++s) {
                         const size_t old_off = (size_t) s * old_alloc_cells * row_bytes;
                         const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
-                        llama_kv_copy_tensor_bytes(item.k, new_off, old_layer.k, old_off, copy_bytes, row_bytes, staging);
+                        copy(item.k, new_off, old_layer.k, old_off, copy_bytes, row_bytes);
                         kv_zero_tensor_bytes(item.k, new_off + copy_bytes, zero_bytes, row_bytes, staging);
                         group_copy_bytes += copy_bytes;
                     }
@@ -1435,7 +1455,7 @@ bool llama_kv_cache::resize_storage_group(
                         for (uint32_t s = 0; s < n_stream; ++s) {
                             const size_t old_off = (size_t) s * old_alloc_cells * row_bytes;
                             const size_t new_off = (size_t) s * new_alloc_cells * row_bytes;
-                            llama_kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, row_bytes, staging);
+                            copy(item.v, new_off, old_layer.v, old_off, copy_bytes, row_bytes);
                             kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, row_bytes, staging);
                             group_copy_bytes += copy_bytes;
                         }
@@ -1448,13 +1468,16 @@ bool llama_kv_cache::resize_storage_group(
                             for (uint32_t j = 0; j < old_layer.n_embd_v_gqa; ++j) {
                                 const size_t old_off = ((size_t) s * old_layer.n_embd_v_gqa + j) * old_alloc_cells * el_size;
                                 const size_t new_off = ((size_t) s * old_layer.n_embd_v_gqa + j) * new_alloc_cells * el_size;
-                                llama_kv_copy_tensor_bytes(item.v, new_off, old_layer.v, old_off, copy_bytes, el_size, staging);
+                                copy(item.v, new_off, old_layer.v, old_off, copy_bytes, el_size);
                                 kv_zero_tensor_bytes(item.v, new_off + copy_bytes, zero_bytes, el_size, staging);
                                 group_copy_bytes += copy_bytes;
                             }
                         }
                     }
                 }
+            }
+            if (new_buf.part && new_buf.part->owner->verify) {
+                fprintf(stderr, "physical verified kv=%zu\n", size_t(group_copy_bytes));
             }
             if (out_copy_bytes) {
                 *out_copy_bytes += group_copy_bytes;
@@ -1937,10 +1960,20 @@ size_t llama_kv_cache::reclaim_trailing_pages(uint32_t min_free_pages_to_shrink)
         return 0;
     }
 
-    const size_t bytes_before = total_size();
+    // A sublease shrinking leaves the parent DMA buffer mapped. Only
+    // standalone allocations and confirmed whole-frame drops count here.
+    auto exclusive = [&]() {
+        if (flash_streaming) return stream_backend_bytes();
+        size_t n = 0;
+        for (const auto & g : storage_groups) n += g.buf.owned_bytes();
+        return n;
+    };
+    const size_t bytes_before = physical_pool ? exclusive() : total_size();
     if (!resize_storage(needed_pages)) {
         return 0;
     }
-    const size_t bytes_after = total_size();
-    return bytes_before > bytes_after ? (bytes_before - bytes_after) : 0;
+    const size_t dropped = physical_pool && min_free_pages_to_shrink <= 1
+            ? physical_pool->release_unused_frames() : 0;
+    const size_t bytes_after = physical_pool ? exclusive() : total_size();
+    return bytes_before + dropped > bytes_after ? bytes_before + dropped - bytes_after : 0;
 }

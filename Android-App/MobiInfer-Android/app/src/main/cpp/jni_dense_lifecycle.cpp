@@ -89,11 +89,23 @@ static StandardMoePlan inspect_standard_moe(const std::string & path, uint64_t r
         constexpr size_t mib = 1024 * 1024;
         portable_moe::ExpertIndex index(path.c_str());
         const int64_t available = read_proc_mem_available_mb();
+        StandardMoeConstraints constraints{};
+        constraints.hyperos_dmabuf_cap = is_hyperos_dmabuf_capped();
+        if (constraints.hyperos_dmabuf_cap) {
+            constraints.dmabuf_hard_cap_mib = kHyperOsDmaBufHardCapMib;
+        }
+        constraints.co_resident = pressure_controller().is_co_resident();
         auto result = plan_standard_moe(ram / mib, available, vk_free / mib,
                                         index.resident_bytes, context, index.max_experts,
-                                        index.max_expert_bytes, portable_moe::ProviderOptions{}.prefetch_limit);
-        LOGi("Standard MoE: layers=%zu resident=%zuMiB available=%lldMiB vk_free=%zuMiB "
-             "context=%d cache=%zuMiB plan=%s",
+                                        index.max_expert_bytes,
+                                        portable_moe::ProviderOptions{}.prefetch_limit,
+                                        constraints);
+        const auto tier_sv = ram_tier_name(result.ram_tier);
+        LOGi("Standard MoE: tier=%.*s hyperos_cap=%d co_resident=%d layers=%zu resident=%zuMiB "
+             "available=%lldMiB vk_free=%zuMiB context=%d cache=%zuMiB plan=%s",
+             static_cast<int>(tier_sv.size()), tier_sv.data(),
+             constraints.hyperos_dmabuf_cap ? 1 : 0,
+             constraints.co_resident ? 1 : 0,
              index.layers.size(), index.resident_bytes / mib, (long long) available, vk_free / mib,
              context, result.cache_mib, result.vulkan ? "vulkan+cpu" : result.cache_mib ? "cpu" : "mmap");
         return result;
@@ -724,6 +736,7 @@ void DenseSession::unload() {
              (unsigned long long) gpu.submissions, (unsigned long long) gpu.waits, (unsigned long long) gpu.bytes);
         experts_.reset();
     }
+    last_expert_trim_stats_ = {};
     hybrid_moe_ = false;
     llama_model_free(model_);
     context_ = nullptr;
@@ -790,11 +803,58 @@ std::string DenseSession::read_last_request_diagnostics(bool snap_enabled, uint3
         snap_min_tokens);
 }
 
+namespace {
+
+portable_moe::TrimLevel to_portable_trim_level(StandardMoeTrimLevel level) noexcept {
+    switch (level) {
+        case StandardMoeTrimLevel::moderate: return portable_moe::TrimLevel::moderate;
+        case StandardMoeTrimLevel::low:      return portable_moe::TrimLevel::low;
+        case StandardMoeTrimLevel::critical: return portable_moe::TrimLevel::critical;
+    }
+    return portable_moe::TrimLevel::critical;
+}
+
+const char * portable_trim_level_name(portable_moe::TrimLevel level) noexcept {
+    switch (level) {
+        case portable_moe::TrimLevel::moderate: return "moderate";
+        case portable_moe::TrimLevel::low:      return "low";
+        case portable_moe::TrimLevel::critical: return "critical";
+    }
+    return "critical";
+}
+
+} // namespace
+
 size_t DenseSession::pressure_trim(int64_t requested_at_ms) {
-    if (!context_) {
+    if (!context_ && !experts_) {
         return 0;
     }
-    const size_t kv_freed = llama_memory_trim(llama_get_memory(context_));
+    const uint64_t phys_bytes = static_cast<uint64_t>(std::max<int64_t>(0, read_total_physical_ram_bytes()));
+    const int64_t avail_mib = read_proc_mem_available_mb();
+    const bool hyperos_cap = is_hyperos_dmabuf_capped();
+    const auto level = to_portable_trim_level(
+        resolve_dense_pressure_trim_level(avail_mib, phys_bytes, hyperos_cap));
+    return pressure_trim(requested_at_ms, level);
+}
+
+size_t DenseSession::pressure_trim(int64_t requested_at_ms, portable_moe::TrimLevel level) {
+    if (!context_ && !experts_) {
+        return 0;
+    }
+    size_t kv_freed = 0;
+    if (context_) {
+        llama_synchronize(context_);
+        if (llama_memory_t mem = llama_get_memory(context_)) {
+            kv_freed = llama_memory_trim(mem);
+        }
+    }
+    portable_moe::TrimStats expert_stats{};
+    if (experts_) {
+        expert_stats = experts_->trim(level);
+        last_expert_trim_stats_ = expert_stats;
+    } else {
+        last_expert_trim_stats_ = {};
+    }
     if (requested_at_ms > 0) {
         pressure_controller().record_handled_ms(requested_at_ms);
     }
@@ -802,7 +862,23 @@ size_t DenseSession::pressure_trim(int64_t requested_at_ms) {
         LOGi("dense-pressure: trimmed paged KV cache, reclaimed %.2f MiB (%zu bytes)",
              static_cast<double>(kv_freed) / (1024.0 * 1024.0), kv_freed);
     }
-    return kv_freed;
+    if (expert_stats.bytes_before > 0 || expert_stats.reclaimed_bytes > 0) {
+        LOGi("dense-pressure: trimmed portable MoE cache (level=%s) before=%.2fMiB after=%.2fMiB "
+             "reclaimed=%.2fMiB (cpu=%.2fMiB vulkan=%.2fMiB slots_evicted=%zu scratch_released=%zu remaining=%zu)",
+             portable_trim_level_name(level),
+             static_cast<double>(expert_stats.bytes_before) / (1024.0 * 1024.0),
+             static_cast<double>(expert_stats.bytes_after) / (1024.0 * 1024.0),
+             static_cast<double>(expert_stats.reclaimed_bytes) / (1024.0 * 1024.0),
+             static_cast<double>(expert_stats.cpu_reclaimed) / (1024.0 * 1024.0),
+             static_cast<double>(expert_stats.vulkan_reclaimed) / (1024.0 * 1024.0),
+             expert_stats.slots_evicted,
+             expert_stats.scratch_released,
+             expert_stats.slots_remaining);
+    }
+    const size_t expert_freed = expert_stats.reclaimed_bytes;
+    return (kv_freed > std::numeric_limits<size_t>::max() - expert_freed)
+        ? std::numeric_limits<size_t>::max()
+        : (kv_freed + expert_freed);
 }
 
 void DenseSession::set_tool_schemas(const std::string & schemas_json) {

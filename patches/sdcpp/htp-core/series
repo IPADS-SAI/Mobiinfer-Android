@@ -6,4 +6,5 @@ hexagon-dsp-timeout-and-error-propagation.patch
 hexagon-multi-graph-cache-and-mbuf-guard.patch
 hexagon-shared-swiglu-and-norm-mod-fusion.patch
 hexagon-htp-repeat-dma.patch
+hexagon-htp-dcache-64b-flush.patch
 hexagon-htp-fa-exp2-oscale-vk-pipeline.patch

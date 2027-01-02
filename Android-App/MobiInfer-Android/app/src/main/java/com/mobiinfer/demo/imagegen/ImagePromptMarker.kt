@@ -58,6 +58,16 @@ object ImagePromptMarker {
         return "$BRIDGE$payload\u0001"
     }
 
+    /** Splits a [toolRecord] prefix into (prompt, result, trailing assistant text). */
+    fun parseToolRecord(text: String): Triple<String, String, String>? {
+        if (!text.startsWith(BRIDGE)) return null
+        val end = text.indexOf('\u0001', BRIDGE.length)
+        if (end < 0) return null
+        val obj = runCatching { org.json.JSONObject(text.substring(BRIDGE.length, end)) }.getOrNull() ?: return null
+        val prompt = obj.optString("prompt", "").takeIf { it.isNotEmpty() } ?: return null
+        return Triple(prompt, obj.optString("result", "The image was generated and shown to the user."), text.substring(end + 1))
+    }
+
     /** Minimal JSON string escaping; the payload never leaves this app. */
     private fun quote(value: String): String {
         val out = StringBuilder(value.length + 2)

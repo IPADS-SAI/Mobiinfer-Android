@@ -23,6 +23,7 @@
 //   - src/llama-moe-slot-dsp.cpp          (DSP Stage-1/Stage-2 slot tables, full-resident identity preload/re-entry)
 
 #include "llama-moe-slot-detail.h"
+#include "llama-engram.h"
 #include "llama-moe-dsp-slot-plan.h"
 #include "llama-moe-hot-cache.h"
 
@@ -90,7 +91,7 @@ struct llama_moe_slot_runtime::impl {
     bool chunk_paging_grow_high_explicit = false;
     /// 连续 alloc 失败次数；达到阈值后暂停增长（frees 仍可做），避免每 token 重试。
     int32_t chunk_paging_alloc_failures = 0;
-    bool chunk_paging_alloc_blocked = false;
+    std::atomic<bool> chunk_paging_alloc_blocked{false};
     /// 压力恢复的轮转游标（pager layer index）。
     size_t chunk_paging_restore_cursor = 0;
     /// 每个边界最多做几个 chunk 事务 / 最多花多少毫秒（env，见 moe_chunk_paging_*）。
@@ -179,7 +180,7 @@ struct llama_moe_slot_runtime::impl {
     int32_t suspended_prefetch = 0;
     int32_t suspended_rows = 0;
     size_t suspended_base_bytes = 0;
-    size_t paging_quarantined_bytes = 0;
+    std::atomic<size_t> paging_quarantined_bytes{0};
     int pressure_restore_chunks = 0;
     bool audit_spare = false;
     bool in_shared_tick = false;
@@ -222,6 +223,25 @@ struct llama_moe_slot_runtime::impl {
     int32_t                          chunk_paging_map_reserve = 8;   // MAX_MAPS 之外的 scoped 余量
     /// 当前实际映射的 chunk 字节和（账本口径：window_bytes 保持"配置全窗"不变，
     /// 这里是 paging 的独立统计；llama_moe_decode_window_bytes 仍是配置全窗）。
+    llama_engram_resource engram;
+    bool physical_mode = false;
+    bool physical_verify = false;
+    std::vector<std::shared_ptr<llama_physical::frame>> frames;
+    void clamp_pager_budget();
+    std::shared_ptr<llama_physical::frame> borrow_frame(ggml_backend_buffer_type_t bt);
+    size_t drop_frame(llama_physical::frame & frame);
+    llama_physical::frame * capture_frame = nullptr;
+    llama_physical::frame * return_frame = nullptr;
+    size_t window_budget = 0;
+    size_t window_backing_bytes(size_t kv) const;
+    size_t window_excess(size_t kv) const;
+    bool can_grow_window(size_t bytes) const;
+    // Published at a synchronized graph boundary under pf_delta_alloc_mtx.
+    llama_unified::bank_window window_banks;
+    size_t window_unit = 0;
+    int window_ceiling = 0;
+    const llama_memory_hybrid_idx * unified_cache = nullptr;
+    size_t window_index_bytes() const;
     size_t chunk_paging_mapped_bytes = 0;
     /// 一个 chunk 的 backend buffer 字节（= base_bytes / 层数；payload 口径，
     /// 不含 HAP size-class 放大/guard 对齐部分）。用于固定预算下的 pressure 口径。
@@ -373,6 +393,8 @@ struct llama_moe_slot_runtime::impl {
         std::array<llama_moe::pf_delta_bank_ledger, 2> ledgers;
     };
     struct pf_delta_chunk {
+        int32_t               home_layer = -1;
+        int32_t               home_chunk = -1;
         ggml_backend_buffer_t buf = nullptr;
         int                   fd  = -1;
         size_t                bytes = 0;
@@ -1210,7 +1232,8 @@ struct llama_moe_slot_runtime::impl {
     void invalidate_all_dsp_fastpath();
     bool try_activate_dsp_fastpath_locked(layer_state & st, int layer);
     void init_shared_pf_routes();
-    size_t release_pf_delta_pool();
+    size_t release_pf_delta_pool(bool recycle = false);
+    bool lend_prefill_banks(int32_t target);
     void release_or_quiesce_pf_delta_for_paging_op();
     void teardown_shared_pf_routes();
     bool publish_pf_route_to_decode(layer_state & st, size_t il, int32_t logical_slot, int32_t dec_slot);

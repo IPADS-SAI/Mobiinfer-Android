@@ -687,6 +687,7 @@ val imageGenJniFile = file("src/main/cpp/image_jni.cpp")
 val imageGenEnvGuardFile = file("src/main/cpp/android_env_guard.h")
 val imageGenPropRegistryFile = file("src/main/cpp/android_prop_registry.h")
 val imageGenJniUtf8File = file("src/main/cpp/jni_utf8.h")
+val imageGenVideoGuardFile = file("src/main/cpp/image_video_guard.h")
 val imageGenRamTierFile = File(imageGenRepoRoot, "common/ram_tier.h")
 val imageGenReproducibleInputs = listOf(
     "reproducible-paths.cmake",
@@ -744,6 +745,7 @@ val imageGenBuildKey: String = run {
     feedFile("android_env_guard.h", imageGenEnvGuardFile)
     feedFile("android_prop_registry.h", imageGenPropRegistryFile)
     feedFile("jni_utf8.h", imageGenJniUtf8File)
+    feedFile("image_video_guard.h", imageGenVideoGuardFile)
     feedFile("common/ram_tier.h", imageGenRamTierFile)
     imageGenReproducibleInputs.forEach { feedFile("cmake:${it.name}", it) }
     digest.digest().joinToString("") { b -> "%02x".format(b) }.take(16)
@@ -985,6 +987,7 @@ val buildImageGen = tasks.register("buildImageGen") {
     if (imageGenJniFile.isFile) inputs.file(imageGenJniFile)
     if (imageGenEnvGuardFile.isFile) inputs.file(imageGenEnvGuardFile)
     if (imageGenJniUtf8File.isFile) inputs.file(imageGenJniUtf8File)
+    if (imageGenVideoGuardFile.isFile) inputs.file(imageGenVideoGuardFile)
     inputs.file(imageGenRamTierFile)
     inputs.files(imageGenReproducibleInputs)
     inputs.file(imageGenLockFile)

@@ -3,7 +3,7 @@
 set(_moe_vulkan_dir "${CMAKE_CURRENT_LIST_DIR}")
 function(target_moe_vulkan target)
     set(src "${_moe_vulkan_dir}")
-    set(out "${CMAKE_CURRENT_BINARY_DIR}/portable-moe-spv")
+    set(out "${CMAKE_CURRENT_BINARY_DIR}/portable-moe-spv-${target}")
     if(NOT Vulkan_GLSLC_EXECUTABLE)
         string(TOLOWER "${CMAKE_HOST_SYSTEM_NAME}" host)
         find_program(Vulkan_GLSLC_EXECUTABLE glslc HINTS

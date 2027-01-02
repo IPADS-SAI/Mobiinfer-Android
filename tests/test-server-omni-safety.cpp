@@ -171,7 +171,7 @@ void test_vocoder_stft_roundtrip() {
         ggml_tensor * imag = nullptr;
         ggml_tensor * wave = nullptr;
         if (!hg2_stft16::hg_stft16_build_graph(ctx.get(), params, input, &real, &imag, fused) ||
-            !hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real, imag, &wave)) {
+            !hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real, imag, &wave, fused)) {
             return nullptr;
         }
         wave = ggml_cont(ctx.get(), wave);
@@ -187,8 +187,138 @@ void test_vocoder_stft_roundtrip() {
     }
     CHECK(ggml_graph_compute_with_ctx(ctx.get(), graph, 1) == GGML_STATUS_SUCCESS);
     CHECK(reference->ne[0] == length && ggml_are_same_shape(reference, fused));
-    CHECK(ggml_nbytes(reference) == ggml_nbytes(fused) &&
-          std::memcmp(reference->data, fused->data, ggml_nbytes(reference)) == 0);
+    CHECK(ggml_nbytes(reference) == ggml_nbytes(fused));
+    const auto * ref_p = static_cast<const float *>(reference->data);
+    const auto * fus_p = static_cast<const float *>(fused->data);
+    float max_diff = 0.0f;
+    for (int64_t i = 0; i < length; ++i) {
+        max_diff = std::max(max_diff, std::fabs(ref_p[i] - fus_p[i]));
+    }
+    CHECK_MSG(max_diff < 1e-5f, std::to_string(max_diff));
+}
+
+void test_vocoder_istft16_fused() {
+    using namespace omni::vocoder::hifigan2;
+    constexpr int64_t F   = hg2_stft16_params::HG2_F;
+    constexpr int64_t HOP = hg2_stft16_params::HG2_HOP;
+
+    for (const int64_t TT : { int64_t(1), int64_t(2), int64_t(3), int64_t(10), int64_t(50), int64_t(1000), int64_t(6000) }) {
+        const size_t ctx_bytes = (TT >= 1000) ? (32ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull);
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
+        CHECK(ctx != nullptr);
+        if (!ctx) {
+            return;
+        }
+        hg2_stft16_params params;
+        CHECK(params.hg_stft16_params_init(ctx.get()));
+
+        auto * real_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * imag_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * real_p   = static_cast<float *>(real_ftb->data);
+        auto * imag_p   = static_cast<float *>(imag_ftb->data);
+        for (int64_t t = 0; t < TT; ++t) {
+            for (int64_t f = 0; f < F; ++f) {
+                const int64_t idx = t * F + f;
+                real_p[idx] = std::sin(static_cast<float>(idx) * 0.137f + 0.3f) * (1.0f + 0.25f * static_cast<float>(f));
+                imag_p[idx] = std::cos(static_cast<float>(idx) * 0.089f - 0.5f) * (1.0f + 0.15f * static_cast<float>(f));
+            }
+        }
+
+        ggml_tensor * wave_ref   = nullptr;
+        ggml_tensor * wave_fused = nullptr;
+        const bool ok_ref   = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_ref, false);
+        const bool ok_fused = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true);
+        if (TT <= 1) {
+            CHECK(!ok_ref && !ok_fused);
+            continue;
+        }
+        CHECK(ok_ref && ok_fused && wave_ref && wave_fused);
+        if (!ok_ref || !ok_fused || !wave_ref || !wave_fused) {
+            return;
+        }
+        CHECK(ggml_are_same_shape(wave_ref, wave_fused));
+        CHECK(wave_fused->ne[0] == (TT - 1) * HOP);
+
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, wave_ref);
+        ggml_build_forward_expand(graph, wave_fused);
+
+        std::vector<float> fused_t1;
+        for (const int n_threads : { 1, 4 }) {
+            CHECK(ggml_graph_compute_with_ctx(ctx.get(), graph, n_threads) == GGML_STATUS_SUCCESS);
+            const auto * ref_out = static_cast<const float *>(wave_ref->data);
+            const auto * fus_out = static_cast<const float *>(wave_fused->data);
+            float max_diff = 0.0f;
+            for (int64_t i = 0; i < wave_fused->ne[0]; ++i) {
+                CHECK(std::isfinite(fus_out[i]));
+                max_diff = std::max(max_diff, std::fabs(ref_out[i] - fus_out[i]));
+            }
+            CHECK_MSG(max_diff < 1e-5f, "TT=" + std::to_string(TT) + " max_diff=" + std::to_string(max_diff));
+            if (n_threads == 1) {
+                fused_t1.assign(fus_out, fus_out + wave_fused->ne[0]);
+            } else {
+                CHECK_MSG(std::memcmp(fused_t1.data(), fus_out, ggml_nbytes(wave_fused)) == 0,
+                          "TT=" + std::to_string(TT) + " non-deterministic across threads");
+            }
+        }
+    }
+
+    // Regression: when ggml_gallocr allocates a fused-only CPU iSTFT16 graph,
+    // params.istft_ola_kernel is unreferenced and has buffer == nullptr;
+    // hg_stft16_params_upload_consts() must still succeed and produce finite output.
+    {
+        std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)> backend(
+            ggml_backend_cpu_init(), ggml_backend_free);
+        CHECK(backend != nullptr);
+        if (!backend) {
+            return;
+        }
+        ggml_backend_cpu_set_n_threads(backend.get(), 2);
+        std::unique_ptr<ggml_gallocr, decltype(&ggml_gallocr_free)> arena(
+            ggml_gallocr_new(ggml_backend_get_default_buffer_type(backend.get())), ggml_gallocr_free);
+        CHECK(arena != nullptr);
+        if (!arena) {
+            return;
+        }
+        std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
+            ggml_init({ 1024ull * 1024ull, nullptr, true }), ggml_free);
+        CHECK(ctx != nullptr);
+        if (!ctx) {
+            return;
+        }
+        hg2_stft16_params params;
+        CHECK(params.hg_stft16_params_init(ctx.get()));
+        constexpr int64_t TT = 16;
+        auto * real_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        auto * imag_ftb = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, F, TT, 1);
+        ggml_set_input(real_ftb);
+        ggml_set_input(imag_ftb);
+        ggml_tensor * wave_fused = nullptr;
+        CHECK(hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true));
+        CHECK(wave_fused != nullptr);
+        if (!wave_fused) {
+            return;
+        }
+        ggml_set_output(wave_fused);
+        auto * graph = ggml_new_graph(ctx.get());
+        ggml_build_forward_expand(graph, wave_fused);
+        CHECK(ggml_gallocr_alloc_graph(arena.get(), graph));
+        CHECK(params.istft_ola_kernel != nullptr && params.istft_ola_kernel->buffer == nullptr);
+        CHECK(params.hg_stft16_params_upload_consts(backend.get()));
+
+        std::vector<float> real_in(static_cast<size_t>(F * TT), 0.1f);
+        std::vector<float> imag_in(static_cast<size_t>(F * TT), -0.05f);
+        ggml_backend_tensor_set(real_ftb, real_in.data(), 0, real_in.size() * sizeof(float));
+        ggml_backend_tensor_set(imag_ftb, imag_in.data(), 0, imag_in.size() * sizeof(float));
+        CHECK(ggml_backend_graph_compute(backend.get(), graph) == GGML_STATUS_SUCCESS);
+
+        std::vector<float> out(static_cast<size_t>(wave_fused->ne[0]), 0.0f);
+        ggml_backend_tensor_get(wave_fused, out.data(), 0, out.size() * sizeof(float));
+        for (float v : out) {
+            CHECK(std::isfinite(v));
+        }
+    }
 }
 
 void test_vocoder_graph_cache_keys() {
@@ -1714,6 +1844,7 @@ static void test_causal_hift_pcm() {
 int main() {
     test_vocoder_windowed_frames();
     test_vocoder_stft_roundtrip();
+    test_vocoder_istft16_fused();
     test_vocoder_graph_cache_keys();
     test_vocoder_graph_arena_growth();
     test_short_t2w_vocoder_seam();

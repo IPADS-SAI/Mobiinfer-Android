@@ -738,12 +738,20 @@ DenseTokenStep DenseSession::generate_next_token() {
     auto new_token_chars = common_token_to_piece(context_, new_token_id);
     cached_token_chars_ += new_token_chars;
 
-    if (jni_utf8::is_valid_utf8(cached_token_chars_) ||
-        !jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
-        std::string emitted = cached_token_chars_;
+    size_t emit_bytes = cached_token_chars_.size();
+    if (jni_utf8::has_incomplete_utf8_tail(cached_token_chars_)) {
+        // Keep only the unfinished character. A limit or cancellation may
+        // prevent another token from arriving to complete it.
+        --emit_bytes;
+        while ((static_cast<unsigned char>(cached_token_chars_[emit_bytes]) & 0xC0) == 0x80) {
+            --emit_bytes;
+        }
+    }
+    if (emit_bytes > 0) {
+        std::string emitted = cached_token_chars_.substr(0, emit_bytes);
         LOGv("id: %d,\tcached: `%s`,\tnew: `%s`", new_token_id, cached_token_chars_.c_str(), new_token_chars.c_str());
-        assistant_ss_ << cached_token_chars_;
-        cached_token_chars_.clear();
+        assistant_ss_ << emitted;
+        cached_token_chars_.erase(0, emit_bytes);
         return { false, std::move(emitted) };
     }
 
@@ -845,10 +853,14 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
     if (use_qwen_text_template()) {
         // A replay already contains the assistant turns, including their
         // boundaries. Rendering a generation prompt per user would duplicate them.
+        char arch[32] = {};
+        const auto n = llama_model_meta_val_str(model_, "general.architecture", arch, sizeof(arch));
+        const bool drop_images = n > 0 && size_t(n) < sizeof(arch) &&
+            qwen_text_replay_drops_images(std::string_view(arch, n));
         std::vector<common_chat_msg> messages;
         bool has_user = false;
         for (const auto & turn : turns) {
-            if (!turn.images.empty() ||
+            if ((!turn.images.empty() && !drop_images) ||
                 (turn.role != kRoleSystem && turn.role != kRoleUser && turn.role != kRoleAssistant)) {
                 LOGe("%s: cannot replay non-text history with a text-only Qwen model", __func__);
                 return 2;
@@ -857,7 +869,9 @@ int DenseSession::generic_restore(const std::vector<RestoreTurn> & turns) {
                 continue;
             }
             has_user |= turn.role == kRoleUser;
-            messages.push_back(make_qwen_replay_message(turn.role, turn.text));
+            // Generic replay gives empty user turns (e.g. image-only) a space.
+            const bool blank_user = drop_images && turn.role == kRoleUser && turn.text.empty();
+            messages.push_back(make_qwen_replay_message(turn.role, blank_user ? " " : turn.text));
         }
         llama_tokens tokens;
         llama_pos system = 0;

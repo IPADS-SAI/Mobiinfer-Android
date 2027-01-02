@@ -5,9 +5,11 @@
 #include "llama-moe-prefill-io.h"
 #include "llama-moe-shared-cache.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <limits>
 #include <memory>
@@ -42,7 +44,7 @@ class Cache {
 
     const ExpertIndex & index_;
     const ProviderOptions options_;
-    const size_t hints_count_, capacity_;
+    const size_t hints_count_, capacity_, total_blocks_;
     size_t last_layer_;
     llama_moe::shared_slot_cache policy_;
     llama_moe::adaptive_lookahead_controller depth_;
@@ -52,6 +54,9 @@ class Cache {
     std::vector<uint8_t> mask_;
     std::vector<size_t> warmed_;
     std::vector<uint32_t> hot_;
+    std::vector<uint8_t> trim_selected_mark_;
+    std::vector<uint8_t> trim_protected_slots_;
+    std::vector<int32_t> trim_evicted_;
     size_t used_ = 0;
 
     mutable std::mutex mu_;
@@ -59,6 +64,8 @@ class Cache {
     std::vector<Job> jobs_;
     std::vector<std::thread> workers_;
     bool stopping_ = false;
+    bool preparing_ = false;
+    size_t active_pins_ = 0;
     Counters stats_;
     std::chrono::steady_clock::time_point wait_start_;
     size_t waiting_ = 0;
@@ -77,39 +84,78 @@ class Cache {
         return std::min(n - index.max_experts - hints, index.max_experts * index.layers.size());
     }
 
-    uint8_t * storage(Block & block) noexcept {
-        if (!block.bytes) {
-            block.bytes.reset(static_cast<uint8_t *>(::operator new(
-                index_.max_expert_bytes, std::align_val_t(64), std::nothrow)));
+    // All Block::bytes mutations happen strictly under `mu_`. Allocate any
+    // missing backing buffers outside `mu_`, publish them under `mu_`, and only
+    // read immutable snapshotted (layer, expert, dst) metadata during disk I/O.
+    struct ActiveJob {
+        Job job{};
+        std::array<uint8_t *, 8> dst{};
+        std::array<size_t, 8> layer{};
+        std::array<size_t, 8> expert{};
+    };
+
+    ActiveJob begin_job_locked(Job job) noexcept {
+        ActiveJob active{};
+        active.job = job;
+        for (size_t i = 0; i < job.count; ++i) {
+            Block * b = job.blocks[i];
+            b->state.store(State::reading, std::memory_order_release);
+            active.dst[i] = b->bytes.get();
+            active.layer[i] = b->layer;
+            active.expert[i] = b->expert;
         }
-        return block.bytes.get();
+        return active;
     }
 
     // Only publishes after the entire run has been read. A short vectored
     // read can leave every destination partial, so retry every member.
-    void execute(const Job & job) {
-        std::array<uint8_t *, 8> dst{};
-        std::array<bool, 8> ok{};
-        for (size_t i = 0; i < job.count; ++i) {
-            dst[i] = storage(*job.blocks[i]);
+    void execute(ActiveJob active) noexcept {
+        const size_t count = active.job.count;
+        std::array<std::unique_ptr<uint8_t, Release>, 8> fresh{};
+        bool need_publish = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (!active.dst[i]) {
+                fresh[i].reset(static_cast<uint8_t *>(::operator new(
+                    index_.max_expert_bytes, std::align_val_t(64), std::nothrow)));
+                if (fresh[i]) need_publish = true;
+            }
         }
-        const auto & first = *job.blocks[0];
-        const bool merged = job.count > 1 &&
-            index_.read_run(first.layer, first.expert, dst.data(), job.count);
-        for (size_t i = 0; i < job.count; ++i) {
-            const auto & b = *job.blocks[i];
-            ok[i] = merged || index_.read_expert(b.layer, b.expert, dst[i], index_.max_expert_bytes);
+        if (need_publish) {
+            std::lock_guard<std::mutex> guard(mu_);
+            for (size_t i = 0; i < count; ++i) {
+                if (fresh[i]) {
+                    Block * b = active.job.blocks[i];
+                    if (!b->bytes) {
+                        b->bytes = std::move(fresh[i]);
+                    }
+                    active.dst[i] = b->bytes.get();
+                }
+            }
+        }
+
+        std::array<bool, 8> ok{};
+        bool merged = false;
+        try {
+            merged = count > 1 &&
+                index_.read_run(active.layer[0], active.expert[0], active.dst.data(), count);
+            for (size_t i = 0; i < count; ++i) {
+                ok[i] = merged || index_.read_expert(
+                    active.layer[i], active.expert[i], active.dst[i], index_.max_expert_bytes);
+            }
+        } catch (...) {
+            merged = false;
+            ok.fill(false);
         }
 
         std::lock_guard<std::mutex> guard(mu_);
         if (merged) {
             ++stats_.merged_runs;
-            stats_.merged_experts += job.count;
+            stats_.merged_experts += count;
         }
-        stats_.reads += job.count;
-        for (size_t i = 0; i < job.count; ++i) {
+        stats_.reads += count;
+        for (size_t i = 0; i < count; ++i) {
             if (!ok[i]) ++stats_.errors;
-            job.blocks[i]->state.store(ok[i] ? State::ready : State::failed, std::memory_order_release);
+            active.job.blocks[i]->state.store(ok[i] ? State::ready : State::failed, std::memory_order_release);
         }
         done_.notify_all();
     }
@@ -121,11 +167,9 @@ class Cache {
             if (stopping_) return;
             Job job = jobs_.back();
             jobs_.pop_back();
-            for (size_t i = 0; i < job.count; ++i) {
-                job.blocks[i]->state.store(State::reading, std::memory_order_relaxed);
-            }
+            ActiveJob active = begin_job_locked(job);
             lock.unlock();
-            execute(job);
+            execute(std::move(active));
             lock.lock();
         }
     }
@@ -201,16 +245,308 @@ class Cache {
         }
     }
 
+    size_t block_index(const Block * b) const noexcept {
+        return size_t(b - blocks_.get());
+    }
+
+    size_t count_allocated_blocks_locked() const noexcept {
+        size_t n = 0;
+        for (size_t i = 0; i < total_blocks_; ++i) {
+            if (blocks_[i].bytes) ++n;
+        }
+        return n;
+    }
+
+    size_t count_allocated_slots_locked() const noexcept {
+        size_t n = 0;
+        for (size_t i = 0; i < capacity_; ++i) {
+            if (slots_[i]->bytes && policy_.slot_occupied(int32_t(i))) ++n;
+        }
+        return n;
+    }
+
+    void refresh_selected_marks_locked() noexcept {
+        std::fill(trim_selected_mark_.begin(), trim_selected_mark_.end(), 0);
+        for (const Block * b : selected_) {
+            if (b) trim_selected_mark_[block_index(b)] = 1;
+        }
+    }
+
+    void clear_selected_block_locked(const Block * b) noexcept {
+        for (auto & s : selected_) {
+            if (s == b) s = nullptr;
+        }
+        trim_selected_mark_[block_index(b)] = 0;
+    }
+
+    bool any_reading_locked() const noexcept {
+        for (size_t i = 0; i < total_blocks_; ++i) {
+            if (blocks_[i].state.load(std::memory_order_acquire) == State::reading) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    size_t depth_locked() const noexcept {
+        return options_.adaptive ? size_t(depth_.effective_uncached_cap(false)) : hints_count_;
+    }
+
+    void evict_empty_slot_block_locked(Block * b) noexcept {
+        for (size_t i = 0; i < capacity_; ++i) {
+            if (slots_[i] != b) continue;
+            if (policy_.evict_slot(int32_t(i))) {
+                if (b->prefilled && b->layer < warmed_.size() && warmed_[b->layer] > 0) {
+                    --warmed_[b->layer];
+                }
+                if (used_ > 0) --used_;
+                b->prefilled = false;
+            }
+            break;
+        }
+    }
+
+    TrimStats trim_to_bytes_locked(std::unique_lock<std::mutex> & lock, size_t target_bytes, bool release_all) noexcept {
+        TrimStats result{};
+        if (stopping_) return result;
+
+        const size_t block_bytes = index_.max_expert_bytes;
+        const auto cancel_eligible_jobs = [&](bool allow_selected) {
+            size_t keep = 0;
+            for (size_t i = 0; i < jobs_.size(); ++i) {
+                auto & job = jobs_[i];
+                bool blocked = false;
+                for (size_t j = 0; j < job.count; ++j) {
+                    const Block * b = job.blocks[j];
+                    if (b->state.load(std::memory_order_acquire) == State::reading ||
+                        (!allow_selected && trim_selected_mark_[block_index(b)])) {
+                        blocked = true;
+                        break;
+                    }
+                }
+                if (blocked) {
+                    if (keep != i) jobs_[keep] = job;
+                    ++keep;
+                } else {
+                    for (size_t j = 0; j < job.count; ++j) {
+                        Block * b = job.blocks[j];
+                        if (trim_selected_mark_[block_index(b)]) {
+                            clear_selected_block_locked(b);
+                        }
+                        evict_empty_slot_block_locked(b);
+                        b->predicted = false;
+                        b->prefilled = false;
+                        b->state.store(State::empty, std::memory_order_release);
+                    }
+                }
+            }
+            jobs_.resize(keep);
+        };
+
+        refresh_selected_marks_locked();
+        bool protect_selected = active_pins_ > 0 || preparing_ || waiting_ > 0;
+        // When quiescent (!protect_selected), cancel ALL unstarted queued jobs
+        // regardless of `release_all` so background readers never wake up after
+        // trim() returns and allocate past `target_bytes`.
+        cancel_eligible_jobs(!protect_selected);
+
+        while (!protect_selected) {
+            if (any_reading_locked()) {
+                done_.wait(lock, [this] {
+                    return stopping_ || !any_reading_locked();
+                });
+                if (stopping_) return result;
+            }
+            refresh_selected_marks_locked();
+            protect_selected = active_pins_ > 0 || preparing_ || waiting_ > 0;
+            if (protect_selected) break;
+            cancel_eligible_jobs(true);
+            if (!any_reading_locked() && jobs_.empty()) break;
+        }
+
+        // Reconcile any unbacked / failed occupied slots so policy occupancy
+        // and allocated slot counts remain consistent even when returning early.
+        for (size_t i = 0; i < capacity_; ++i) {
+            Block * b = slots_[i];
+            if (b->pending() || b->bytes) continue;
+            if (protect_selected && trim_selected_mark_[block_index(b)]) continue;
+            if (policy_.evict_slot(int32_t(i))) {
+                if (trim_selected_mark_[block_index(b)]) clear_selected_block_locked(b);
+                if (b->prefilled && b->layer < warmed_.size() && warmed_[b->layer] > 0) {
+                    --warmed_[b->layer];
+                }
+                if (used_ > 0) --used_;
+                b->prefilled = false;
+                b->state.store(State::empty, std::memory_order_release);
+            }
+        }
+
+        size_t cur_bytes = count_allocated_blocks_locked() * block_bytes;
+        result.bytes_before = cur_bytes;
+        result.bytes_after = cur_bytes;
+        if (cur_bytes == 0 || (!release_all && cur_bytes <= target_bytes)) {
+            result.slots_remaining = count_allocated_slots_locked();
+            return result;
+        }
+
+        size_t freed_blocks = 0;
+        auto release_non_slot_pool = [&](std::vector<Block *> & pool) {
+            for (Block * b : pool) {
+                if (!release_all && cur_bytes <= target_bytes) break;
+                if (b->pending()) continue;
+                const bool sel = trim_selected_mark_[block_index(b)] != 0;
+                if (protect_selected && sel) continue;
+                if (sel) clear_selected_block_locked(b);
+                b->predicted = false;
+                b->prefilled = false;
+                b->state.store(State::empty, std::memory_order_release);
+                if (b->bytes) {
+                    b->bytes.reset();
+                    cur_bytes -= block_bytes;
+                    ++freed_blocks;
+                    ++result.scratch_released;
+                }
+            }
+        };
+
+        // 1. Release idle lookahead hints first (zero cache hit penalty).
+        release_non_slot_pool(hints_);
+        // 2. Release idle prefill/overflow scratch next.
+        release_non_slot_pool(scratch_);
+        // 3. Release any unowned slot buffers left from earlier failures/evictions.
+        if (release_all || cur_bytes > target_bytes) {
+            for (size_t i = 0; i < capacity_; ++i) {
+                if (!release_all && cur_bytes <= target_bytes) break;
+                if (policy_.slot_occupied(int32_t(i))) continue;
+                Block * b = slots_[i];
+                if (b->pending()) continue;
+                const bool sel = trim_selected_mark_[block_index(b)] != 0;
+                if (protect_selected && sel) continue;
+                if (sel) clear_selected_block_locked(b);
+                b->predicted = false;
+                b->prefilled = false;
+                b->state.store(State::empty, std::memory_order_release);
+                if (b->bytes) {
+                    b->bytes.reset();
+                    cur_bytes -= block_bytes;
+                    ++freed_blocks;
+                    ++result.scratch_released;
+                }
+            }
+        }
+
+        // 4. Evict resident cache slots.
+        if (release_all && !protect_selected && !any_reading_locked() && jobs_.empty()) {
+            for (size_t i = 0; i < capacity_; ++i) {
+                Block * b = slots_[i];
+                if (policy_.slot_occupied(int32_t(i))) ++result.slots_evicted;
+                b->predicted = false;
+                b->prefilled = false;
+                b->state.store(State::empty, std::memory_order_release);
+                if (b->bytes) {
+                    b->bytes.reset();
+                    cur_bytes -= block_bytes;
+                    ++freed_blocks;
+                }
+            }
+            std::fill(selected_.begin(), selected_.end(), nullptr);
+            std::fill(trim_selected_mark_.begin(), trim_selected_mark_.end(), 0);
+            policy_.clear();
+            used_ = 0;
+            std::fill(warmed_.begin(), warmed_.end(), 0);
+        } else {
+            auto evict_pass = [&](bool skip_selected) {
+                while (release_all || cur_bytes > target_bytes) {
+                    for (size_t i = 0; i < capacity_; ++i) {
+                        const Block * b = slots_[i];
+                        trim_protected_slots_[i] =
+                            (b->pending() || (skip_selected && trim_selected_mark_[block_index(b)])) ? 1 : 0;
+                    }
+                    const size_t need = release_all
+                        ? capacity_
+                        : (cur_bytes - target_bytes + block_bytes - 1) / block_bytes;
+                    if (!policy_.evict_coldest_batch(need, trim_protected_slots_, trim_evicted_)) {
+                        break;
+                    }
+                    for (const int32_t s : trim_evicted_) {
+                        Block * b = slots_[size_t(s)];
+                        if (trim_selected_mark_[block_index(b)]) {
+                            clear_selected_block_locked(b);
+                        }
+                        if (b->prefilled && b->layer < warmed_.size() && warmed_[b->layer] > 0) {
+                            --warmed_[b->layer];
+                        }
+                        if (used_ > 0) --used_;
+                        b->prefilled = false;
+                        b->state.store(State::empty, std::memory_order_release);
+                        ++result.slots_evicted;
+                        if (b->bytes) {
+                            b->bytes.reset();
+                            cur_bytes -= block_bytes;
+                            ++freed_blocks;
+                        }
+                    }
+                }
+            };
+            // Always prefer evicting non-selected cold slots first.
+            evict_pass(/*skip_selected=*/true);
+            // If quiescent and still above target, allow evicting idle selected slots.
+            if (!protect_selected && (release_all || cur_bytes > target_bytes)) {
+                evict_pass(/*skip_selected=*/false);
+            }
+        }
+
+        result.bytes_after = cur_bytes;
+        result.cpu_reclaimed = freed_blocks * block_bytes;
+        result.reclaimed_bytes = result.cpu_reclaimed;
+        result.bytes_before = result.bytes_after + result.cpu_reclaimed;
+        result.slots_remaining = count_allocated_slots_locked();
+        return result;
+    }
+
 public:
+    class ScopedPin {
+        Cache * cache_ = nullptr;
+    public:
+        ScopedPin() = default;
+        explicit ScopedPin(Cache * c) noexcept : cache_(c) {}
+        ScopedPin(const ScopedPin &) = delete;
+        ScopedPin & operator=(const ScopedPin &) = delete;
+        ScopedPin(ScopedPin && other) noexcept : cache_(other.cache_) { other.cache_ = nullptr; }
+        ScopedPin & operator=(ScopedPin && other) noexcept {
+            if (this != &other) {
+                release();
+                cache_ = other.cache_;
+                other.cache_ = nullptr;
+            }
+            return *this;
+        }
+        ~ScopedPin() { release(); }
+        void release() noexcept {
+            if (!cache_) return;
+            std::lock_guard<std::mutex> lock(cache_->mu_);
+            if (cache_->active_pins_ > 0) --cache_->active_pins_;
+            cache_ = nullptr;
+        }
+    };
+
+    ScopedPin pin() noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        ++active_pins_;
+        return ScopedPin(this);
+    }
+
     Cache(const ExpertIndex & index, const ProviderOptions & opt)
         : index_(index), options_(opt),
           hints_count_(opt.readers ? std::min(opt.prefetch_limit, index.max_experts) : 0),
           capacity_(capacity(index, opt, hints_count_)),
+          total_blocks_(capacity_ + index.max_experts + hints_count_),
           last_layer_(index.layers.size() - 1),
           policy_(int32_t(index.layers.size()), int32_t(index.max_experts), int32_t(capacity_)),
-          blocks_(new Block[capacity_ + index.max_experts + hints_count_]),
+          blocks_(new Block[total_blocks_]),
           slots_(capacity_), scratch_(index.max_experts), hints_(hints_count_),
-          selected_(index.max_experts), mask_(index.max_experts), warmed_(index.layers.size()) {
+          selected_(index.max_experts), mask_(index.max_experts), warmed_(index.layers.size()),
+          trim_selected_mark_(total_blocks_), trim_protected_slots_(capacity_) {
         Block * next = blocks_.get();
         for (auto * list : {&slots_, &scratch_, &hints_}) {
             for (auto & ptr : *list) ptr = next++;
@@ -221,6 +557,7 @@ public:
         depth_.configure(int32_t(hints_count_), cfg);
         jobs_.reserve(index.max_experts + hints_count_);
         hot_.reserve(index.max_experts);
+        trim_evicted_.reserve(capacity_);
         workers_.reserve(opt.readers);
         try {
             for (size_t i = 0; i < opt.readers; ++i) workers_.emplace_back([this] { worker(); });
@@ -241,7 +578,11 @@ public:
         });
         // Only predictions can remain queued. Discard stale ones, promote
         // selected ones below, and never recycle an in-flight destination.
-        for (auto & job : jobs_) job.blocks[0]->state.store(State::empty);
+        for (auto & job : jobs_) {
+            for (size_t j = 0; j < job.count; ++j) {
+                job.blocks[j]->state.store(State::empty, std::memory_order_release);
+            }
+        }
         jobs_.clear();
         size_t proposed = 0;
         for (auto * h : hints_) {
@@ -311,11 +652,20 @@ public:
             work_.notify_all();
             return;
         }
+        preparing_ = true;
+        struct PrepareGuard {
+            Cache * self;
+            ~PrepareGuard() {
+                self->preparing_ = false;
+                self->done_.notify_all();
+            }
+        } guard{this};
         while (!jobs_.empty()) {
             auto job = jobs_.back();
             jobs_.pop_back();
+            ActiveJob active = begin_job_locked(job);
             lock.unlock();
-            execute(job);
+            execute(std::move(active));
             lock.lock();
         }
     }
@@ -323,16 +673,17 @@ public:
     // Only the provider holding the current operator lease may take this
     // snapshot. Publication is monotonic until the next prepare().
     bool ready(size_t expert) const {
+        std::lock_guard<std::mutex> lock(mu_);
         auto * block = expert < selected_.size() ? selected_[expert] : nullptr;
         return block && block->state.load(std::memory_order_acquire) == State::ready;
     }
 
     const uint8_t * get(size_t expert) {
+        std::unique_lock<std::mutex> lock(mu_);
         auto * block = expert < selected_.size() ? selected_[expert] : nullptr;
         if (!block) return nullptr;
         if (block->pending()) {
             using Clock = std::chrono::steady_clock;
-            std::unique_lock<std::mutex> lock(mu_);
             if (waiting_++ == 0) wait_start_ = Clock::now();
             done_.wait(lock, [block] { return !block->pending(); });
             if (--waiting_ == 0) {
@@ -343,12 +694,13 @@ public:
     }
 
     size_t depth() const {
-        return options_.adaptive ? size_t(depth_.effective_uncached_cap(false)) : hints_count_;
+        std::lock_guard<std::mutex> lock(mu_);
+        return depth_locked();
     }
 
     void prefetch(size_t target, const std::vector<int32_t> & ranked) {
         std::lock_guard<std::mutex> lock(mu_);
-        const size_t limit = depth();
+        const size_t limit = depth_locked();
         if (!limit) return;
         const auto offset = jobs_.size();
         size_t count = 0;
@@ -371,6 +723,65 @@ public:
         std::reverse(jobs_.begin() + offset, jobs_.end());
         std::rotate(jobs_.begin(), jobs_.begin() + offset, jobs_.end());
         if (count) work_.notify_all();
+    }
+
+    size_t allocated_bytes() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return count_allocated_blocks_locked() * index_.max_expert_bytes;
+    }
+
+    size_t occupied_slots() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return used_;
+    }
+
+    size_t allocated_slots() const noexcept {
+        std::lock_guard<std::mutex> lock(mu_);
+        return count_allocated_slots_locked();
+    }
+
+    TrimStats trim_to_bytes(size_t target_bytes) noexcept {
+        try {
+            std::unique_lock<std::mutex> lock(mu_);
+            return trim_to_bytes_locked(lock, target_bytes, target_bytes == 0);
+        } catch (...) {
+            return {};
+        }
+    }
+
+    TrimStats trim_ratio(double keep_ratio) noexcept {
+        try {
+            std::unique_lock<std::mutex> lock(mu_);
+            if (stopping_) return {};
+            if (!(keep_ratio > 0.0)) {
+                return trim_to_bytes_locked(lock, 0, true);
+            }
+            const size_t cur = count_allocated_blocks_locked() * index_.max_expert_bytes;
+            if (keep_ratio >= 1.0) {
+                TrimStats s{};
+                s.bytes_before = cur;
+                s.bytes_after = cur;
+                s.slots_remaining = count_allocated_slots_locked();
+                return s;
+            }
+            const size_t target = static_cast<size_t>(std::floor(static_cast<double>(cur) * keep_ratio));
+            return trim_to_bytes_locked(lock, target, false);
+        } catch (...) {
+            return {};
+        }
+    }
+
+    TrimStats trim(TrimLevel level) noexcept {
+        switch (level) {
+            case TrimLevel::moderate: return trim_ratio(0.5);
+            case TrimLevel::low:      return trim_ratio(0.25);
+            case TrimLevel::critical: return reclaim();
+        }
+        return reclaim();
+    }
+
+    TrimStats reclaim() noexcept {
+        return trim_to_bytes(0);
     }
 
     Counters counters() const {

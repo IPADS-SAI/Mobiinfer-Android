@@ -108,6 +108,9 @@ jobs:
       - name: Run Hexagon image unmasked FlashAttention AliasSP layout test
         run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-fa-unmasked-layout-test.sh
 
+      - name: Run Hexagon image 64B dcache range & dirty-overlap test
+        run: bash ggml/src/ggml-hexagon/tests/run-sdcpp-htp-dcache-test.sh
+
       - name: Run physical core detection test against patched sdcpp
         run: bash tools/imagegen/run-physical-cores-test.sh
 
@@ -130,11 +133,11 @@ jobs:
           LD_LIBRARY_PATH="build/imagegen-host/bin:build/imagegen-host:${LD_LIBRARY_PATH:-}" \
             ./build/imagegen-host/test-dsp-error-propagation
 
-      - name: Build and run Krea 2 fusion CPU regression
+      - name: Build and run Krea 2 fusion & MiniMax-H3 CPU regressions
         run: |
           set -euo pipefail
-          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion
-          ctest --test-dir build/imagegen-host -R '^test-krea2-fusion$' \
+          cmake --build build/imagegen-host --parallel 4 --target test-krea2-fusion test-minimax-h3-regression
+          ctest --test-dir build/imagegen-host -R '^(test-krea2-fusion|test-minimax-h3-regression)$' \
             --output-on-failure --no-tests=error
 
       - name: Show ccache statistics

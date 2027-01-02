@@ -605,6 +605,26 @@ endif()
 llama_test(test-moe-portable)
 set_tests_properties(test-moe-portable PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-portable-pressure test-moe-portable-pressure.cpp)
+target_include_directories(test-moe-portable-pressure PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-portable-pressure PRIVATE ggml-base Threads::Threads)
+target_compile_features(test-moe-portable-pressure PRIVATE cxx_std_17)
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    target_sources(test-moe-portable-pressure PRIVATE ${PROJECT_SOURCE_DIR}/src/llama-moe-portable/provider.cpp)
+    target_compile_definitions(test-moe-portable-pressure PRIVATE MOBI_TEST_HAS_PROVIDER=1)
+    target_link_libraries(test-moe-portable-pressure PRIVATE llama ggml-cpu)
+endif()
+if (LLAMA_TEST_MOE_VULKAN)
+    include(${PROJECT_SOURCE_DIR}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(test-moe-portable-pressure)
+endif()
+llama_test(test-moe-portable-pressure)
+set_tests_properties(test-moe-portable-pressure PROPERTIES TIMEOUT 60)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -888,6 +908,12 @@ target_compile_features(test-image-policy PRIVATE cxx_std_17)
 llama_test(test-image-policy)
 set_tests_properties(test-image-policy PROPERTIES TIMEOUT 30)
 
+add_executable(test-minimax-h3-regression ../tools/imagegen/test_minimax_h3_regression.cpp)
+target_compile_features(test-minimax-h3-regression PRIVATE cxx_std_17)
+target_link_libraries(test-minimax-h3-regression PRIVATE ggml)
+llama_test(test-minimax-h3-regression)
+set_tests_properties(test-minimax-h3-regression PROPERTIES TIMEOUT 30)
+
 # R4a 合并门控真值表（纯函数）：MERGE_READS × MERGE_PREFETCH × io_budget ×
 # read_mode × managed，n>1 的 162 组 + n==1 的 162 组；reason 优先级固定。
 add_executable(test-moe-merge-gate test-moe-merge-gate.cpp)
@@ -985,6 +1011,9 @@ llama_test(test-moe-memory-plan)
 # The Android memory planner is header-only and needs no JNI or platform SDK.
 add_executable(test-jni-moe-plan
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-moe-plan.cpp)
+target_include_directories(test-jni-moe-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/common)
 target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
 llama_test(test-jni-moe-plan)
 set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
@@ -1018,6 +1047,47 @@ target_link_libraries(test-jni-qwen-text PRIVATE llama-common)
 target_compile_features(test-jni-qwen-text PRIVATE cxx_std_17)
 llama_test(test-jni-qwen-text WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
 
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LLAMA_BUILD_TOOLS AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(DENSE_JNI_SOURCE ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-dense-jni-stream test-dense-jni-stream.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_chat.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_helpers.cpp
+        ${DENSE_JNI_SOURCE}/jni_dense_lifecycle.cpp)
+    target_include_directories(test-dense-jni-stream PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/dense-jni-host ${DENSE_JNI_SOURCE}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor
+        ${PROJECT_SOURCE_DIR}/tools/server ${PROJECT_SOURCE_DIR}/tools/mtmd)
+    target_compile_features(test-dense-jni-stream PRIVATE cxx_std_17)
+    # Inspect session state and discard unused Android device-policy sections.
+    target_compile_options(test-dense-jni-stream PRIVATE -fno-access-control -ffunction-sections -fdata-sections)
+    target_link_options(test-dense-jni-stream PRIVATE -Wl,--gc-sections)
+    target_link_libraries(test-dense-jni-stream PRIVATE llama-common mtmd llama ggml ggml-base)
+    llama_test(test-dense-jni-stream WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
+    set_tests_properties(test-dense-jni-stream PROPERTIES TIMEOUT 60)
+endif()
+
+# --wrap observes calls from the JNI sources into the shared core libraries.
+if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND BUILD_SHARED_LIBS AND LLAMA_BUILD_TOOLS
+        AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(MINICPM5_JNI_SOURCE ${PROJECT_SOURCE_DIR}/Android-App/MobiInfer-Android/app/src/main/cpp)
+    add_executable(test-jni-minicpm5-prompt test-jni-minicpm5-prompt.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_chat.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_helpers.cpp
+        ${MINICPM5_JNI_SOURCE}/jni_dense_lifecycle.cpp)
+    target_include_directories(test-jni-minicpm5-prompt PRIVATE
+        ${MINICPM5_JNI_SOURCE}/tests/host-log ${MINICPM5_JNI_SOURCE}
+        ${PROJECT_SOURCE_DIR} ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/vendor)
+    target_compile_features(test-jni-minicpm5-prompt PRIVATE cxx_std_17)
+    target_compile_options(test-jni-minicpm5-prompt PRIVATE
+        -fno-access-control -ffunction-sections -fdata-sections)
+    target_link_options(test-jni-minicpm5-prompt PRIVATE
+        -Wl,--gc-sections -Wl,--wrap=llama_decode -Wl,--wrap=llama_memory_clear)
+    target_link_libraries(test-jni-minicpm5-prompt PRIVATE llama-common mtmd llama ggml ggml-base)
+    llama_test(test-jni-minicpm5-prompt
+        ARGS ${PROJECT_SOURCE_DIR}/models/templates/MiniCPM5-15B-A2.5B.jinja)
+    set_tests_properties(test-jni-minicpm5-prompt PROPERTIES TIMEOUT 60)
+endif()
+
 if (UNIX)
     add_executable(test-android-env-guard test-android-env-guard.cpp)
     target_include_directories(test-android-env-guard PRIVATE
@@ -1028,6 +1098,15 @@ if (UNIX)
     target_compile_features(test-android-env-guard PRIVATE cxx_std_17)
     llama_test(test-android-env-guard)
     set_tests_properties(test-android-env-guard PROPERTIES TIMEOUT 10)
+
+    add_executable(test-image-video-guard
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-image-video-guard.cpp)
+    target_include_directories(test-image-video-guard PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${PROJECT_SOURCE_DIR}/tools/imagegen)
+    target_compile_features(test-image-video-guard PRIVATE cxx_std_17)
+    llama_test(test-image-video-guard)
+    set_tests_properties(test-image-video-guard PROPERTIES TIMEOUT 10)
 
     add_executable(test-jni-utf8
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-utf8.cpp)
@@ -1125,6 +1204,7 @@ set_tests_properties(test-dspark-shortlist PROPERTIES TIMEOUT 30)
 
 if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
     add_executable(test-context-runtime-config test-context-runtime-config.cpp)
+    target_link_libraries(test-context-runtime-config PRIVATE ggml)
     target_compile_features(test-context-runtime-config PRIVATE cxx_std_17)
     target_include_directories(test-context-runtime-config PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/../src)
@@ -1182,11 +1262,28 @@ if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
     llama_test(test-omni-tts-cond-cache)
     set_tests_properties(test-omni-tts-cond-cache PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
 
+    add_executable(test-omni-hift-upsample-fold test-omni-hift-upsample-fold.cpp)
+    target_link_libraries(test-omni-hift-upsample-fold PRIVATE omni ggml)
+    target_compile_features(test-omni-hift-upsample-fold PRIVATE cxx_std_17)
+    llama_test(test-omni-hift-upsample-fold)
+    set_tests_properties(test-omni-hift-upsample-fold PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 30)
+
     add_executable(test-omni-audio-precision test-omni-audio-precision.cpp)
     target_link_libraries(test-omni-audio-precision PRIVATE omni llama llama-common ggml Threads::Threads)
     target_compile_features(test-omni-audio-precision PRIVATE cxx_std_17)
     llama_test(test-omni-audio-precision)
     set_tests_properties(test-omni-audio-precision PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
+
+    add_executable(test-minicpmo-duplex-safety test-minicpmo-duplex-safety.cpp)
+    target_include_directories(test-minicpmo-duplex-safety PRIVATE
+        ${PROJECT_SOURCE_DIR}
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/../common
+        ${CMAKE_CURRENT_SOURCE_DIR}/../tools/omni)
+    target_link_libraries(test-minicpmo-duplex-safety PRIVATE omni llama llama-common ggml Threads::Threads)
+    target_compile_features(test-minicpmo-duplex-safety PRIVATE cxx_std_17)
+    llama_test(test-minicpmo-duplex-safety)
+    set_tests_properties(test-minicpmo-duplex-safety PROPERTIES LABELS "main;omni;mobi-l0;mobi-asan" TIMEOUT 60)
 endif()
 
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND LLAMA_BUILD_SERVER AND LLAMA_BUILD_TOOLS)
@@ -1610,12 +1707,15 @@ set(MOBI_L0_CTESTS
     test-htp-work-queue
     test-http-url
     test-image-policy
+    test-image-video-guard
     test-jni-c-abi-guard
     test-jni-dense-turns
     test-jni-moe-plan
     test-jni-qwen-text
     test-jni-dense-media-marker
+    test-dense-jni-stream
     test-jni-utf8
+    test-jni-minicpm5-prompt
     test-kv-block-index
     test-kv-cells
     test-kv-config
@@ -1625,6 +1725,8 @@ set(MOBI_L0_CTESTS
     test-kv-snapshot-store
     test-load-mode-params
     test-minicpm5-moe
+    test-minicpmo-duplex-safety
+    test-minimax-h3-regression
     test-mlock-lifetime
     test-mobi-moe-bridge
     test-moe-adaptive-prefetch
@@ -1656,6 +1758,7 @@ set(MOBI_L0_CTESTS
     test-moe-pool-ledger
     test-moe-pool-plan
     test-moe-portable
+    test-moe-portable-pressure
     test-moe-prefetch-merge
     test-moe-prefetch-merge-fuzz
     test-moe-prefetch-rank-order
@@ -1690,6 +1793,7 @@ set(MOBI_L0_CTESTS
     test-clip-graph-cache
     test-omni-async-pipeline
     test-omni-audio-precision
+    test-omni-hift-upsample-fold
     test-omni-tts-cond-cache
     test-opbuf-mask
     test-paged-kv-cache

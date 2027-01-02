@@ -3146,6 +3146,51 @@ static int test_tts_condition_graph_o55_dims() {
     }
     CHECK(max_abs_diff < 1e-4);
 
+    // Multi-slot streaming cache check: variable n_tokens (3 -> 7 -> 5 -> 3 -> 7)
+    // should retain separate graph/buffer slots and reproduce exact outputs on hit.
+    const ggml_cgraph *         graph_3 = ctx.tts_condition_graph.cache.graph;
+    const ggml_backend_buffer_t buf_3   = ctx.tts_condition_graph.cache.hidden->buffer;
+    const std::vector<float>    merged_3_first = merged;
+
+    auto make_inputs = [&](int count, std::vector<llama_token> & ids, std::vector<float> & hidden) {
+        ids.resize((size_t) count);
+        hidden.resize((size_t) count * in_dim);
+        for (int t = 0; t < count; ++t) {
+            ids[t] = (llama_token) ((t * 17 + count * 3) % vocab);
+            for (int i = 0; i < in_dim; ++i) {
+                hidden[(size_t) t * in_dim + i] = std::cos((float) (t * 83 + count * 19 + i) * 0.011f) * 0.25f;
+            }
+        }
+    };
+
+    std::vector<llama_token> ids_7, ids_5;
+    std::vector<float>       hid_7, hid_5, merged_7_first, merged_5, merged_3_hit, merged_7_hit;
+    make_inputs(7, ids_7, hid_7);
+    make_inputs(5, ids_5, hid_5);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_7.data(), hid_7.data(), 7, in_dim, merged_7_first, tts_n_embd));
+    CHECK(tts_n_embd == out_dim);
+    CHECK((int) merged_7_first.size() == 7 * out_dim);
+    const ggml_cgraph *         graph_7 = ctx.tts_condition_graph.cache.graph;
+    const ggml_backend_buffer_t buf_7   = ctx.tts_condition_graph.cache.hidden->buffer;
+    CHECK(graph_7 != nullptr && graph_7 != graph_3);
+    CHECK(buf_7 != nullptr && buf_7 != buf_3);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_5.data(), hid_5.data(), 5, in_dim, merged_5, tts_n_embd));
+    CHECK((int) merged_5.size() == 5 * out_dim);
+    CHECK(ctx.tts_condition_graph.cache.graph != graph_3 && ctx.tts_condition_graph.cache.graph != graph_7);
+
+    // Re-running n_tokens = 3 and 7 must hit parked slots with identical pointers and values.
+    CHECK(tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, in_dim, merged_3_hit, tts_n_embd));
+    CHECK(ctx.tts_condition_graph.cache.graph == graph_3);
+    CHECK(ctx.tts_condition_graph.cache.hidden->buffer == buf_3);
+    CHECK(merged_3_hit == merged_3_first);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_7.data(), hid_7.data(), 7, in_dim, merged_7_hit, tts_n_embd));
+    CHECK(ctx.tts_condition_graph.cache.graph == graph_7);
+    CHECK(ctx.tts_condition_graph.cache.hidden->buffer == buf_7);
+    CHECK(merged_7_hit == merged_7_first);
+
     // Reject mismatched llm_n_embd (legacy 4096 vs o5.5 2048) and out-of-vocab token
     CHECK(!tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, 4096, merged, tts_n_embd));
     const llama_token bad_tokens[1] = {vocab};
@@ -3203,6 +3248,7 @@ static int test_tts_embedding_gguf() {
         ctx->use_tts = true;
         CHECK(load_tts_weights_from_gguf(ctx.get(), path.c_str()));
         CHECK(ctx->has_tts_emb_text() && ctx->emb_text_weight_f16 && !ctx->emb_text_weight);
+        CHECK(ctx->has_tts_head_code() && ctx->head_code_weight_f16 && !ctx->head_code_weight);
         float row[2] = {};
         CHECK(tts_text_embedding_lookup(ctx.get(), 2, row, 2));
         CHECK(row[0] == embeddings[4] && row[1] == embeddings[5]);
@@ -3218,9 +3264,94 @@ static int test_tts_embedding_gguf() {
     omni_context failed;
     CHECK(!load_tts_weights_from_gguf(&failed, path.c_str()));
     CHECK(!failed.has_tts_emb_text() && !failed.emb_text_mmap_addr && failed.emb_text_mmap_size == 0);
+    CHECK(!failed.has_tts_head_code() && !failed.head_code_weight_f16);
     CHECK(!failed.emb_text_weight_f16_owned && !failed.emb_code_weight && !failed.head_code_weight);
     CHECK(!failed.projector_semantic_linear1_weight && !failed.projector_semantic_linear1_bias);
     CHECK(!failed.projector_semantic_linear2_weight && !failed.projector_semantic_linear2_bias);
+    return 0;
+}
+
+static int test_tts_head_code_fp16_and_temperature() {
+    // 1. Validate FP16+NEON head_code GEMV parity across full MiniCPM-o 5.5 shape and tail shapes.
+    struct Shape { int rows; int cols; };
+    const Shape shapes[] = { {6562, 768}, {17, 773}, {5, 3} };
+    for (const Shape & s : shapes) {
+        std::vector<float> hidden((size_t) s.cols);
+        for (int j = 0; j < s.cols; ++j) {
+            hidden[(size_t) j] = std::sin((float) (j * 17 + 3) * 0.013f) * 0.35f;
+        }
+        std::vector<float> w_f32((size_t) s.rows * (size_t) s.cols);
+        for (int i = 0; i < s.rows; ++i) {
+            for (int j = 0; j < s.cols; ++j) {
+                const float base = (((i * 31 + j * 13) % 29) - 14) * 0.004f;
+                w_f32[(size_t) i * (size_t) s.cols + (size_t) j] = base;
+            }
+        }
+        // Plant a clear top-1 row to verify argmax parity.
+        const int planted_row = s.rows / 2;
+        for (int j = 0; j < s.cols; ++j) {
+            w_f32[(size_t) planted_row * (size_t) s.cols + (size_t) j] = hidden[(size_t) j] * 0.5f;
+        }
+        std::vector<ggml_fp16_t> w_f16(w_f32.size());
+        ggml_fp32_to_fp16_row(w_f32.data(), w_f16.data(), (int64_t) w_f32.size());
+
+        std::vector<float> logits_f32((size_t) s.rows, 0.0f);
+        std::vector<float> logits_f16((size_t) s.rows, 0.0f);
+        omni_tts_head_code_logits_f32(hidden.data(), w_f32.data(), s.rows, s.cols, logits_f32.data());
+        omni_tts_head_code_logits_f16(hidden.data(), w_f16.data(), s.rows, s.cols, logits_f16.data());
+
+        float max_abs_diff = 0.0f;
+        int argmax_f32 = 0;
+        int argmax_f16 = 0;
+        for (int i = 0; i < s.rows; ++i) {
+            CHECK(std::isfinite(logits_f16[(size_t) i]));
+            const float diff = std::fabs(logits_f32[(size_t) i] - logits_f16[(size_t) i]);
+            if (diff > max_abs_diff) {
+                max_abs_diff = diff;
+            }
+            if (logits_f32[(size_t) i] > logits_f32[(size_t) argmax_f32]) argmax_f32 = i;
+            if (logits_f16[(size_t) i] > logits_f16[(size_t) argmax_f16]) argmax_f16 = i;
+        }
+        CHECK(max_abs_diff < 1e-3f);
+        CHECK(argmax_f32 == planted_row && argmax_f16 == planted_row);
+    }
+
+    // 2. Validate tts_temperature greedy argmax semantics, tiny-positive clamp, and EOS masking.
+    CHECK(omni_tts_use_argmax(0.8f, 0.0f));
+    CHECK(omni_tts_use_argmax(0.8f, -0.5f));
+    CHECK(omni_tts_use_argmax(0.8f, std::numeric_limits<float>::quiet_NaN()));
+    CHECK(omni_tts_use_argmax(0.8f, std::numeric_limits<float>::infinity()));
+    CHECK(omni_tts_use_argmax(0.8f, -std::numeric_limits<float>::infinity()));
+    CHECK(omni_tts_use_argmax(0.0f, 0.8f));
+    CHECK(omni_tts_use_argmax(-0.1f, 0.8f));
+    CHECK(!omni_tts_use_argmax(0.8f, 0.8f));
+    CHECK(!omni_tts_use_argmax(0.8f, 0.3f));
+    CHECK(!omni_tts_use_argmax(0.8f, 1e-9f));
+
+    CHECK(std::fabs(omni_tts_effective_temperature(0.3f) - 0.3f) < 1e-6f);
+    CHECK(std::fabs(omni_tts_effective_temperature(0.8f) - 0.8f) < 1e-6f);
+    CHECK(std::fabs(omni_tts_effective_temperature(1.25f) - 1.25f) < 1e-6f);
+    CHECK(std::fabs(omni_tts_effective_temperature(1e-9f) - 1e-4f) < 1e-7f);
+    CHECK(std::fabs(omni_tts_effective_temperature(1e-38f) - 1e-4f) < 1e-7f);
+    CHECK(std::isfinite(100.0f / omni_tts_effective_temperature(1e-38f)));
+    CHECK(omni_tts_effective_temperature(0.0f) == 0.0f);
+    CHECK(omni_tts_effective_temperature(-0.5f) == 0.0f);
+    CHECK(omni_tts_effective_temperature(std::numeric_limits<float>::quiet_NaN()) == 0.0f);
+    CHECK(omni_tts_effective_temperature(std::numeric_limits<float>::infinity()) == 0.0f);
+    CHECK(omni_tts_effective_temperature(-std::numeric_limits<float>::infinity()) == 0.0f);
+
+    // Greedy argmax must select highest logit and honor force_no_eos when active.
+    const float argmax_logits[] = { 0.1f, 2.5f, -0.4f, 4.2f };
+    CHECK(omni_tts_select_argmax(argmax_logits, 4, 3, false) == 3);
+    CHECK(omni_tts_select_argmax(argmax_logits, 4, 3, true) == 1);
+    const float eos_first_logits[] = { 9.0f, 1.5f, 3.0f };
+    CHECK(omni_tts_select_argmax(eos_first_logits, 3, 0, true) == 2);
+
+    // Verify sharper temperature scales logit margins proportionally.
+    const float margin_08 = (2.0f - 1.2f) / omni_tts_effective_temperature(0.8f);
+    const float margin_02 = (2.0f - 1.2f) / omni_tts_effective_temperature(0.2f);
+    CHECK(std::fabs(margin_02 - 4.0f * margin_08) < 1e-5f);
+
     return 0;
 }
 
@@ -8631,6 +8762,7 @@ int main(int argc, char ** argv) {
     if (test_dynamic_tts_token_filter() != 0) return 1;
     if (test_tts_condition_graph_o55_dims() != 0) return 1;
     if (test_tts_embedding_gguf() != 0) return 1;
+    if (test_tts_head_code_fp16_and_temperature() != 0) return 1;
     if (test_duplex_prefix_survives_transcription() != 0) return 1;
     if (test_duplex_event_text_and_logit_masks() != 0) return 1;
     std::printf("test-omni-o55: ALL PASSED\n");

@@ -401,6 +401,9 @@ struct autoparser {
     // Run full differential analysis on a template
     void analyze_template(const common_chat_template & tmpl);
 
+    // Number of analyze_template() calls so far in this process, used by tests to check reuse
+    static size_t analysis_count();
+
     // Build the PEG parser for this template
     common_peg_arena build_parser(const generation_params & inputs, const std::string & generation_prompt) const;
 

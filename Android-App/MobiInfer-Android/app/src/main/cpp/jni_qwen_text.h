@@ -13,7 +13,15 @@ namespace mobiinfer {
 enum class QwenTextTail { fresh, open, eog, replayed };
 
 inline bool qwen_text_arch(std::string_view arch) {
-    return arch == "qwen4exp" || arch == "qwen35moe" || arch == "qwen35";
+    // Standard MiniCPM5 GGUFs use the same text-only ChatML boundaries and
+    // thinking suffix as Qwen3.5, including full-template history replay.
+    return arch == "qwen4exp" || arch == "qwen35moe" || arch == "qwen35" || arch == "minicpm5_moe";
+}
+
+inline bool qwen_text_replay_drops_images(std::string_view arch) {
+    // MiniCPM5 previously used generic replay, which ignores saved images
+    // without a vision context. Keep Qwen's strict text-only replay policy.
+    return arch == "minicpm5_moe";
 }
 
 inline size_t qwen_user_boundary(const std::string & prompt) {

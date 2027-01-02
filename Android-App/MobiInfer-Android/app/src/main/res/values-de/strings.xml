@@ -181,7 +181,6 @@
 <string name="reload_model">Neu laden</string>
 <string name="no_model_file">Keine Modell-Datei</string>
 <string name="select_model">Modell auswählen</string>
-<string name="model_label">Modell · %1$s</string>
 <string name="select_model_named">Aktuelles Modell: %1$s. Tippe auf den Modellnamen oder den Pfeil rechts, um zu wechseln.</string>
 <string name="delete_model_files">Modell-Dateien löschen</string>
 <string name="toast_load_model_first">Bitte zuerst ein Modell laden</string>
@@ -725,6 +724,14 @@
 <string name="orphaned_models_title">Veraltete, ungenutzte Modelldateien gefunden (%1$s)</string>
 <string name="orphaned_models_subtitle">Es wurden %1$d ausgemusterte oder nicht erkannte Modellordner gefunden (%2$s). Räume auf, um Speicherplatz zurückzugewinnen.</string>
 <string name="orphaned_models_clean_action">Aufräumen</string>
+<string name="hf_mirror_title">Hugging-Face-Mirror</string>
+<string name="hf_mirror_description">Nutze einen Mirror-Endpunkt für alle Modelle mit Hugging-Face-Downloadquelle (z. B. hf-mirror.com). Benutzerdefinierte Endpunkte müssen HTTPS verwenden. ModelScope dient nur als Fallback bei Fehler; Modelle ohne Hugging-Face-Quelle behalten ihre bisherigen Quellen.</string>
+<string name="hf_mirror_current_format">Aktuell: %1$s</string>
+<string name="hf_mirror_option_official">Offiziell (huggingface.co)</string>
+<string name="hf_mirror_option_custom">Benutzerdefinierte Mirror-URL…</string>
+<string name="hf_mirror_custom_dialog_title">Benutzerdefinierter Hugging-Face-Mirror</string>
+<string name="hf_mirror_invalid_url">Ungültige URL. Bitte eine HTTPS-Basis-URL ohne Zugangsdaten, Query oder Fragment eingeben.</string>
+<string name="hf_mirror_updated_toast">Hugging-Face-Mirror aktualisiert</string>
 <string name="orphaned_models_confirm_title">Veraltete Modelldateien aufräumen</string>
 <string name="orphaned_models_confirm_message">%1$d veraltete(n) oder nicht erkannte(n) Ordner dauerhaft löschen (insgesamt ~%2$s):\n%3$s\n\nAktive installierte Modelle bleiben unberührt. Fortfahren?</string>
 <string name="orphaned_models_clean_done">%1$d veraltete Ordner bereinigt, %2$s freigegeben</string>
@@ -1225,4 +1232,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM konnte nicht geladen werden. System-Sprachausgabe wird verwendet.</string>
     <string name="read_aloud_system_error">Die System-Sprachausgabe konnte diese Antwort nicht vorlesen.</string>
     <string name="read_aloud_playback_error">Die Antwort konnte nicht vorgelesen werden.</string>
+
+    <!-- Hintergrundbetrieb & Akku-Optimierung -->
+    <string name="battery_optimization_title">Hintergrundbetrieb &amp; Akku-Optimierung</string>
+    <string name="battery_optimization_status_unrestricted">Uneingeschränkt — läuft auch bei gesperrtem Bildschirm weiter</string>
+    <string name="battery_optimization_status_restricted">Empfohlen: Auf „Uneingeschränkt“ stellen, damit Inferenz und lokale Dienste im Sperrzustand weiterlaufen</string>
+    <string name="battery_optimization_open_failed">System-Akkueinstellungen konnten nicht geöffnet werden</string>
 </resources>

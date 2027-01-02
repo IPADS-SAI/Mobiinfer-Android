@@ -1,5 +1,7 @@
 #pragma once
 
+#include "adapter_select.hpp"
+
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -41,11 +43,13 @@ struct Overlap {
 // driver error throws, so the owning provider can disable this accelerator.
 class VulkanDot {
 public:
-    explicit VulkanDot(Limits limits, unsigned gpu_index = 0);
+    explicit VulkanDot(Limits limits, unsigned gpu_index = kAutoSelectGpu);
     ~VulkanDot();
 
     std::string description() const;
     Uploads stats() const;
+    size_t allocated_bytes() const noexcept;
+    size_t release_overlap() noexcept;
     bool prepare_overlap(uint32_t routed);
 
     // Weights are [up[n], gate[n], down[n]], with one shared Q8_K row.

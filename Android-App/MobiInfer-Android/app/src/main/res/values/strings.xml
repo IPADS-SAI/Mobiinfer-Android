@@ -188,7 +188,6 @@
     <string name="reload_model">Reload</string>
     <string name="no_model_file">No model file</string>
     <string name="select_model">Select Model</string>
-    <string name="model_label">Model · %1$s</string>
     <string name="select_model_named">Current model: %1$s. Tap the model name or the arrow on the right to switch.</string>
     <string name="delete_model_files">Delete Model Files</string>
 
@@ -792,6 +791,14 @@
     <string name="orphaned_models_title">Legacy unused model files found (%1$s)</string>
     <string name="orphaned_models_subtitle">Found %1$d retired or unrecognized model directory/directories (%2$s). Clean up to reclaim storage.</string>
     <string name="orphaned_models_clean_action">Clean Up</string>
+    <string name="hf_mirror_title">Hugging Face Mirror</string>
+    <string name="hf_mirror_description">Use a mirror endpoint for all models with Hugging Face download sources (for example hf-mirror.com). Custom endpoints must use HTTPS. ModelScope is used only as a fallback when the mirror fails; models without a Hugging Face source keep their existing sources.</string>
+    <string name="hf_mirror_current_format">Current: %1$s</string>
+    <string name="hf_mirror_option_official">Official (huggingface.co)</string>
+    <string name="hf_mirror_option_custom">Custom mirror URL…</string>
+    <string name="hf_mirror_custom_dialog_title">Custom Hugging Face Mirror</string>
+    <string name="hf_mirror_invalid_url">Invalid URL. Use an HTTPS base URL without credentials, query, or fragment.</string>
+    <string name="hf_mirror_updated_toast">Hugging Face mirror updated</string>
     <string name="orphaned_models_confirm_title">Clean Legacy Model Files</string>
     <string name="orphaned_models_confirm_message">Permanently delete %1$d legacy/unrecognized directory/directories (~%2$s total):\n%3$s\n\nActive installed models will not be affected. Proceed?</string>
     <string name="orphaned_models_clean_done">Cleaned %1$d legacy directory/directories, freed %2$s</string>
@@ -1291,4 +1298,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM could not load. Using System TTS.</string>
     <string name="read_aloud_system_error">System TTS could not read this reply.</string>
     <string name="read_aloud_playback_error">Could not play the reply aloud.</string>
+
+    <!-- Background keep-alive & battery optimization -->
+    <string name="battery_optimization_title">Background Keep-Alive &amp; Battery Optimization</string>
+    <string name="battery_optimization_status_unrestricted">Unrestricted — keeps running while the screen is locked</string>
+    <string name="battery_optimization_status_restricted">Recommended: set to Unrestricted so inference and local services are not paused when locked</string>
+    <string name="battery_optimization_open_failed">Unable to open system battery settings</string>
 </resources>

@@ -187,7 +187,6 @@
     <string name="reload_model">重新加载</string>
     <string name="no_model_file">无模型文件</string>
     <string name="select_model">选择模型</string>
-    <string name="model_label">模型 · %1$s</string>
     <string name="select_model_named">当前模型：%1$s。点按模型名或右侧箭头切换</string>
     <string name="delete_model_files">删除模型文件</string>
 
@@ -791,6 +790,14 @@
     <string name="orphaned_models_title">发现旧版残留模型文件（%1$s）</string>
     <string name="orphaned_models_subtitle">检测到 %1$d 个已弃用或未收录的模型目录（%2$s），可安全清理以释放存储空间。</string>
     <string name="orphaned_models_clean_action">清理释放空间</string>
+    <string name="hf_mirror_title">Hugging Face 镜像</string>
+    <string name="hf_mirror_description">对所有含 Hugging Face 下载源的模型通过镜像端点下载（如 hf-mirror.com）。自定义端点须使用 HTTPS。仅当镜像下载失败时才回退 ModelScope；无 Hugging Face 源的模型保持原有下载方式不变。</string>
+    <string name="hf_mirror_current_format">当前：%1$s</string>
+    <string name="hf_mirror_option_official">官方源（huggingface.co）</string>
+    <string name="hf_mirror_option_custom">自定义镜像地址…</string>
+    <string name="hf_mirror_custom_dialog_title">自定义 Hugging Face 镜像</string>
+    <string name="hf_mirror_invalid_url">地址无效。请填写不含账号密码、查询参数或锚点的 HTTPS 基础地址。</string>
+    <string name="hf_mirror_updated_toast">Hugging Face 镜像已更新</string>
     <string name="orphaned_models_confirm_title">清理旧版残留模型文件</string>
     <string name="orphaned_models_confirm_message">将永久删除以下 %1$d 个旧版/未收录目录（共约 %2$s）：\n%3$s\n\n当前目录中已安装的模型不受影响，确认清理吗？</string>
     <string name="orphaned_models_clean_done">已清理 %1$d 个残留目录，释放 %2$s</string>
@@ -1289,4 +1296,10 @@
     <string name="read_aloud_fallback_unavailable">VoxCPM 无法加载，已切换至系统语音。</string>
     <string name="read_aloud_system_error">系统语音无法播报此回复。</string>
     <string name="read_aloud_playback_error">无法播放回复语音。</string>
+
+    <!-- 后台保活与电池优化 -->
+    <string name="battery_optimization_title">后台保活与电池优化</string>
+    <string name="battery_optimization_status_unrestricted">已设为无限制，支持锁屏持续运行</string>
+    <string name="battery_optimization_status_restricted">建议设为「无限制」，避免锁屏后推理或本地服务被系统暂停</string>
+    <string name="battery_optimization_open_failed">无法打开系统电池优化设置</string>
 </resources>
