@@ -1,0 +1,228 @@
+diff --git a/src/model/vae/minimax_h3_vae.hpp b/src/model/vae/minimax_h3_vae.hpp
+index a46036d..6aadfa3 100644
+--- a/src/model/vae/minimax_h3_vae.hpp
++++ b/src/model/vae/minimax_h3_vae.hpp
+@@ -234,14 +234,14 @@ namespace MiniMaxH3VAE {
+         auto ctx        = runner_ctx->ggml_ctx;
+         int64_t rot_dim = pe->ne[2] * 2;
+         auto rotated    = Rope::apply_rope(runner_ctx,
+-                                           ggml_ext_slice(ctx, x, 0, 0, rot_dim),
++                                           ggml_ext_slice(ctx, x, 0, 0, rot_dim, false),
+                                            pe,
+                                            false);
+         if (rot_dim == x->ne[0]) {
+             return rotated;
+         }
+         auto tail = attention_layout(ctx,
+-                                     ggml_ext_slice(ctx, x, 0, rot_dim, x->ne[0]));
++                                     ggml_ext_slice(ctx, x, 0, rot_dim, x->ne[0], false));
+         return ggml_concat(ctx, rotated, tail, 0);
+     }
+ 
+@@ -269,25 +269,23 @@ namespace MiniMaxH3VAE {
+                                                   num_head,
+                                                   sequence,
+                                                   batch_size);
+-            auto qkv            = ggml_ext_chunk(ctx->ggml_ctx, qkv_projection, 3, 0);
+-            auto q              = ggml_reshape_4d(ctx->ggml_ctx,
+-                                                  qkv[0],
+-                                                  head_dim,
+-                                                  num_head,
+-                                                  sequence,
+-                                                  batch_size);
+-            auto k              = ggml_reshape_4d(ctx->ggml_ctx,
+-                                                  qkv[1],
+-                                                  head_dim,
+-                                                  num_head,
+-                                                  sequence,
+-                                                  batch_size);
+-            auto v              = ggml_reshape_4d(ctx->ggml_ctx,
+-                                                  qkv[2],
+-                                                  head_dim,
+-                                                  num_head,
+-                                                  sequence,
+-                                                  batch_size);
++            // The HTP row-block RMSNorm reads strided rows in place, so on HTP
++            // the q/k chunk views are kept strided instead of materialising two
++            // CONT copies before the norm (other backends keep contiguous chunks).
++            const bool htp_backend = sd_backend_is(ctx->backend, "HTP");
++            auto qkv               = ggml_ext_chunk(ctx->ggml_ctx, qkv_projection, 3, 0, !htp_backend);
++            ggml_tensor* q         = nullptr;
++            ggml_tensor* k         = nullptr;
++            ggml_tensor* v         = nullptr;
++            if (htp_backend) {
++                q = qkv[0];
++                k = qkv[1];
++                v = ggml_cont(ctx->ggml_ctx, qkv[2]);
++            } else {
++                q = ggml_reshape_4d(ctx->ggml_ctx, qkv[0], head_dim, num_head, sequence, batch_size);
++                k = ggml_reshape_4d(ctx->ggml_ctx, qkv[1], head_dim, num_head, sequence, batch_size);
++                v = ggml_reshape_4d(ctx->ggml_ctx, qkv[2], head_dim, num_head, sequence, batch_size);
++            }
+             q                   = ggml_rms_norm(ctx->ggml_ctx, q, 1e-5f);
+             k                   = ggml_rms_norm(ctx->ggml_ctx, k, 1e-5f);
+             q                   = apply_partial_rope(ctx, q, pe);
+@@ -314,9 +312,21 @@ namespace MiniMaxH3VAE {
+         }
+ 
+         ggml_tensor* forward(GGMLRunnerContext* ctx, ggml_tensor* x) {
+-            auto w1   = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
+-            auto w2   = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
+-            auto gate = ggml_ext_chunk(ctx->ggml_ctx, w1->forward(ctx, x), 2, 0);
++            auto w1     = std::dynamic_pointer_cast<Linear>(blocks["w1"]);
++            auto w2     = std::dynamic_pointer_cast<Linear>(blocks["w2"]);
++            auto w1_out = w1->forward(ctx, x);
++            // SwiGLU(gate = first half, up = second half). The fused GLU keeps
++            // one activation instead of two chunk CONTs + SILU + MUL, cutting
++            // the per-block peak compute buffer and host op count. The HTP GLU
++            // kernel computes RN(RN(x*sigmoid(x)) * y), identical to the
++            // unfused epilogue (same order, same rounding).
++            if (w1_out->type == GGML_TYPE_F32 && ggml_is_contiguous_1(w1_out)) {
++                auto fused = ggml_swiglu(ctx->ggml_ctx, w1_out);
++                if (ggml_backend_supports_op(ctx->backend, fused)) {
++                    return w2->forward(ctx, fused);
++                }
++            }
++            auto gate = ggml_ext_chunk(ctx->ggml_ctx, w1_out, 2, 0);
+             return w2->forward(ctx,
+                                ggml_mul(ctx->ggml_ctx,
+                                         ggml_silu(ctx->ggml_ctx, gate[0]),
+@@ -574,10 +584,27 @@ namespace MiniMaxH3VAE {
+ 
+         static sd::Tensor<float> repeat_last_frame(const sd::Tensor<float>& input,
+                                                    int64_t count) {
+-            auto result = input;
+-            auto last   = sd::ops::slice(input, 2, input.shape()[2] - 1, input.shape()[2]);
+-            for (int64_t i = 0; i < count; ++i) {
+-                result = sd::ops::concat(result, last, 2);
++            if (count <= 0) {
++                return input;
++            }
++            GGML_ASSERT(input.dim() >= 3 && input.shape()[2] > 0);
++            const int64_t frames = input.shape()[2];
++            std::vector<int64_t> output_shape = input.shape();
++            output_shape[2] += count;
++            sd::Tensor<float> result(std::move(output_shape));
++            const int64_t inner = input.shape()[0] * input.shape()[1];
++            const int64_t outer = input.numel() / (inner * frames);
++            const int64_t total_frames = frames + count;
++            const float* in_data = input.data();
++            float* out_data      = result.data();
++            for (int64_t o = 0; o < outer; ++o) {
++                const float* src = in_data + o * frames * inner;
++                float* dst       = out_data + o * total_frames * inner;
++                std::copy_n(src, frames * inner, dst);
++                const float* last = src + (frames - 1) * inner;
++                for (int64_t i = 0; i < count; ++i) {
++                    std::copy_n(last, inner, dst + (frames + i) * inner);
++                }
+             }
+             return result;
+         }
+@@ -585,21 +612,53 @@ namespace MiniMaxH3VAE {
+         static sd::Tensor<float> blend_temporal(const sd::Tensor<float>& previous,
+                                                 const sd::Tensor<float>& current,
+                                                 int64_t extent) {
+-            auto output            = current;
+-            extent                 = std::min({extent, previous.shape()[2], current.shape()[2]});
+-            int64_t previous_start = previous.shape()[2] - extent;
+-            for (int64_t b = 0; b < current.shape()[4]; ++b) {
+-                for (int64_t c = 0; c < current.shape()[3]; ++c) {
+-                    for (int64_t t = 0; t < extent; ++t) {
+-                        float wb = static_cast<float>(t) / extent;
+-                        float wa = 1.f - wb;
+-                        for (int64_t h = 0; h < current.shape()[1]; ++h) {
+-                            for (int64_t w = 0; w < current.shape()[0]; ++w) {
+-                                output.index(w, h, t, c, b) =
+-                                    previous.index(w, h, previous_start + t, c, b) * wa +
+-                                    current.index(w, h, t, c, b) * wb;
+-                            }
+-                        }
++            extent = std::min({extent, previous.shape()[2], current.shape()[2]});
++            if (extent < 0) {
++                extent = 0;
++            }
++            GGML_ASSERT(previous.shape()[0] == current.shape()[0] &&
++                        previous.shape()[1] == current.shape()[1] &&
++                        previous.shape()[3] == current.shape()[3] &&
++                        previous.shape()[4] == current.shape()[4]);
++            const int64_t inner           = current.shape()[0] * current.shape()[1];
++            const int64_t frames          = current.shape()[2];
++            const int64_t outer           = current.shape()[3] * current.shape()[4];
++            const int64_t previous_frames = previous.shape()[2];
++            const int64_t previous_start  = previous_frames - extent;
++            sd::Tensor<float> output(current.shape());
++            const float* prev_data = previous.data();
++            const float* cur_data  = current.data();
++            float* out_data        = output.data();
++            // Non-overlapped tail frames are a direct copy of current.
++            if (extent < frames) {
++                const int64_t tail = (frames - extent) * inner;
++                for (int64_t o = 0; o < outer; ++o) {
++                    const int64_t offset = (o * frames + extent) * inner;
++                    std::copy_n(cur_data + offset, tail, out_data + offset);
++                }
++            }
++            for (int64_t t = 0; t < extent; ++t) {
++                const float wb = static_cast<float>(t) / extent;
++                const float wa = 1.f - wb;
++                for (int64_t o = 0; o < outer; ++o) {
++                    const int64_t out_offset  = (o * frames + t) * inner;
++                    const int64_t prev_offset = (o * previous_frames + previous_start + t) * inner;
++                    const float* prev_row = prev_data + prev_offset;
++                    const float* cur_row  = cur_data + out_offset;
++                    float* out_row        = out_data + out_offset;
++                    int64_t i = 0;
++#if defined(__ARM_NEON)
++                    const float32x4_t vwa = vdupq_n_f32(wa);
++                    const float32x4_t vwb = vdupq_n_f32(wb);
++                    for (; i + 4 <= inner; i += 4) {
++                        float32x4_t p = vld1q_f32(prev_row + i);
++                        float32x4_t c = vld1q_f32(cur_row + i);
++                        vst1q_f32(out_row + i, vfmaq_f32(vmulq_f32(c, vwb), p, vwa));
++                    }
++#endif
++                    // Same rounding as the scalar reference: fma(prev, wa, cur * wb).
++                    for (; i < inner; ++i) {
++                        out_row[i] = std::fma(prev_row[i], wa, cur_row[i] * wb);
+                     }
+                 }
+             }
+@@ -698,14 +757,10 @@ namespace MiniMaxH3VAE {
+                 input.shape()[2],
+                 {static_cast<int>(tokens_per_chunk + token_overlap), static_cast<int>(token_overlap)});
+             GGML_ASSERT(plan.tiles.size() == static_cast<size_t>(num_chunks));
++            const bool reset_chunk_state = sd_backend_is(runtime_backend, "HTP");
+             auto result = process_vae_temporal_tiles(input, plan, [&](const sd::Tensor<float>& chunk, const VAETemporalTile& tile) {
+                 // keep the runner alive across chunks; ending it here would
+                 // evict and reload the decoder weights every chunk
+-                // On HTP, the persistent decoder graph/workspace state becomes
+-                // corrupted after ~18 spatial tile decodes (141f chunk 6), which
+-                // turns one tile into noise. Release the runner after each chunk
+-                // on HTP so every chunk starts from a clean state.
+-                const bool end_after_chunk = sd_backend_is(runtime_backend, "HTP");
+                 auto decoded = VAE::decode(n_threads,
+                                            chunk,
+                                            tiling,
+@@ -713,10 +768,20 @@ namespace MiniMaxH3VAE {
+                                            circular_x,
+                                            circular_y,
+                                            silent,
+-                                           end_after_chunk);
++                                           false);
+                 if (decoded.empty()) {
+                     return sd::Tensor<float>();
+                 }
++                // On HTP, the persistent decoder graph/workspace state becomes
++                // corrupted after many consecutive spatial tile decodes, which
++                // turns a tile into noise. Release the ephemeral runtime state
++                // (workspace, caches, compute context, persistent inputs) after
++                // each chunk so every chunk starts from a fresh graph/workspace,
++                // while keeping the resident decoder weights staged on the
++                // compute backend so the next chunk does not re-upload them.
++                if (reset_chunk_state) {
++                    reset_runtime_state_keep_params();
++                }
+ 
+                 int64_t first_end = std::min<int64_t>(frames_per_chunk, decoded.shape()[2]);
+                 auto first        = sd::ops::slice(decoded,

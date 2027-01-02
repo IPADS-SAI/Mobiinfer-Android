@@ -10,6 +10,7 @@ owned_prefixes = [
   "src/model/te/llm.hpp",
   "src/model/vae/auto_encoder_kl.hpp",
   "src/model/vae/vae.hpp",
+  "src/model/vae/vae_tiling.hpp",
   "src/model_loader",
   "src/model_manager",
   "src/pipeline/",

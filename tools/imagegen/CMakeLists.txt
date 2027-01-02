@@ -219,6 +219,28 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_krea2_fusion.cpp" AN
     add_test(NAME test-krea2-fusion COMMAND test-krea2-fusion)
 endif()
 
+if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_video_vae_ops.cpp" AND TARGET ggml)
+    add_executable(test-video-vae-ops EXCLUDE_FROM_ALL test_video_vae_ops.cpp)
+    target_compile_definitions(test-video-vae-ops PRIVATE GGML_MAX_NAME=160)
+    target_compile_features(test-video-vae-ops PRIVATE cxx_std_17)
+    target_include_directories(test-video-vae-ops PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon/htp"
+        "${SDCPP_SOURCE_DIR}/thirdparty")
+    target_link_libraries(test-video-vae-ops PRIVATE stable-diffusion ggml)
+    add_test(NAME test-video-vae-ops COMMAND test-video-vae-ops)
+endif()
+
+if(NOT ANDROID AND BUILD_TESTING AND EXISTS "$ENV{HEXAGON_TOOLS_ROOT}/Tools/bin/hexagon-sim")
+    add_test(NAME test-video-vae-sim
+        COMMAND "${CMAKE_COMMAND}" -E env "SDCPP_SOURCE_DIR=${SDCPP_SOURCE_DIR}"
+            bash "${IMAGEGEN_REPO_ROOT}/ggml/src/ggml-hexagon/tests/run-sdcpp-video-vae-sim-test.sh" v79)
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_minimax_h3_regression.cpp" AND TARGET ggml)
     add_executable(test-minimax-h3-regression EXCLUDE_FROM_ALL test_minimax_h3_regression.cpp)
     target_compile_definitions(test-minimax-h3-regression PRIVATE GGML_MAX_NAME=160)

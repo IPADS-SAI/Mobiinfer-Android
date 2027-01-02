@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "c8586b9df2566d846be8d0c3391f4426323b2421324813218076269f8c2aa98d",
+  "series_sha256": "f3faada9a49f0c35b232cbd6c07dfa66fa9eb8526b1bc708ff336dedeb380f94",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -43,6 +43,10 @@
     {
       "name": "hexagon-htp-fa-exp2-oscale-vk-pipeline.patch",
       "sha256": "24ecf66ab9470903d72fdb3a7a628a68fdd310fe54a2c2476b14024476ad63cc"
+    },
+    {
+      "name": "hexagon-htp-video-vae-fusions-and-f16-pretile.patch",
+      "sha256": "5fd026bf82a1997e2e57a48c1ea529cec23008a7f1aeb401e8c2359d7d7563a3"
     }
   ],
   "overlays": [
@@ -72,9 +76,24 @@
       "sha256": "194ebd2e8228caca27f7684b61ead875adc4a3f40cb790ac7ec24dd4d24fffff"
     },
     {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-vae-act-norm.h",
+      "mode": "100644",
+      "sha256": "fcaf2189b8dc31253892937c7c07bf53802e3963a4118c62c0e782c301f74d52"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-hexagon-vae-qk-chain.h",
+      "mode": "100644",
+      "sha256": "9683a41021d201531596464eab6bc4f95a645a620cab42832b8b6040fb6a75b0"
+    },
+    {
       "path": "ggml/src/ggml-hexagon/ggml-hexagon-wait.h",
       "mode": "100644",
       "sha256": "bfe6f36cb91388f69e06a850f7a0b2fb1d377d11775c8d14c7e6ef76f9c64bed"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/ggml-vae-gate-match.h",
+      "mode": "100644",
+      "sha256": "6b85e49490cb143959277481cabbb5ad8e1d6e74bc82a0c7c9ce3e7f90bcb89a"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/causal-conv1d-ops.c",
@@ -105,6 +124,11 @@
       "path": "ggml/src/ggml-hexagon/htp/htp-dcache.h",
       "mode": "100644",
       "sha256": "ae8bcee9efab46aad4ba4959908ca1dc01ed4117729b50119ea1598113fe02e9"
+    },
+    {
+      "path": "ggml/src/ggml-hexagon/htp/hvx-rope-exact.h",
+      "mode": "100644",
+      "sha256": "0c609dd439c5bb6df075285c4b8f9733bcf8c7b244eef33d3319234df1a27778"
     },
     {
       "path": "ggml/src/ggml-hexagon/htp/rope-apply-ops.c",
