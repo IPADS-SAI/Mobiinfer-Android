@@ -207,6 +207,9 @@ struct llama_context_runtime_config {
     int8_t      kv_streaming               = -1;    // -1 = auto (>128K), 0 = off, 1 = on
     bool        kv_offload_all_arch        = false;
     bool        kv_offload_idle_compact    = true;
+    int64_t     unified_window_mib = 0;
+    int64_t     unified_headroom_mib = 0;
+    bool        physical_verify = false;
     bool        kv_first_pressure          = true;
     llama_kv_offload_force_mode kv_offload_force_mode = llama_kv_offload_force_mode::none;
     size_t      kv_offload_min_bytes       = k_default_kv_offload_min_bytes;
@@ -306,6 +309,9 @@ struct llama_context_runtime_config {
         cfg.kv_streaming            = llama_ctx_env::parse_tribool(get("LLAMA_KV_STREAMING"));
         cfg.kv_offload_all_arch     = llama_ctx_env::parse_bool(get("LLAMA_KV_OFFLOAD_ALL_ARCH"), false);
         cfg.kv_offload_idle_compact = llama_ctx_env::parse_bool(get("LLAMA_KV_OFFLOAD_IDLE_COMPACT"), true);
+        cfg.unified_window_mib = llama_ctx_env::parse_int64_clamped(get("LLAMA_UNIFIED_WINDOW_MIB"), 0, 0, 65536);
+        cfg.unified_headroom_mib = llama_ctx_env::parse_int64_clamped(get("LLAMA_UNIFIED_HEADROOM_MIB"), 0, 0, 65536);
+        cfg.physical_verify = llama_ctx_env::parse_bool(get("LLAMA_UNIFIED_VERIFY"), false);
         cfg.kv_first_pressure       = llama_ctx_env::parse_bool(get("LLAMA_KV_FIRST_PRESSURE"), true);
 
         if (const char * fm = get("LLAMA_KV_OFFLOAD_FORCE_MODE"); fm && *fm) {
@@ -361,6 +367,15 @@ struct llama_context_runtime_config {
             out += kv;
         };
 
+        if (unified_window_mib) {
+            append("unified_window_mib=" + std::to_string(unified_window_mib));
+        }
+        if (unified_headroom_mib) {
+            append("unified_headroom_mib=" + std::to_string(unified_headroom_mib));
+        }
+        if (physical_verify) {
+            append("physical_verify=1");
+        }
         if (qwen4_rs != 0) {
             append("qwen4_rs=" + std::to_string(qwen4_rs));
         }

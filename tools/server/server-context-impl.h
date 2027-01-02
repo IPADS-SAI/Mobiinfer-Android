@@ -554,7 +554,7 @@ private:
     bool check_no_mtmd(const int id_task);
     void send_partial_response(server_slot & slot, const completion_token_output & tkn, bool is_progress,
             int32_t prompt_processed = -1);
-    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view);
+    int32_t decode_batch_with_prompt_progress(const llama_batch & batch_view, bool prompt);
     void send_final_response(server_slot & slot);
     void send_embedding(const server_slot & slot, const llama_batch & batch);
     void send_rerank(const server_slot & slot, const llama_batch & batch);

@@ -907,6 +907,23 @@ llama_memory_context_ptr llama_memory_recurrent::init_update(llama_context * lct
     return std::make_unique<llama_memory_recurrent_context>(LLAMA_MEMORY_STATUS_NO_UPDATE);
 }
 
+llama_memory_recurrent::slot_state llama_memory_recurrent::save_slot_state() const {
+    return {cells, rs_idx, used, head, n, rs_z, pending_gdn_commit, pending_gdn_total_tokens, pending_gdn_commit_tokens};
+}
+
+void llama_memory_recurrent::restore_slot_state(slot_state && state) {
+    cells  = std::move(state.cells);
+    rs_idx = std::move(state.rs_idx);
+    used   = state.used;
+    head   = state.head;
+    n      = state.n;
+    rs_z   = state.rs_z;
+    pending_gdn_commit        = state.pending;
+    pending_gdn_total_tokens  = state.total_tokens;
+    pending_gdn_commit_tokens = state.commit_tokens;
+    ubatch_tx_discard();
+}
+
 bool llama_memory_recurrent::prepare(const std::vector<llama_ubatch> & ubatches) {
     // simply remember the full state because it is very small for this type of cache
     // TODO: optimize
