@@ -136,6 +136,8 @@ public:
     void        read_performance_stats(double out_values[5]) const;
     std::string read_last_request_diagnostics(bool snap_enabled, uint32_t snap_min_tokens) const;
     size_t      pressure_trim(int64_t requested_at_ms);
+    size_t      pressure_trim(int64_t requested_at_ms, portable_moe::TrimLevel level);
+    portable_moe::TrimStats last_expert_trim_stats() const noexcept { return last_expert_trim_stats_; }
 
     // Tool schemas & chat template introspection.
     void        set_tool_schemas(const std::string & schemas_json);
@@ -185,6 +187,7 @@ private:
     DenseSessionCallbacks callbacks_;
 
     std::unique_ptr<portable_moe::Provider> experts_;
+    portable_moe::TrimStats    last_expert_trim_stats_{};
     bool                       hybrid_moe_           = false;
     llama_model              * model_                = nullptr;
     llama_context            * context_              = nullptr;

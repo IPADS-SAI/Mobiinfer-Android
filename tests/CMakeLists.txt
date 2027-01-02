@@ -605,6 +605,26 @@ endif()
 llama_test(test-moe-portable)
 set_tests_properties(test-moe-portable PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-portable-pressure test-moe-portable-pressure.cpp)
+target_include_directories(test-moe-portable-pressure PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include
+    ${PROJECT_SOURCE_DIR}/ggml/include
+    ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-portable-pressure PRIVATE ggml-base Threads::Threads)
+target_compile_features(test-moe-portable-pressure PRIVATE cxx_std_17)
+if (TARGET ggml-cpu AND NOT GGML_BACKEND_DL)
+    target_sources(test-moe-portable-pressure PRIVATE ${PROJECT_SOURCE_DIR}/src/llama-moe-portable/provider.cpp)
+    target_compile_definitions(test-moe-portable-pressure PRIVATE MOBI_TEST_HAS_PROVIDER=1)
+    target_link_libraries(test-moe-portable-pressure PRIVATE llama ggml-cpu)
+endif()
+if (LLAMA_TEST_MOE_VULKAN)
+    include(${PROJECT_SOURCE_DIR}/src/llama-moe-portable/vulkan/portable-vulkan.cmake)
+    target_moe_vulkan(test-moe-portable-pressure)
+endif()
+llama_test(test-moe-portable-pressure)
+set_tests_properties(test-moe-portable-pressure PROPERTIES TIMEOUT 60)
+
 # `LLAMA_MOE_LIVE_UNION` 的准入决策（纯函数）：不需要模型、后端或线程。
 add_executable(test-moe-live-union test-moe-live-union.cpp)
 target_include_directories(test-moe-live-union PRIVATE ${PROJECT_SOURCE_DIR}/src)
@@ -985,6 +1005,9 @@ llama_test(test-moe-memory-plan)
 # The Android memory planner is header-only and needs no JNI or platform SDK.
 add_executable(test-jni-moe-plan
     ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-moe-plan.cpp)
+target_include_directories(test-jni-moe-plan PRIVATE
+    ${PROJECT_SOURCE_DIR}
+    ${PROJECT_SOURCE_DIR}/common)
 target_compile_features(test-jni-moe-plan PRIVATE cxx_std_17)
 llama_test(test-jni-moe-plan)
 set_tests_properties(test-jni-moe-plan PROPERTIES TIMEOUT 10)
@@ -1677,6 +1700,7 @@ set(MOBI_L0_CTESTS
     test-moe-pool-ledger
     test-moe-pool-plan
     test-moe-portable
+    test-moe-portable-pressure
     test-moe-prefetch-merge
     test-moe-prefetch-merge-fuzz
     test-moe-prefetch-rank-order

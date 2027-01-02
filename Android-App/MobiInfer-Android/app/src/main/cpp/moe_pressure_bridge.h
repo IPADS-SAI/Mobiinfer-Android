@@ -163,6 +163,7 @@ public:
 
     bool is_elastic() const { return elastic_active_.load(std::memory_order_acquire); }
     bool is_kv_paged() const { return kv_paged_active_.load(std::memory_order_acquire); }
+    bool is_co_resident() const { return co_resident_.load(std::memory_order_acquire); }
 
     void notify_async(int64_t requested_at_ms);
     void cancel();

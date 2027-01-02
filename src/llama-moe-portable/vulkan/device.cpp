@@ -60,10 +60,15 @@ struct Buffer {
         else check(vkInvalidateMappedMemoryRanges(device, 1, &range), "invalidate");
     }
 
-    void release(VkDevice device) {
-        if (host) vkUnmapMemory(device, memory);
+    void release(VkDevice device) noexcept {
+        if (host && memory) vkUnmapMemory(device, memory);
         if (handle) vkDestroyBuffer(device, handle, nullptr);
         if (memory) vkFreeMemory(device, memory, nullptr);
+        host = nullptr;
+        handle = VK_NULL_HANDLE;
+        memory = VK_NULL_HANDLE;
+        size = 0;
+        coherent = false;
     }
 };
 
@@ -88,8 +93,37 @@ struct Wave {
     uint64_t stamp = 0;
     std::vector<Slot> slots;
 
-    void release(VkDevice device) {
+    size_t allocated_bytes() const noexcept {
+        return size_t(weights.size) + size_t(input.size) + size_t(intermediate.size) +
+               size_t(quantized.size) + size_t(output.size);
+    }
+
+    void release(VkDevice device, VkDescriptorPool pool = VK_NULL_HANDLE,
+                 VkCommandPool cmd_pool = VK_NULL_HANDLE) noexcept {
+        if (device && cmd_pool) {
+            for (auto & r : recordings) {
+                if (r.cmd) {
+                    vkFreeCommandBuffers(device, cmd_pool, 1, &r.cmd);
+                    r.cmd = VK_NULL_HANDLE;
+                }
+            }
+        }
+        recordings.clear();
+        if (device && pool) {
+            for (auto & s : sets) {
+                if (s) {
+                    vkFreeDescriptorSets(device, pool, 1, &s);
+                    s = VK_NULL_HANDLE;
+                }
+            }
+        } else {
+            sets = {};
+        }
         for (auto * b : {&weights, &input, &intermediate, &quantized, &output}) b->release(device);
+        slots.clear();
+        stride = 0;
+        down_stride = 0;
+        stamp = 0;
     }
 };
 
@@ -151,7 +185,7 @@ struct VulkanDot::State {
     void allocate(Buffer & b, size_t size, bool readback = false) {
         if (!size || size > props.limits.maxStorageBufferRange) throw std::runtime_error("storage range");
         auto create = info<VkBufferCreateInfo>(VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO);
-        create.size = b.size = size;
+        create.size = size;
         create.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         check(vkCreateBuffer(device, &create, nullptr, &b.handle), "buffer");
         VkMemoryRequirements req;
@@ -176,7 +210,10 @@ struct VulkanDot::State {
         if (best < 0) throw std::runtime_error("host-visible storage unavailable");
         check(vkAllocateMemory(device, &allocation, nullptr, &b.memory), "allocate");
         check(vkBindBufferMemory(device, b.handle, b.memory, 0), "bind");
-        check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &b.host), "map");
+        void * mapped = nullptr;
+        check(vkMapMemory(device, b.memory, 0, VK_WHOLE_SIZE, 0, &mapped), "map");
+        b.host = mapped;
+        b.size = size;
     }
 
     void init_wave(Wave & w) {
@@ -256,28 +293,110 @@ struct VulkanDot::State {
         check(vkCreateInstance(&ic, nullptr, &instance), "instance");
         uint32_t n = 0;
         check(vkEnumeratePhysicalDevices(instance, &n, nullptr), "adapter count");
-        if (index >= n) throw std::runtime_error("no such Vulkan adapter");
+        if (n == 0) throw std::runtime_error("no Vulkan adapters");
         std::vector<VkPhysicalDevice> adapters(n);
-        check(vkEnumeratePhysicalDevices(instance, &n, adapters.data()), "adapter list");
-        if (index >= n) throw std::runtime_error("Vulkan adapter removed");
-        const auto gpu = adapters[index];
+        const VkResult enum_res = vkEnumeratePhysicalDevices(instance, &n, adapters.data());
+        if (enum_res != VK_SUCCESS && enum_res != VK_INCOMPLETE) {
+            check(enum_res, "adapter list");
+        }
+        adapters.resize(n);
+        if (adapters.empty()) throw std::runtime_error("Vulkan adapter removed");
+
+        const size_t n_routed = lim.max_routed;
+        const size_t q8 = size_t(lim.max_columns / block_size) * q8_bytes;
+        const size_t weight_bytes = lim.weight_budget / 2;
+        const size_t input_bytes = 2 * n_routed * sizeof(uint32_t) + q8;
+        const size_t inter_bytes = 2 * n_routed * lim.max_rows * sizeof(float);
+        const size_t quant_bytes = n_routed * (sizeof(uint32_t) + q8);
+        const size_t out_bytes = n_routed * lim.max_rows * sizeof(float);
+        auto sat_add = [](uint64_t a, uint64_t b) noexcept {
+            return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+        };
+        const uint64_t max_single_buf = uint64_t(std::max({weight_bytes, input_bytes, inter_bytes, quant_bytes, out_bytes}));
+        const uint64_t total_wave_bytes = sat_add(
+            sat_add(sat_add(uint64_t(weight_bytes), uint64_t(input_bytes)), uint64_t(inter_bytes)),
+            sat_add(uint64_t(quant_bytes), uint64_t(out_bytes)));
+
+        AdapterRequirements req{};
+        req.min_workgroup_invocations = group_size;
+        req.min_workgroup_size_x = group_size;
+        req.min_workgroup_count_y = 2 * lim.max_routed;
+        req.min_shared_memory_size = 1024;
+        req.min_storage_buffers = 3;
+        req.min_push_constants_size = sizeof(Params);
+        req.min_storage_buffer_range = max_single_buf;
+        req.min_host_visible_heap_bytes = total_wave_bytes;
+
+        auto map_kind = [](VkPhysicalDeviceType t) noexcept -> AdapterKind {
+            switch (t) {
+                case VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU: return AdapterKind::integrated_gpu;
+                case VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU:   return AdapterKind::discrete_gpu;
+                case VK_PHYSICAL_DEVICE_TYPE_VIRTUAL_GPU:    return AdapterKind::virtual_gpu;
+                case VK_PHYSICAL_DEVICE_TYPE_CPU:            return AdapterKind::cpu;
+                default:                                     return AdapterKind::other;
+            }
+        };
+
+        std::vector<AdapterCandidate> candidates;
+        candidates.reserve(adapters.size());
+        std::vector<uint32_t> compute_families(adapters.size(), UINT32_MAX);
+        for (size_t i = 0; i < adapters.size(); ++i) {
+            VkPhysicalDeviceProperties p_i{};
+            VkPhysicalDeviceMemoryProperties m_i{};
+            vkGetPhysicalDeviceProperties(adapters[i], &p_i);
+            vkGetPhysicalDeviceMemoryProperties(adapters[i], &m_i);
+
+            uint32_t qn = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(adapters[i], &qn, nullptr);
+            std::vector<VkQueueFamilyProperties> qs(qn);
+            if (qn > 0) vkGetPhysicalDeviceQueueFamilyProperties(adapters[i], &qn, qs.data());
+            uint32_t fam = UINT32_MAX;
+            for (uint32_t f = 0; f < qn; ++f) {
+                if (qs[f].queueCount && (qs[f].queueFlags & VK_QUEUE_COMPUTE_BIT)) {
+                    fam = f;
+                    break;
+                }
+            }
+            compute_families[i] = fam;
+
+            uint64_t max_hv_heap = 0;
+            bool has_hv_dl = false;
+            for (uint32_t mt = 0; mt < m_i.memoryTypeCount; ++mt) {
+                const auto & type = m_i.memoryTypes[mt];
+                const auto flags = type.propertyFlags;
+                if (!(flags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
+                    (flags & VK_MEMORY_PROPERTY_PROTECTED_BIT) ||
+                    type.heapIndex >= m_i.memoryHeapCount) continue;
+                const uint64_t heap_sz = m_i.memoryHeaps[type.heapIndex].size;
+                if (heap_sz > max_hv_heap) max_hv_heap = heap_sz;
+                if ((flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) && heap_sz >= total_wave_bytes) {
+                    has_hv_dl = true;
+                }
+            }
+
+            AdapterCandidate cand{};
+            cand.kind = map_kind(p_i.deviceType);
+            cand.has_compute_queue = (fam != UINT32_MAX);
+            cand.has_host_visible_device_local = has_hv_dl;
+            cand.max_workgroup_invocations = p_i.limits.maxComputeWorkGroupInvocations;
+            cand.max_workgroup_size_x = p_i.limits.maxComputeWorkGroupSize[0];
+            cand.max_workgroup_count_y = p_i.limits.maxComputeWorkGroupCount[1];
+            cand.max_shared_memory_size = p_i.limits.maxComputeSharedMemorySize;
+            cand.max_storage_buffers = p_i.limits.maxPerStageDescriptorStorageBuffers;
+            cand.max_push_constants_size = p_i.limits.maxPushConstantsSize;
+            cand.max_storage_buffer_range = p_i.limits.maxStorageBufferRange;
+            cand.max_host_visible_heap_bytes = max_hv_heap;
+            candidates.push_back(cand);
+        }
+
+        const int chosen = select_best_adapter(candidates, req, index);
+        if (chosen < 0) {
+            throw std::runtime_error("no suitable Vulkan compute adapter");
+        }
+        const auto gpu = adapters[size_t(chosen)];
+        const uint32_t family = compute_families[size_t(chosen)];
         vkGetPhysicalDeviceProperties(gpu, &props);
         vkGetPhysicalDeviceMemoryProperties(gpu, &mem);
-        const auto & l = props.limits;
-        if (props.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU ||
-            l.maxComputeWorkGroupInvocations < group_size || l.maxComputeWorkGroupSize[0] < group_size ||
-            l.maxComputeSharedMemorySize < 1024 || l.maxPerStageDescriptorStorageBuffers < 3 ||
-            l.maxPushConstantsSize < sizeof(Params) || l.maxComputeWorkGroupCount[1] < 2 * lim.max_routed) {
-            throw std::runtime_error("insufficient compute limits");
-        }
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, nullptr);
-        std::vector<VkQueueFamilyProperties> queues(n);
-        vkGetPhysicalDeviceQueueFamilyProperties(gpu, &n, queues.data());
-        uint32_t family = 0;
-        for (; family < n; ++family) {
-            if (queues[family].queueCount && (queues[family].queueFlags & VK_QUEUE_COMPUTE_BIT)) break;
-        }
-        if (family == n) throw std::runtime_error("no Vulkan compute queue");
         const float priority = 1;
         auto qi = info<VkDeviceQueueCreateInfo>(VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO);
         qi.queueFamilyIndex = family;
@@ -301,6 +420,7 @@ struct VulkanDot::State {
         check(vkCreateDescriptorSetLayout(device, &ci, nullptr, &set_layout), "descriptor layout");
         const VkDescriptorPoolSize storage{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 18};
         auto dp = info<VkDescriptorPoolCreateInfo>(VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO);
+        dp.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         dp.maxSets = 6;
         dp.poolSizeCount = 1;
         dp.pPoolSizes = &storage;
@@ -442,6 +562,20 @@ Uploads VulkanDot::stats() const {
     return p->counter;
 }
 
+size_t VulkanDot::allocated_bytes() const noexcept {
+    if (!p) return 0;
+    return p->normal.allocated_bytes() + p->early.allocated_bytes();
+}
+
+size_t VulkanDot::release_overlap() noexcept {
+    if (!p || !p->device || !p->has_early) return 0;
+    const size_t before = p->early.allocated_bytes();
+    if (p->queue) vkQueueWaitIdle(p->queue);
+    p->early.release(p->device, p->pool, p->cmd_pool);
+    p->has_early = false;
+    return before;
+}
+
 bool VulkanDot::prepare_overlap(uint32_t routed) {
     if (routed < 2 || routed > p->limits.max_routed || p->early_disabled) return false;
     if (!p->has_early) {
@@ -449,8 +583,7 @@ bool VulkanDot::prepare_overlap(uint32_t routed) {
             p->init_wave(p->early);
             p->has_early = true;
         } catch (const std::exception &) {
-            p->early.release(p->device);
-            p->early = {};
+            p->early.release(p->device, p->pool, p->cmd_pool);
             p->early_disabled = true;
             return false;
         }

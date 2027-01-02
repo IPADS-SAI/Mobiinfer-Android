@@ -59,6 +59,12 @@ extern "C" {
     GGML_BACKEND_API bool ggml_cpu_moe_register(const struct ggml_tensor * weight, struct ggml_cpu_moe_provider provider);
     GGML_BACKEND_API void ggml_cpu_moe_unregister(const struct ggml_tensor * weight);
 
+    // Wait for any active operator sharing `opaque` to finish, then execute
+    // `fn(user_data)` while holding the provider's exclusive lease so concurrent
+    // operators fall back cleanly to the original mapped weights. Returns true
+    // if an active registration for `opaque` was found and locked.
+    GGML_BACKEND_API bool ggml_cpu_moe_run_exclusive(void * opaque, void (*fn)(void *), void * user_data);
+
     GGML_BACKEND_API struct ggml_tensor * ggml_new_i32(struct ggml_context * ctx, int32_t value);
     GGML_BACKEND_API struct ggml_tensor * ggml_new_f32(struct ggml_context * ctx, float value);
 

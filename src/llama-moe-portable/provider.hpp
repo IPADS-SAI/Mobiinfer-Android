@@ -12,6 +12,23 @@ namespace portable_moe {
 
 enum class VulkanMode { disabled, fused, overlap };
 
+enum class TrimLevel {
+    moderate, // release idle scratch/hints + Vulkan overlap wave and keep <= 50% cache bytes
+    low,      // release idle scratch/hints + Vulkan staging and keep <= 25% cache bytes
+    critical, // full reclaim: release all evictable cache slots, scratch, hints, and Vulkan staging
+};
+
+struct TrimStats {
+    size_t bytes_before     = 0; // total allocated CPU + Vulkan bytes before trim
+    size_t bytes_after      = 0; // total allocated CPU + Vulkan bytes after trim
+    size_t reclaimed_bytes  = 0; // bytes_before - bytes_after
+    size_t cpu_reclaimed    = 0; // CPU cache slots + scratch + hint bytes freed
+    size_t vulkan_reclaimed = 0; // Vulkan staging / wave bytes freed
+    size_t slots_evicted    = 0; // resident cache slots evicted
+    size_t scratch_released = 0; // transient scratch/hint buffers released
+    size_t slots_remaining  = 0; // resident cache slots remaining allocated
+};
+
 struct ProviderOptions {
     size_t cache_mib = 512;   // all resident, transient and speculative expert buffers
     size_t readers = 4;       // zero: synchronous demand only
@@ -46,6 +63,13 @@ public:
 
     size_t bind(const llama_model * model);
     Counters counters() const;
+
+    // Pressure-reclamation APIs: thread-safe, idempotent, and noexcept.
+    size_t    allocated_bytes() const noexcept;
+    TrimStats trim_to_bytes(size_t target_bytes) noexcept;
+    TrimStats trim_ratio(double keep_ratio) noexcept;
+    TrimStats trim(TrimLevel level = TrimLevel::low) noexcept;
+    TrimStats reclaim() noexcept;
 
 private:
     struct Data;
