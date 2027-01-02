@@ -126,4 +126,13 @@ class HomeUiStateHolderTest {
         holder.updateInput { st -> st.copy(holdToTalkHud = HomeHoldToTalkHudUiState()) }
         assertFalse(holder.inputBar.holdToTalkHud.visible)
     }
+
+    @Test
+    fun replaceSelectionHandlesReversedSelection() {
+        val holder = HomeUiStateHolder(versionLabel = "v-test")
+        holder.updateInputValue(TextFieldValue("hello world", TextRange(11, 6)))
+        holder.inputController.replaceSelection("compose")
+        assertEquals("hello compose", holder.inputText())
+        assertEquals(TextRange(13), holder.inputBar.input.value.selection)
+    }
 }

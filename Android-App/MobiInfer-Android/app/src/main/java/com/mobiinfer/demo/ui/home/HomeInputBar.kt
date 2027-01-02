@@ -355,8 +355,8 @@ class HomeInputBarController(
      */
     fun replaceSelection(text: String) {
         val current = readValue()
-        val start = current.selection.start.coerceIn(0, current.text.length)
-        val end = current.selection.end.coerceIn(start, current.text.length)
+        val start = current.selection.min.coerceIn(0, current.text.length)
+        val end = current.selection.max.coerceIn(start, current.text.length)
         val updated = current.text.substring(0, start) + text + current.text.substring(end)
         writeValue(
             TextFieldValue(

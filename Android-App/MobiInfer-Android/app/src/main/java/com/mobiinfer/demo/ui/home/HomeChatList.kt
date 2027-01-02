@@ -1837,7 +1837,7 @@ private fun AiMessageItem(
                     iconSpacing = 4.dp,
                     fontSize = 12.sp,
                     lineHeight = 14.sp,
-                    minHeight = 36.dp,
+                    minHeight = 48.dp,
                     contentPadding = PaddingValues(
                         start = 8.dp,
                         top = 4.dp,
@@ -1858,7 +1858,7 @@ private fun AiMessageItem(
                         text = stringResource(R.string.omni_meeting_minutes_organize),
                         fontSize = 12.sp,
                         lineHeight = 15.sp,
-                        minHeight = 40.dp,
+                        minHeight = 48.dp,
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                         colors = colors,
                         onClick = { callbacks.onCallRecapAction(recap, true) },
@@ -1878,7 +1878,7 @@ private fun AiMessageItem(
                         iconSpacing = 4.dp,
                         fontSize = 12.sp,
                         lineHeight = 14.sp,
-                        minHeight = 36.dp,
+                        minHeight = 48.dp,
                         contentPadding = PaddingValues(
                             start = 8.dp,
                             top = 4.dp,

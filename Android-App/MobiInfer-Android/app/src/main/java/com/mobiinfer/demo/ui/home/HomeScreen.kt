@@ -102,12 +102,32 @@ internal fun HomeScreen(
             isHostAlive = isHostAlive,
         )
         val drawerVisible = homeUi.drawerVisible
+        val latestDrawerVisible = rememberUpdatedState(drawerVisible)
         val drawerState = rememberDrawerState(
             initialValue = if (drawerVisible) DrawerValue.Open else DrawerValue.Closed,
+            confirmStateChange = { target -> target == DrawerValue.Closed || latestDrawerVisible.value },
         )
         LaunchedEffect(drawerVisible, renderDrawerOverlay) {
             if (!renderDrawerOverlay) return@LaunchedEffect
-            if (drawerVisible) drawerState.open() else drawerState.close()
+            if (drawerVisible) {
+                drawerState.open()
+            } else {
+                drawerState.close()
+                // Material 3's ModalNavigationDrawer calls updateAnchors(newAnchors)
+                // with newTarget = null when drawer pixel width grows across resizes
+                // (e.g. split-screen / foldable fold), snapping a Closed drawer to
+                // Open if the previous negative offset is closer to 0f than to the
+                // wider negative anchor. Keep a closed drawer snapped shut whenever
+                // host state says drawerVisible == false.
+                snapshotFlow {
+                    drawerState.currentValue != DrawerValue.Closed ||
+                        drawerState.targetValue != DrawerValue.Closed
+                }.collect { driftedOpen ->
+                    if (driftedOpen) {
+                        drawerState.snapTo(DrawerValue.Closed)
+                    }
+                }
+            }
         }
         val dismissDrawer = rememberUpdatedState(callbacks.onDrawerDismissRequest)
         LaunchedEffect(drawerVisible, renderDrawerOverlay) {
