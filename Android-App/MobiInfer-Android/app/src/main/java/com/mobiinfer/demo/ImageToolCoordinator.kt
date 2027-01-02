@@ -385,10 +385,7 @@ internal class ImageToolCoordinator(
         val outFile = ImageOutput.newOutputFile(ctx)
         launchImageJob(isStandaloneDraw = true) draw@{
             val startNs = SystemClock.elapsedRealtime()
-            // Declared outside the try so the finally stops it on every exit
-            // path: generate() returning null (the ordinary native failure) and
-            // cancellation both used to skip the stop.
-            var drawUi: ImageProgressUi? = null
+            val drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also { it.onStart() }
             ImageLocalApiController.beginInteractiveEngineSession()
             try {
                 val outcome = imageStackCoordinator.withPreparedImageEngine(
@@ -397,6 +394,7 @@ internal class ImageToolCoordinator(
                     height = request.height,
                     statusMessageId = resultId,
                     loadToken = work.token,
+                    progressListener = drawUi,
                     isReseed = requestOverride != null,
                     allowDownload = false, // Missing models go through the inline download prompt.
                     isCurrent = {
@@ -407,14 +405,6 @@ internal class ImageToolCoordinator(
                 ) { imageEngine ->
                     if (!canUpdateUi(work)) return@withPreparedImageEngine null
 
-                    // Held so the finally can stop exactly this instance. Reading
-                    // engine.progressListener there instead would stop whatever
-                    // happens to be installed at that moment, which is only the same
-                    // object because imageJob keeps the two draw paths exclusive.
-                    drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also {
-                        it.expectSteps(request.steps)
-                        it.onStart()
-                    }
                     imageEngine.setProgressListener(work.token, drawUi)
                     CriticalLog.log("image", "generate start: native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
                     val usedSeed = withContext(NonCancellable) {
@@ -430,6 +420,7 @@ internal class ImageToolCoordinator(
                         )
                     }
                     CriticalLog.log("image", "generate end: seed=$usedSeed, native heap ${ImageStackLifecycleCoordinator.nativeHeapMb()} MB")
+                    if (usedSeed != null) drawUi.saveTiming(imageEngine)
                     imageEngine to usedSeed
                 }
                 val (imageEngine, usedSeed) = when (outcome) {
@@ -453,13 +444,6 @@ internal class ImageToolCoordinator(
                     return@draw
                 }
 
-                // Only the measurement is success-gated; stopping the ticker
-                // happens in the finally below, because generate() returning
-                // null is the ordinary native-failure path and it used to leave
-                // a ticker appending to the error card.
-                drawUi?.saveTiming(request.steps)
-                // Stopped before finishImageResult(): that shows the picture and
-                // saves the conversation, and none of that is drawing time.
                 val drawMs = SystemClock.elapsedRealtime() - startNs
                 finishImageResult(
                     work, resultId, outFile.absolutePath, request, usedSeed, drawMs,
@@ -484,7 +468,7 @@ internal class ImageToolCoordinator(
                 }
             } finally {
                 ImageLocalApiController.endInteractiveEngineSession()
-                drawUi?.stop()
+                drawUi.stop()
                 imageStackCoordinator.imageEngine?.setProgressListener(work.token, null)
             }
         }
@@ -499,27 +483,24 @@ internal class ImageToolCoordinator(
      * and replaced in place through the adapter, because re-submitting the
      * whole list would restart the RecyclerView's animations every step.
      */
-    fun createImageProgressUi(
+    private fun createImageProgressUi(
         resultId: Long,
-        request: ImageRequest? = null,
+        request: ImageRequest,
         isCurrent: () -> Boolean,
     ): ImageProgressUi = ImageProgressUi(
         resultId = resultId,
-        spec = request?.let {
-            ImageDrawSpec(
-                modelId = it.model.id,
-                width = it.width,
-                height = it.height,
-                steps = it.steps,
-                cfg = it.cfg,
-                promptChars = it.prompt.length,
-            )
-        },
+        spec = ImageDrawSpec(
+            modelId = request.model.id,
+            width = request.width,
+            height = request.height,
+            steps = request.steps,
+            cfg = request.cfg,
+            promptChars = request.prompt.length,
+        ),
         context = activity.applicationContext,
         scope = activity.lifecycleScope,
         isHostActive = { isCurrent() && !activity.isChangingConfigurations },
         runOnUi = { block -> activity.runOnUiThread(block) },
-        imageEngineProvider = { imageStackCoordinator.imageEngine },
         isMessageGenerating = { id ->
             (messages.firstOrNull { it.id == id } as? ChatMessage.ImageResult)?.isGenerating == true
         },
@@ -539,7 +520,7 @@ internal class ImageToolCoordinator(
             val index = messages.indexOfFirst { it.id == id }
             if (index >= 0) {
                 val current = messages[index] as? ChatMessage.ImageResult
-                if (current != null && current.isGenerating && current.stage != label) {
+                if (current != null && current.isGenerating && (current.stage != label || current.progress != fraction)) {
                     val updated = current.copy(progress = fraction, stage = label)
                     messages[index] = updated
                     chatAdapter.updateImageItem(updated, messages.toList())
@@ -830,14 +811,8 @@ internal class ImageToolCoordinator(
         val startNs = SystemClock.elapsedRealtime()
         imageStackCoordinator.markDrawStarted()
         val outFile = ImageOutput.newOutputFile(ctx)
-        // Started before prepareImageEngine(), like the image-mode path: preparing
-        // the engine unloads the chat model and loads the image stack, which takes
-        // tens of seconds. Building the UI afterwards left the bubble frozen on
-        // its placeholder for that whole wait, and then started the clock from
-        // zero anyway - so the bar shot up and sat at its cap until the picture
-        // arrived. Owning it here makes the wait part of the draw it belongs to.
+        // Use the same progress state through preparation and generation.
         val drawUi = createImageProgressUi(resultId, request) { canUpdateUi(work) }.also {
-            it.expectSteps(request.steps)
             it.setPreparationLabel(activity.getString(R.string.image_stage_loading))
             it.onStart()
         }
@@ -861,6 +836,7 @@ internal class ImageToolCoordinator(
                         height = request.height,
                         statusMessageId = aiMsgId,
                         loadToken = work.token,
+                        progressListener = drawUi,
                         allowDownload = downloadDecision.allowDownload,
                         isCurrent = { job.isActive && canUpdateUi(work) },
                         onPreparationStatus = { status ->
@@ -875,7 +851,6 @@ internal class ImageToolCoordinator(
                         CriticalLog.log("image", "prepare returned a loaded engine (isLoaded=${preparedEngine.isLoaded})")
 
                         drawUi.setPreparationLabel(null)
-                        drawUi.onEncoding()
                         onUpdateAiStatus(aiMsgId, activity.getString(R.string.tool_generating_image, prompt))
                         // Registered inside the same try that detaches it below: if anything
                         // between here and generate() threw, the engine would keep a listener
@@ -901,6 +876,7 @@ internal class ImageToolCoordinator(
                             preparedEngine.setProgressListener(work.token, null)
                             drawUi.stop()
                         }
+                        if (seed != null) drawUi.saveTiming(preparedEngine)
                         preparedEngine to seed
                     }
                 }

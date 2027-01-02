@@ -432,7 +432,6 @@ class MainActivity : AppCompatActivity() {
         ImageStackLifecycleCoordinator(
             activity = this,
             isImageJobActive = ::isImageJobActive,
-            createLoadProgressUi = { id, isCurrent -> imageToolCoordinator.createImageProgressUi(id, isCurrent = isCurrent) },
             updateAiStatus = ::updateAiStatus,
             showInsufficientStorageDialog = { modelName, decision ->
                 ChatDialogs.showInsufficientStorageDialog(this, modelName, decision)
