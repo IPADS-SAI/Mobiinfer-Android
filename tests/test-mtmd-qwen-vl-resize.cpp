@@ -54,10 +54,6 @@ static llama_model_ptr make_model(const char * vocab_path) {
     return model;
 }
 
-// transformers Qwen2-VL smart_resize, without the min/max branches (not reached here).
-static int reference_side(int side, int factor) {
-    return std::max(factor, static_cast<int>(std::nearbyint(static_cast<double>(side) / factor)) * factor);
-}
 
 int main(int argc, char ** argv) {
     llama_backend_init();
@@ -74,11 +70,15 @@ int main(int argc, char ** argv) {
         std::filesystem::remove(mmproj);
         REQUIRE(vision, "projector init failed");
 
-        constexpr int factor = 8; // patch 4 x spatial merge 2
-        // {width, height}: exact ties (x.5 factors) rounding down or up to even, and non-ties.
-        const int sizes[][2] = {{60, 36}, {36, 60}, {20, 44}, {52, 52}, {64, 40}, {57, 41}};
-        for (const auto & wh : sizes) {
-            const int w = wh[0], h = wh[1];
+        // Factor 8 (patch 4 x spatial merge 2). Expected token grids are transformers'
+        // smart_resize with Python round(): 36 / 8 = 4.5 -> 4, 20 / 8 = 2.5 -> 2,
+        // 44 / 8 = 5.5 -> 6, 52 / 8 = 6.5 -> 6, plus non-tie controls.
+        struct Case { int w, h, nx, ny; };
+        const Case cases[] = {
+            {60, 36, 8, 4}, {36, 60, 4, 8}, {20, 44, 2, 6}, {52, 52, 6, 6}, {64, 40, 8, 5}, {57, 41, 7, 5},
+        };
+        for (const auto & c : cases) {
+            const int w = c.w, h = c.h;
             std::vector<unsigned char> rgb(static_cast<size_t>(w) * h * 3, 128);
             mtmd::bitmap bmp(w, h, rgb.data());
             mtmd::input_chunks chunks(mtmd_input_chunks_init());
@@ -96,11 +96,8 @@ int main(int argc, char ** argv) {
             REQUIRE(image, "no image chunk");
             const int nx = static_cast<int>(mtmd_image_tokens_get_nx(image));
             const int ny = static_cast<int>(mtmd_image_tokens_get_ny(image));
-            const int want_nx = reference_side(w, factor) / factor;
-            const int want_ny = reference_side(h, factor) / factor;
-            const bool ok = nx == want_nx && ny == want_ny;
-            std::printf("%s %dx%d -> tokens %dx%d (reference %dx%d, resized %dx%d)\n", ok ? "PASS" : "FAIL",
-                        w, h, nx, ny, want_nx, want_ny, reference_side(w, factor), reference_side(h, factor));
+            const bool ok = nx == c.nx && ny == c.ny;
+            std::printf("%s %dx%d -> tokens %dx%d (reference %dx%d)\n", ok ? "PASS" : "FAIL", w, h, nx, ny, c.nx, c.ny);
             failed += !ok;
         }
     } catch (const std::exception & e) {

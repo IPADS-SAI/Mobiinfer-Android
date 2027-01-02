@@ -169,14 +169,25 @@ struct img_tool {
     // calculate the size of the **resized** image, while preserving the aspect ratio
     // the calculated size will have min_pixels <= W*H <= max_pixels
     // this is referred as "smart_resize" in transformers code
-    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size, const int min_pixels, const int max_pixels) {
+    // half_to_even: the reference rounds with Python round() (Qwen-VL smart_resize), which
+    // sends exact halves to the even neighbour (720 / 32 = 22.5 -> 22), not up.
+    static clip_image_size calc_size_preserved_ratio(const clip_image_size & inp_size, const int align_size, const int min_pixels, const int max_pixels,
+                                                     const bool half_to_even = false) {
         GGML_ASSERT(align_size > 0);
         const int width  = inp_size.width;
         const int height = inp_size.height;
 
-        // The reference uses Python round(), which sends halves to the even neighbour
-        // (720 / 32 = 22.5 -> 22); std::nearbyint does the same in the default rounding mode.
-        auto round_by_factor = [f = align_size](double x) { return static_cast<int>(std::nearbyint(x / f)) * f; };
+        auto round_by_factor = [f = align_size, half_to_even](int x) {
+            if (!half_to_even) {
+                return static_cast<int>(std::round(static_cast<float>(x) / static_cast<float>(f))) * f;
+            }
+            int q = x / f;
+            const int r = x % f;
+            if (2 * r > f || (2 * r == f && (q & 1))) {
+                ++q;
+            }
+            return q * f;
+        };
         auto ceil_by_factor  = [f = align_size](float x) { return static_cast<int>(std::ceil(x / static_cast<float>(f))) * f; };
         auto floor_by_factor = [f = align_size](float x) { return static_cast<int>(std::floor(x / static_cast<float>(f))) * f; };
 
@@ -898,7 +909,8 @@ bool mtmd_image_preprocessor_dyn_size::preprocess(const clip_image_u8 & img, cli
         original_size,
         hparams.patch_size * cur_merge,
         hparams.image_min_pixels,
-        hparams.image_max_pixels);
+        hparams.image_max_pixels,
+        round_half_to_even);
     img_tool::resize(img, resized_image, target_size,
                         hparams.image_resize_algo,
                         hparams.image_resize_pad,
