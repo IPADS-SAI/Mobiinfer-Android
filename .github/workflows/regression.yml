@@ -88,6 +88,13 @@ jobs:
         run: |
           python3 -c 'import numpy, yaml'
           bash scripts/run-regression-suite.sh --tier L0 --configure-host --jobs 4 --skip-android --skip-python
+      - name: Verify Android GGUF tensor block layouts against host libggml-base
+        env:
+          CMAKE_C_COMPILER_LAUNCHER: ccache
+          CMAKE_CXX_COMPILER_LAUNCHER: ccache
+        run: |
+          cmake --build build-regression-host --parallel 4 --target ggml-base
+          python3 -B scripts/ci/check-android-gguf-layouts.py build-regression-host/bin/libggml-base.so
       - name: Show ccache statistics
         if: always()
         run: command -v ccache >/dev/null && ccache -s || true
@@ -258,3 +265,7 @@ jobs:
         run: command -v ccache >/dev/null && ccache -s || true
       - name: Validate APK packaging and 16 KB ELF page alignment
         run: python3 -B ../../scripts/ci/check-apk-packaging.py app/build/outputs/apk/debug/app-debug.apk
+      - name: Validate PRoot and arm64-v8a 16 KB ELF alignment
+        run: python3 -B ../../scripts/ci/check-android-hygiene-guards.py --apk app/build/outputs/apk/debug/app-debug.apk
+      - name: Validate libmobiinfer and mobi_cpu_probe ELF export tables
+        run: python3 -B ../../scripts/ci/check-mobiinfer-exports.py --apk app/build/outputs/apk/debug/app-debug.apk

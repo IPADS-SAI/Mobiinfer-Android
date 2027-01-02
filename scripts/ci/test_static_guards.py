@@ -1425,6 +1425,60 @@ class DiffRatchetTests(unittest.TestCase):
                 [],
             )
 
+    def test_tools_omni_diff_ratchets(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for rel in (
+                "tools/omni/duplex-cpu-budget.cpp",
+                "tools/omni/token2wav/t2w-stream-config.h",
+            ):
+                self.assertEqual(
+                    [h.rule for h in self._run_diff(root, rel, 'setenv("OMNI_X", "1", 1);\n', 1, ['setenv("OMNI_X", "1", 1);'])],
+                    ["diff_no_bare_setenv"],
+                    rel,
+                )
+                self.assertEqual(
+                    [h.rule for h in self._run_diff(root, rel, 'GGML_ABORT("omni boom");\n', 1, ['GGML_ABORT("omni boom");'])],
+                    ["diff_no_new_abort"],
+                    rel,
+                )
+                self.assertEqual(
+                    [h.rule for h in self._run_diff(root, rel, "int v = std::atoi(s);\n", 1, ["int v = std::atoi(s);"])],
+                    ["diff_no_new_atoi"],
+                    rel,
+                )
+                self.assertEqual(
+                    [h.rule for h in self._run_diff(root, rel, 'const char * v = std::getenv("OMNI_X");\n', 1, ['const char * v = std::getenv("OMNI_X");'])],
+                    ["diff_no_raw_getenv"],
+                    rel,
+                )
+
+            # Justified ci-allow-env comments remain allowed for setenv/getenv
+            self.assertEqual(
+                self._run_diff(
+                    root,
+                    "tools/omni/duplex-cpu-budget.cpp",
+                    'const char * v = std::getenv("OMNI_X"); // ci-allow-env: config entry\n',
+                    1,
+                    ['const char * v = std::getenv("OMNI_X"); // ci-allow-env: config entry'],
+                ),
+                [],
+            )
+
+            # tools/omni/test/* and Python converters under tools/omni/convert/* are exempt
+            for exempt_rel, code_line in (
+                ("tools/omni/test/test-omni-o55.cpp", 'GGML_ABORT("test assert");\n'),
+                ("tools/omni/test/test-omni-o55.cpp", "int v = std::atoi(s);\n"),
+                ("tools/omni/test/test-omni-o55.cpp", 'setenv("OMNI_TEST", "1", 1);\n'),
+                ("tools/omni/test/test-omni-o55.cpp", 'const char * v = std::getenv("OMNI_TEST");\n'),
+                ("tools/omni/convert/convert_token2wav.py", 'v = os.getenv("OMNI_X")\n'),
+            ):
+                self.assertEqual(
+                    self._run_diff(root, exempt_rel, code_line, 1, [code_line.rstrip("\n")]),
+                    [],
+                    f"{exempt_rel}: {code_line}",
+                )
+
     def test_expanded_abort_atoi_getenv_and_sdcpp_patch_ratchets(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
