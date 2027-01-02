@@ -933,6 +933,8 @@ int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
                             std::vector<std::pair<float, int>> & candidates);
 void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token audio_bos,
                                       const std::vector<llama_token> * history, bool simplex);
+// Resolve whether TTS sampling should fall back to argmax and, when sampling, scale logits by 1 / tts_temp.
+bool omni_tts_prepare_temperature(float * logits, int count, float llm_temp, float tts_temp);
 
 // Under the target lock, trim the rejected suffix before publishing the accepted cursor.
 bool omni_commit_verified_prefix(

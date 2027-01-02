@@ -7062,6 +7062,57 @@ static int test_duplex_barge_in_cascade_three_points() {
     return 0;
 }
 
+static int test_tts_temperature_prepare_and_sampling() {
+    const std::vector<float> base_logits = {1.0f, 1.5f, 0.2f, -0.4f, 0.9f, 0.1f};
+
+    // 1. tts_temperature <= 0 or non-finite forces argmax without mutating logits, even when llm_temp > 0.
+    for (float bad_temp : {0.0f, -0.5f, std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity()}) {
+        std::vector<float> logits = base_logits;
+        CHECK(omni_tts_prepare_temperature(logits.data(), (int) logits.size(), 0.8f, bad_temp));
+        CHECK(logits == base_logits);
+    }
+
+    // 2. llm_temp <= 0 preserves deterministic --temp 0 CLI regression mode.
+    {
+        std::vector<float> logits = base_logits;
+        CHECK(omni_tts_prepare_temperature(logits.data(), (int) logits.size(), 0.0f, 0.8f));
+        CHECK(logits == base_logits);
+    }
+
+    // 3. Positive tts_temperature scales logits by 1 / tts_temp (not hardcoded 0.8f).
+    for (float temp : {0.25f, 0.8f, 2.5f}) {
+        std::vector<float> logits = base_logits;
+        CHECK(!omni_tts_prepare_temperature(logits.data(), (int) logits.size(), 0.8f, temp));
+        for (size_t i = 0; i < base_logits.size(); ++i) {
+            CHECK(logits[i] == base_logits[i] / temp);
+        }
+    }
+
+    // 4. End-to-end sampling distribution responds to tts_temperature (sharp vs flat).
+    {
+        std::mt19937 rng_low(12345), rng_high(12345);
+        std::vector<std::pair<float, int>> scratch;
+        int argmax_hits_low = 0;
+        int argmax_hits_high = 0;
+        for (int trial = 0; trial < 200; ++trial) {
+            std::vector<float> l_low = base_logits;
+            CHECK(!omni_tts_prepare_temperature(l_low.data(), (int) l_low.size(), 0.8f, 0.05f));
+            if (omni_tts_sample_nucleus(l_low.data(), (int) l_low.size(), rng_low, scratch) == 1) {
+                argmax_hits_low++;
+            }
+            std::vector<float> l_high = base_logits;
+            CHECK(!omni_tts_prepare_temperature(l_high.data(), (int) l_high.size(), 0.8f, 2.5f));
+            if (omni_tts_sample_nucleus(l_high.data(), (int) l_high.size(), rng_high, scratch) == 1) {
+                argmax_hits_high++;
+            }
+        }
+        CHECK(argmax_hits_low == 200);
+        CHECK(argmax_hits_high < 120);
+    }
+
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     if (argc == 4 && std::strcmp(argv[1], "--audition-stream") == 0) {
         ggml_backend_load_all();
@@ -7154,6 +7205,7 @@ int main(int argc, char ** argv) {
     if (test_tts_condition_graph_o55_dims() != 0) return 1;
     if (test_tts_embedding_gguf() != 0) return 1;
     if (test_duplex_event_text_and_logit_masks() != 0) return 1;
+    if (test_tts_temperature_prepare_and_sampling() != 0) return 1;
     std::printf("test-omni-o55: ALL PASSED\n");
     return 0;
 }

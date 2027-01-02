@@ -4048,6 +4048,16 @@ void omni_tts_apply_repetition_penalty(float * logits, int count, llama_token au
     }
 }
 
+bool omni_tts_prepare_temperature(float * logits, int count, float llm_temp, float tts_temp) {
+    if (llm_temp <= 0.0f || tts_temp <= 0.0f || !std::isfinite(tts_temp)) {
+        return true;
+    }
+    for (int i = 0; i < count; ++i) {
+        logits[i] /= tts_temp;
+    }
+    return false;
+}
+
 int omni_tts_sample_nucleus(const float * logits, int count, std::mt19937 & rng,
                             std::vector<std::pair<float, int>> & candidates) {
     constexpr float top_p = 0.85f;
@@ -4202,7 +4212,8 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
     
     compute_tts_head_code_logits(hidden_state, head_code_w, num_audio_tokens, hidden_size, audio_logits.data());
     
-    bool use_argmax = (params->sampling.temp <= 0.0f);
+    const bool use_argmax = omni_tts_prepare_temperature(
+        audio_logits.data(), num_audio_tokens, params->sampling.temp, ctx_omni->tts_temperature);
     
     int selected_relative_idx;
     if (use_argmax) {
@@ -4215,9 +4226,6 @@ static llama_token sample_tts_token_simplex(struct common_sampler * smpl, struct
             }
         }
     } else {
-        for (float & logit : audio_logits) {
-            logit /= 0.8f;
-        }
         if (!is_audio_bos) {
             omni_tts_apply_repetition_penalty(audio_logits.data(), num_audio_tokens,
                                              audio_bos_token_id, all_generated_tokens, true);
@@ -4381,8 +4389,9 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
         }
     }
     
-    // Get temperature from params if specified (for argmax mode)
-    bool use_argmax = (params->sampling.temp <= 0.0f);
+    // Honor ctx_omni->tts_temperature while preserving CLI --temp 0 deterministic mode.
+    const bool use_argmax = omni_tts_prepare_temperature(
+        audio_logits.data(), num_audio_tokens, params->sampling.temp, ctx_omni->tts_temperature);
     
     int selected_relative_idx;
     if (use_argmax) {
@@ -4396,9 +4405,6 @@ static llama_token sample_tts_token(struct common_sampler * smpl, struct omni_co
             }
         }
     } else {
-        for (float & logit : audio_logits) {
-            logit /= 0.8f;
-        }
         if (!skip_processors) {
             const auto * history = ctx_omni->duplex_mode && chunk_generated_tokens
                 ? chunk_generated_tokens : all_generated_tokens;
