@@ -351,6 +351,9 @@ object DocumentTextExtractor {
         return fileName.substring(dot + 1).lowercase(Locale.ROOT)
     }
 
+    private fun startsWithPdfHeader(bytes: ByteArray): Boolean =
+        bytes.size >= 5 && String(bytes, 0, 5, Charsets.ISO_8859_1) == "%PDF-"
+
     private fun isPdfMagic(bytes: ByteArray): Boolean {
         val limit = minOf(bytes.size, 1024) - 5
         for (i in 0..limit) {
@@ -381,7 +384,10 @@ object DocumentTextExtractor {
             bytes[3] == 0xE0.toByte()
 
     private fun detectFormat(ext: String, mime: String, bytes: ByteArray): DocumentFormat? {
-        if (ext == "pdf" || mime == "application/pdf" || isPdfMagic(bytes)) {
+        // A file that starts with the PDF header is a PDF whatever its name. A later
+        // header is only sniffed once no text format is declared: text and code files
+        // may mention "%PDF-".
+        if (ext == "pdf" || mime == "application/pdf" || startsWithPdfHeader(bytes)) {
             return DocumentFormat.PDF
         }
         if (ext == "docx" ||
@@ -399,6 +405,8 @@ object DocumentTextExtractor {
             return DocumentFormat.CODE
         }
         if (ext in PLAIN_TEXT_EXTENSIONS || mime.startsWith("text/")) return DocumentFormat.TEXT
+
+        if (isPdfMagic(bytes)) return DocumentFormat.PDF
 
         // Unknown extension / octet-stream: sniff DOCX zip vs plain text
         if (isZipMagic(bytes) && zipContainsWordDocument(bytes)) {
