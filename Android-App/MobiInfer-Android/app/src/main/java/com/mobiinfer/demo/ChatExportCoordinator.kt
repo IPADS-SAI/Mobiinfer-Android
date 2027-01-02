@@ -65,31 +65,12 @@ internal class ChatExportCoordinator(
         modelName: String,
         conversationTitle: String? = null,
     ) {
-        val turns = ConversationMarkdownExporter.fromChatMessages(messages)
-        if (turns.isEmpty()) {
-            Toast.makeText(activity, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
-            return
-        }
-        val exportedAt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date())
-        val labels = ConversationMarkdownExporter.ExportLabels(
-            defaultTitle = activity.getString(R.string.export_chat_default_title),
-            modelLabel = activity.getString(R.string.export_chat_label_model),
-            exportedAtLabel = activity.getString(R.string.export_chat_label_exported_at),
-            userLabel = activity.getString(R.string.export_chat_label_user),
-            assistantLabel = activity.getString(R.string.export_chat_label_assistant),
-            thinkingSummaryLabel = activity.getString(R.string.export_chat_label_thinking),
-            documentAttachmentLabel = activity.getString(R.string.export_chat_label_document),
-            imageAttachmentLabel = activity.getString(R.string.export_chat_label_image),
-            videoAttachmentLabel = activity.getString(R.string.export_chat_label_video),
-            generatedImageLabel = activity.getString(R.string.export_chat_label_generated_image),
-            truncatedNotice = activity.getString(R.string.export_chat_truncated_notice),
-        )
-        val result = ConversationMarkdownExporter.export(
-            turns = turns,
+        val exportedAt = formatExportedAt()
+        val result = buildConversationExport(
+            messages = messages,
             modelName = modelName,
-            exportedAt = exportedAt,
             conversationTitle = conversationTitle,
-            labels = labels,
+            exportedAt = exportedAt,
         )
         if (result == null) {
             Toast.makeText(activity, R.string.export_chat_empty_toast, Toast.LENGTH_SHORT).show()
@@ -117,6 +98,77 @@ internal class ChatExportCoordinator(
             copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
         } catch (_: RuntimeException) {
             copyMarkdownToClipboard(result.title, result.markdown, R.string.export_chat_copied_fallback_toast)
+        }
+    }
+
+    internal fun buildConversationExport(
+        messages: List<ChatMessage>,
+        modelName: String,
+        conversationTitle: String?,
+        exportedAt: String,
+    ): ConversationMarkdownExporter.ExportResult? {
+        val turns = ConversationMarkdownExporter.fromChatMessages(messages)
+        if (turns.isEmpty()) return null
+        return ConversationMarkdownExporter.export(
+            turns = turns,
+            modelName = modelName,
+            exportedAt = exportedAt,
+            conversationTitle = conversationTitle,
+            labels = exportLabels(),
+        )
+    }
+
+    internal fun exportLabels(): ConversationMarkdownExporter.ExportLabels =
+        ConversationMarkdownExporter.ExportLabels(
+            defaultTitle = activity.getString(R.string.export_chat_default_title),
+            modelLabel = activity.getString(R.string.export_chat_label_model),
+            exportedAtLabel = activity.getString(R.string.export_chat_label_exported_at),
+            userLabel = activity.getString(R.string.export_chat_label_user),
+            assistantLabel = activity.getString(R.string.export_chat_label_assistant),
+            thinkingSummaryLabel = activity.getString(R.string.export_chat_label_thinking),
+            documentAttachmentLabel = activity.getString(R.string.export_chat_label_document),
+            imageAttachmentLabel = activity.getString(R.string.export_chat_label_image),
+            videoAttachmentLabel = activity.getString(R.string.export_chat_label_video),
+            generatedImageLabel = activity.getString(R.string.export_chat_label_generated_image),
+            truncatedNotice = activity.getString(R.string.export_chat_truncated_notice),
+        )
+
+    /** Shares a staged batch export archive through the system share sheet. */
+    fun shareBatchZip(zipFile: File) {
+        if (activity.isDestroyed || activity.isFinishing) return
+        val uri = try {
+            FileProvider.getUriForFile(
+                activity.applicationContext,
+                "${activity.packageName}.fileprovider",
+                zipFile,
+            )
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to resolve batch export URI", e)
+            null
+        }
+        if (uri == null) {
+            Toast.makeText(activity, R.string.export_conversations_failed_toast, Toast.LENGTH_SHORT).show()
+            return
+        }
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "application/zip"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            clipData = ClipData.newRawUri(zipFile.name, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        try {
+            activity.startActivity(
+                Intent.createChooser(
+                    shareIntent,
+                    activity.getString(R.string.export_conversations_chooser_title),
+                )
+            )
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No activity available to share batch export", e)
+            Toast.makeText(activity, R.string.export_conversations_failed_toast, Toast.LENGTH_SHORT).show()
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed to launch batch export share sheet", e)
+            Toast.makeText(activity, R.string.export_conversations_failed_toast, Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -212,6 +264,10 @@ internal class ChatExportCoordinator(
         private const val TAG = "ChatExportCoordinator"
         private const val EXPORT_DIR_NAME = "chat_exports"
         private const val EXPORT_FILE_PREFIX = "mobiinfer-chat-"
+        private const val BATCH_ZIP_FILE_PREFIX = "mobiinfer-chat-batch-"
+
+        internal fun formatExportedAt(nowMs: Long = System.currentTimeMillis()): String =
+            SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(Date(nowMs))
 
         internal fun replyShareIntent(context: Context, file: File): Intent {
             val uri = FileProvider.getUriForFile(
@@ -275,16 +331,38 @@ internal class ChatExportCoordinator(
             exportedAt: String,
             markdown: String,
         ): File {
+            val exportDir = prepareExportDir(cacheDir)
+            val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
+            return File(exportDir, fileName).apply {
+                writeText(markdown, Charsets.UTF_8)
+            }
+        }
+
+        internal fun buildSafeBatchExportFileName(timestamp: String): String {
+            val digits = timestamp.filter { it.isDigit() }.take(14)
+            val suffix = digits.ifEmpty { "export" }
+            return "$BATCH_ZIP_FILE_PREFIX$suffix.zip"
+        }
+
+        internal fun stageBatchZipFile(
+            cacheDir: File,
+            exportedAt: String,
+            entries: List<ConversationBatchExporter.BatchEntry>,
+        ): File {
+            val exportDir = prepareExportDir(cacheDir)
+            val target = File(exportDir, buildSafeBatchExportFileName(exportedAt))
+            ConversationBatchExporter.writeZip(target, entries)
+            return target
+        }
+
+        private fun prepareExportDir(cacheDir: File): File {
             val exportDir = File(cacheDir, EXPORT_DIR_NAME).apply { mkdirs() }
             exportDir.listFiles()?.forEach { old ->
                 if (old.isFile && old.name.startsWith(EXPORT_FILE_PREFIX)) {
                     old.delete()
                 }
             }
-            val fileName = ConversationMarkdownExporter.buildSafeExportFileName(exportedAt)
-            return File(exportDir, fileName).apply {
-                writeText(markdown, Charsets.UTF_8)
-            }
+            return exportDir
         }
 
         internal fun resolveClipboardToastRes(

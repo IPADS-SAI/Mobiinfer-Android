@@ -161,7 +161,8 @@
     <string name="rename_conversation_hint">会话名称</string>
     <string name="delete_conversation_title">删除会话</string>
     <string name="delete_conversation_confirm">确定要删除该会话及其记录吗？</string>
-    <string name="batch_delete_conversations">批量删除</string>
+    <string name="batch_select_conversations">批量</string>
+    <string name="selected_conversations_count">已选 %1$d</string>
     <string name="select_all_conversations">全选</string>
     <string name="deselect_all_conversations">取消全选</string>
     <string name="drawer_conversation_actions">会话操作</string>
@@ -169,6 +170,11 @@
     <string name="drawer_multi_select">多选</string>
     <string name="delete_conversations_count">删除（%1$d）</string>
     <string name="delete_conversations_confirm">确定要删除选中的 %1$d 个会话及其记录吗？</string>
+    <string name="export_conversations">导出</string>
+    <string name="exporting_conversations">导出中…</string>
+    <string name="export_conversations_chooser_title">分享导出的会话</string>
+    <string name="export_conversations_empty_toast">选中的会话暂无可导出内容</string>
+    <string name="export_conversations_failed_toast">导出失败</string>
     <string name="reply_stopped">已停止回复</string>
     <string name="default_conversation_title">新对话</string>
 

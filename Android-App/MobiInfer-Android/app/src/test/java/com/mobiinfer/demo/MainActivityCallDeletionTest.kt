@@ -29,6 +29,7 @@ class MainActivityCallDeletionTest {
             advanceMessageIdCounter = {},
             onOpenConversation = {},
             onConfirmDeleteConversations = {},
+            onExportConversations = {},
         )
         setField("conversationDrawerController\$delegate", lazyOf(drawer))
         setField("currentConversationId", "B")
