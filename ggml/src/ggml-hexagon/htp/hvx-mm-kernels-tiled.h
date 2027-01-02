@@ -3470,7 +3470,11 @@ static inline void q3_k_compact_tile_compact_2row_sf(
     *sf1 = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(Q6_Vqf32_vmpy_VsfVsf(Q6_Vsf_equals_Vw(v_i1), Q6_V_hi_W(da)), *sf1));
 }
 
-static __attribute__((noinline)) HVX_Vector q3_k_compact_sb_32x1_aligned(
+// Inline the 32x1 superblock helpers so tiled_vec_dot_q3_k_compact_32x1 avoids
+// per-superblock ABI-boundary HVX stack spills (9 -> 0, l0=0 across v73-v85).
+// Keep 32x2/32x4 helpers noinline: inlining them exceeds HVX register budget
+// and introduces inner loop0 spills.
+static inline HVX_Vector q3_k_compact_sb_32x1_aligned(
         const uint8_t * restrict group, const struct htp_q8_compact_b128 * restrict y_sb,
         const HVX_Vector * restrict mp0) {
     const HVX_Vector mask_03 = Q6_Vb_vsplat_R(0x03);
@@ -3504,7 +3508,7 @@ static __attribute__((noinline)) HVX_Vector q3_k_compact_sb_32x1_aligned(
     return sf;
 }
 
-static __attribute__((noinline)) HVX_Vector q3_k_compact_sb_32x1_odd(
+static inline HVX_Vector q3_k_compact_sb_32x1_odd(
         const uint8_t * restrict group, const struct htp_q8_compact_b128 * restrict y_sb,
         const HVX_Vector * restrict sp1) {
     const HVX_Vector mask_03 = Q6_Vb_vsplat_R(0x03);
