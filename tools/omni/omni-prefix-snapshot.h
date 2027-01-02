@@ -14,6 +14,7 @@ struct OmniPrefixSnapshot {
     std::vector<llama_token> tokens;
     std::future<void> writer;
     bool has_draft = false;
+    bool has_experts = false;
     bool restored_capture = false;
     int lock_fd = -1;
     ~OmniPrefixSnapshot();

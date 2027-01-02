@@ -15571,6 +15571,24 @@ bool OmniDuplexPrefixKey::operator==(const OmniDuplexPrefixKey & other) const {
            ref_audio_bytes == other.ref_audio_bytes;
 }
 
+static bool omni_can_publish_duplex_prefix_key(
+        const omni_context * ctx_omni,
+        size_t               max_snapshot_bytes,
+        size_t *             out_state_bytes = nullptr) {
+    if (!ctx_omni || ctx_omni->n_past <= 0) {
+        return false;
+    }
+    const size_t llm_bytes = ctx_omni->system_state_snapshot.size();
+    const size_t draft_bytes = ctx_omni->system_dft_state_snapshot.size();
+    const size_t state_bytes = llm_bytes + draft_bytes +
+        ctx_omni->system_snapshot_spec_tokens.size() * sizeof(llama_token);
+    if (out_state_bytes) {
+        *out_state_bytes = state_bytes;
+    }
+    return llm_bytes > 0 && state_bytes <= max_snapshot_bytes &&
+        (!ctx_omni->ctx_spec || (!ctx_omni->spec_suspended && (!ctx_omni->ctx_dft || draft_bytes > 0)));
+}
+
 static std::optional<OmniDuplexPrefixKey> omni_make_duplex_prefix_key(
         const omni_context * ctx, const std::string & prefix, const std::string & suffix, const std::string & ref) {
     // MiniCPM-o 5.5 has a fixed duplex slot header. Model, APM and the TTS
@@ -15754,14 +15772,22 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
         }
         const bool disk_restored = ctx_omni->prefix_snapshot && [&] {
             auto htp_guard = omni_make_htp_llm_guard(ctx_omni, /*enable_bubble_yield=*/false);
-            const char * reuse = std::getenv("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE");
+            const auto reuse = omni_init_env("OMNI_PREFIX_SNAPSHOT_REUSE_CAPTURE");
             return ctx_omni->prefix_snapshot->restore(*ctx_omni,
-                !(reuse && std::string(reuse) == "0") && omni_requires_snapshot_rollover(ctx_omni));
+                !(reuse && *reuse == "0") && omni_requires_snapshot_rollover(ctx_omni));
         }();
         const bool restored = warm_restored || disk_restored;
+        constexpr size_t max_snapshot_bytes = 128 * 1024 * 1024;
         if (disk_restored) {
-            if (!ctx_omni->prefix_snapshot->restored_capture) omni_save_system_state_snapshot(ctx_omni);
-            ctx_omni->duplex_prefix_key = std::move(key);
+            if (!ctx_omni->prefix_snapshot->restored_capture) {
+                omni_save_system_state_snapshot(ctx_omni);
+            }
+            ctx_omni->duplex_audio_prefix.reset();
+            if (key && omni_can_publish_duplex_prefix_key(ctx_omni, max_snapshot_bytes)) {
+                ctx_omni->duplex_prefix_key = std::move(key);
+            } else {
+                ctx_omni->duplex_prefix_key.reset();
+            }
         }
         if (restored) {
             ctx_omni->n_keep = ctx_omni->n_past;
@@ -15827,13 +15853,10 @@ bool stream_prefill(struct omni_context * ctx_omni, std::string aud_fname, std::
             }
             omni_save_system_state_snapshot(ctx_omni);
             if (ctx_omni->prefix_snapshot) ctx_omni->prefix_snapshot->save(*ctx_omni);
-            constexpr size_t max_snapshot_bytes = 128 * 1024 * 1024;
-            const size_t llm_bytes = ctx_omni->system_state_snapshot.size();
-            const size_t draft_bytes = ctx_omni->system_dft_state_snapshot.size();
-            const size_t state_bytes = llm_bytes + draft_bytes +
-                ctx_omni->system_snapshot_spec_tokens.size() * sizeof(llama_token);
-            if (key && ctx_omni->n_past > 0 && llm_bytes > 0 && state_bytes <= max_snapshot_bytes &&
-                (!ctx_omni->ctx_spec || (!ctx_omni->spec_suspended && (!ctx_omni->ctx_dft || draft_bytes > 0)))) {
+            size_t state_bytes = 0;
+            if (key && omni_can_publish_duplex_prefix_key(ctx_omni, max_snapshot_bytes, &state_bytes)) {
+                const size_t llm_bytes = ctx_omni->system_state_snapshot.size();
+                const size_t draft_bytes = ctx_omni->system_dft_state_snapshot.size();
                 std::shared_ptr<audition_prefix_state> audio;
                 if (!ref.empty()) {
                     audio = std::make_shared<audition_prefix_state>();

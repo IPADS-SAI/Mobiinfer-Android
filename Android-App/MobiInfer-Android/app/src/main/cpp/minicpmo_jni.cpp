@@ -618,6 +618,15 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                 p.n_ctx    = borrowed.n_ctx;
                 p.n_batch  = borrowed.n_batch;
                 p.n_ubatch = borrowed.n_ubatch;
+                // Propagate external MoE expert path so persistent prefix snapshots
+                // compute the exact same model_fingerprint as standalone mode and
+                // detect external expert weight swaps (omni_init skips target load
+                // when borrowed == true).
+                if (!borrowed.moe_experts.empty()) {
+                    p.moe_experts = borrowed.moe_experts;
+                } else if (!experts_dir.empty()) {
+                    p.moe_experts = experts_dir;
+                }
                 if (borrowed.model != nullptr) {
                     const int32_t n_dev = llama_model_n_devices(borrowed.model);
                     p.devices.clear();
