@@ -525,6 +525,122 @@ int main() {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // Case 6: Alternating B=1 <-> multi-row (n_tokens=2) verify with active
+    //         lookahead prefetch (merge_prefetch=1 and =2) + fixed-window
+    //         Stage-2 + decode-split overlap.
+    //         Verifies that re-entering Stage-2 after a non-Stage-2 step drains
+    //         in-flight lookahead workers, merged prefetch respects the Stage-2
+    //         bypass guard, and logits match the Stage-2-off reference.
+    // -----------------------------------------------------------------------
+    {
+        auto run_alt = [&](bool stage2_on, const char * merge_pf,
+                           std::vector<float> & out_logits, int & out_b1_dsp2, int & out_mr_dsp2) {
+            out_logits.clear();
+            out_b1_dsp2 = 0;
+            out_mr_dsp2 = 0;
+            ScopedEnv e_win("LLAMA_MOE_DECODE_WINDOW", "16");
+            ScopedEnv e_mr("LLAMA_MOE_WINDOW_MAX_ROWS", "4");
+            ScopedEnv e_fw("LLAMA_MOE_DSP_STAGE2_FIXED_WINDOW", "1");
+            ScopedEnv e_s2("LLAMA_MOE_DSP_SLOT_MAP_STAGE2", stage2_on ? "1" : "0");
+            ScopedEnv e_st("LLAMA_MOE_DSP_STAGE2_STREAK", "2");
+            ScopedEnv e_ds("LLAMA_MOE_DECODE_SPLIT_OVERLAP", "1");
+            ScopedEnv e_la("LLAMA_MOE_LOOKAHEAD_PREFETCH", "1");
+            ScopedEnv e_lh("LLAMA_MOE_LOOKAHEAD_HORIZON", "2");
+            ScopedEnv e_pfq("LLAMA_MOE_PREFETCH_QUEUE", "4");
+            ScopedEnv e_mpf("LLAMA_MOE_MERGE_PREFETCH", merge_pf);
+            ScopedEnv e_io("LLAMA_MOE_IO_THREADS", "2");
+            ScopedEnv e_sh("LLAMA_MOE_SHARED_DECODE", "0");
+            ScopedEnv e_fp("LLAMA_MOE_DSP_SLOT_FASTPATH", "0");
+
+            llama_model_params mparams = llama_model_default_params();
+            mparams.n_gpu_layers       = 0;
+            mparams.use_mmap           = false;
+            mparams.moe_experts_path   = experts_dir.c_str();
+            mparams.moe_slot_bank      = 32;
+
+            llama_model_ptr model(llama_model_load_from_file(model_path.c_str(), mparams));
+            CHECK(model != nullptr, "Case 6 model load (s2=%d mp=%s)", stage2_on ? 1 : 0, merge_pf);
+            if (!model) return;
+
+            EvalProbe probe;
+            llama_context_params cparams = llama_context_default_params();
+            cparams.n_ctx             = (uint32_t) kNCtx;
+            cparams.n_batch           = 16;
+            cparams.n_ubatch          = 16;
+            cparams.n_threads         = 2;
+            cparams.n_threads_batch   = 2;
+            cparams.cb_eval           = eval_probe_cb;
+            cparams.cb_eval_user_data = &probe;
+            llama_context_ptr ctx(llama_init_from_model(model.get(), cparams));
+            CHECK(ctx != nullptr, "Case 6 ctx init (s2=%d mp=%s)", stage2_on ? 1 : 0, merge_pf);
+            if (!ctx) return;
+
+            llama_pos pos = 0;
+            for (int step = 0; step < 12; ++step) {
+                probe.reset();
+                llama_batch batch = llama_batch_init(1, 0, 1);
+                batch.n_tokens = 1;
+                batch.token[0] = (llama_token) (1 + (step % 2));
+                batch.pos[0]   = pos++;
+                batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = 1;
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_batch_free(batch);
+                CHECK(rc == 0, "Case 6 warmup step %d failed", step);
+                if (probe.dsp2_count > out_b1_dsp2) out_b1_dsp2 = probe.dsp2_count;
+            }
+            for (int step = 0; step < 12; ++step) {
+                probe.reset();
+                const bool mr = (step % 2 == 0);
+                llama_batch batch = llama_batch_init(mr ? 2 : 1, 0, 1);
+                batch.n_tokens = mr ? 2 : 1;
+                batch.token[0] = (llama_token) (1 + (step % 4));
+                batch.pos[0]   = pos++;
+                batch.n_seq_id[0] = 1; batch.seq_id[0][0] = 0; batch.logits[0] = mr ? 0 : 1;
+                if (mr) {
+                    batch.token[1] = (llama_token) (2 + (step % 4));
+                    batch.pos[1]   = pos++;
+                    batch.n_seq_id[1] = 1; batch.seq_id[1][0] = 0; batch.logits[1] = 1;
+                }
+                const int rc = llama_decode(ctx.get(), batch);
+                llama_batch_free(batch);
+                CHECK(rc == 0, "Case 6 alternating step %d (mr=%d) failed", step, mr ? 1 : 0);
+                if (mr) {
+                    if (probe.dsp2_count > out_mr_dsp2) out_mr_dsp2 = probe.dsp2_count;
+                } else {
+                    if (probe.dsp2_count > out_b1_dsp2) out_b1_dsp2 = probe.dsp2_count;
+                }
+            }
+            const float * logits = llama_get_logits_ith(ctx.get(), -1);
+            CHECK(logits != nullptr, "Case 6 final logits null");
+            if (logits) {
+                const int32_t nv = llama_vocab_n_tokens(llama_model_get_vocab(model.get()));
+                out_logits.assign(logits, logits + nv);
+            }
+        };
+
+        std::vector<float> ref_logits;
+        int ref_b1 = 0, ref_mr = 0;
+        run_alt(/*stage2_on=*/false, "1", ref_logits, ref_b1, ref_mr);
+        CHECK(ref_b1 == 0 && ref_mr == 0, "Case 6 ref should have 0 dsp2 ops");
+
+        for (const char * mp : { "1", "2" }) {
+            std::vector<float> test_logits;
+            int test_b1 = 0, test_mr = 0;
+            run_alt(/*stage2_on=*/true, mp, test_logits, test_b1, test_mr);
+            CHECK(test_b1 > 0, "Case 6 (mp=%s) B=1 should graduate Stage-2", mp);
+            CHECK(test_mr == 0, "Case 6 (mp=%s) fixed-window multi-row must stay off Stage-2 (got %d)", mp, test_mr);
+            CHECK(test_logits.size() == ref_logits.size() && !ref_logits.empty(),
+                  "Case 6 (mp=%s) logits size mismatch", mp);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < std::min(test_logits.size(), ref_logits.size()); ++i) {
+                max_diff = std::max(max_diff, std::fabs(test_logits[i] - ref_logits[i]));
+            }
+            CHECK(max_diff < 1e-4f,
+                  "Case 6 (mp=%s) alternating B=1<->MR+lookahead logits diff=%.6f", mp, max_diff);
+        }
+    }
+
     llama_backend_free();
     std::printf("test-moe-stage2-lifecycle: %s (%d failure(s))\n",
                 g_failures == 0 ? "PASS" : "FAIL", g_failures);

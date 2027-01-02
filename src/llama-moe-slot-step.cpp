@@ -710,7 +710,11 @@ bool llama_moe_slot_runtime::begin_graph_step(uint64_t epoch, int n_rows) {
     }
     const bool phase_window = pimpl->decode_window > 0 && n_rows <= pimpl->window_max_rows;
     pimpl->prepare_pf_delta_for_graph(/*is_prefill=*/!phase_window, n_rows);
-    return begin_stage2_step(n_rows);
+    const bool s2_active = begin_stage2_step(n_rows);
+    if (!s2_active) {
+        pimpl->stage2_prev_step_active = false;
+    }
+    return s2_active;
 }
 
 bool llama_moe_slot_runtime::has_step_error() const {
