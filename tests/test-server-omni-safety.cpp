@@ -202,7 +202,8 @@ void test_vocoder_istft16_fused() {
     constexpr int64_t F   = hg2_stft16_params::HG2_F;
     constexpr int64_t HOP = hg2_stft16_params::HG2_HOP;
 
-    for (const int64_t TT : { int64_t(1), int64_t(2), int64_t(3), int64_t(10), int64_t(50), int64_t(1000), int64_t(6000) }) {
+    const int64_t tts[] = { 1, 2, 3, 10, 50, 1000, 6000 };
+    for (const int64_t TT : tts) {
         const size_t ctx_bytes = (TT >= 1000) ? (32ull * 1024ull * 1024ull) : (4ull * 1024ull * 1024ull);
         std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(
             ggml_init({ ctx_bytes, nullptr, false }), ggml_free);
@@ -220,15 +221,19 @@ void test_vocoder_istft16_fused() {
         for (int64_t t = 0; t < TT; ++t) {
             for (int64_t f = 0; f < F; ++f) {
                 const int64_t idx = t * F + f;
-                real_p[idx] = std::sin(static_cast<float>(idx) * 0.137f + 0.3f) * (1.0f + 0.25f * static_cast<float>(f));
-                imag_p[idx] = std::cos(static_cast<float>(idx) * 0.089f - 0.5f) * (1.0f + 0.15f * static_cast<float>(f));
+                real_p[idx] = std::sin(static_cast<float>(idx) * 0.137f + 0.3f) *
+                              (1.0f + 0.25f * static_cast<float>(f));
+                imag_p[idx] = std::cos(static_cast<float>(idx) * 0.089f - 0.5f) *
+                              (1.0f + 0.15f * static_cast<float>(f));
             }
         }
 
         ggml_tensor * wave_ref   = nullptr;
         ggml_tensor * wave_fused = nullptr;
-        const bool ok_ref   = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_ref, false);
-        const bool ok_fused = hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true);
+        const bool ok_ref =
+            hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_ref, false);
+        const bool ok_fused =
+            hg2_istft16::hg_istft16_build_graph(ctx.get(), params, real_ftb, imag_ftb, &wave_fused, true);
         if (TT <= 1) {
             CHECK(!ok_ref && !ok_fused);
             continue;
@@ -237,6 +242,7 @@ void test_vocoder_istft16_fused() {
         if (!ok_ref || !ok_fused || !wave_ref || !wave_fused) {
             return;
         }
+        CHECK(wave_fused->op == GGML_OP_CUSTOM && wave_ref->op != GGML_OP_CUSTOM);
         CHECK(ggml_are_same_shape(wave_ref, wave_fused));
         CHECK(wave_fused->ne[0] == (TT - 1) * HOP);
 

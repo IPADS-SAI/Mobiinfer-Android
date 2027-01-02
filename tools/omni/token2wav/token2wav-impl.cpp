@@ -6543,7 +6543,8 @@ bool hg2_istft16::hg_istft16_build_graph(ggml_context *            ctx,
         return false;
     }
     if (use_cpu_custom_ops) {
-        const int64_t out_len = (TT - 1) * (int64_t) hg2_stft16_params::HG2_HOP + (int64_t) hg2_stft16_params::HG2_N_FFT;
+        const int64_t out_len = (TT - 1) * (int64_t) hg2_stft16_params::HG2_HOP +
+                                (int64_t) hg2_stft16_params::HG2_N_FFT;
         const int64_t trim    = 2 * (int64_t) hg2_stft16_params::HG2_PAD;
         if (out_len <= trim) {
             LOG_ERROR( "hg2_istft16_build_graph: output too short to trim\n");
