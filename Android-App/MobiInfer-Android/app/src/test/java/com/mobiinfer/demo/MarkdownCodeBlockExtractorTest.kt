@@ -142,4 +142,24 @@ class MarkdownCodeBlockExtractorTest {
         assertEquals(10, truncated.length)
         assertTrue(truncated.endsWith("…"))
     }
+
+    @Test
+    fun extractsFencesNestedInListItemsThatMarkwonRendersAsCode() {
+        // Markwon renders both fences as code blocks; they sit past column 3
+        // only because they belong to (nested) list items.
+        val md = "1. Install the package:\n" +
+            "   - On Linux:\n" +
+            "     ```bash\n" +
+            "     pip install foo\n" +
+            "     ```\n" +
+            "2. Run it:\n" +
+            "    ```python\n" +
+            "    import foo\n" +
+            "    ```\n"
+
+        val blocks = MarkdownCodeBlockExtractor.extract(md)
+        assertEquals(listOf("bash", "python"), blocks.map { it.language })
+        assertEquals(listOf("pip install foo", "import foo"), blocks.map { it.code })
+        assertTrue(blocks.all { it.isClosed })
+    }
 }
