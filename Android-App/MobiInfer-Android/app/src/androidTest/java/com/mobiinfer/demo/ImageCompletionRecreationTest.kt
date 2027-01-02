@@ -2,7 +2,6 @@ package com.mobiinfer.demo
 
 import android.graphics.Bitmap
 import android.os.SystemClock
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -280,16 +279,7 @@ class ImageCompletionRecreationTest {
     private fun indexFile() = File(app.filesDir, "conversations/index.json")
 
     private fun confirmDeleteDialog() {
-        val automation = instrumentation.uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 5_000
-        do {
-            val button = automation.rootInActiveWindow
-                ?.findAccessibilityNodeInfosByViewId("android:id/button1")
-                ?.firstOrNull()
-            if (button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
-            SystemClock.sleep(50)
-        } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("Bulk delete confirmation did not open")
+        ComposeDialogTestSupport.clickButton(app.getString(R.string.delete))
     }
 
     private fun await(

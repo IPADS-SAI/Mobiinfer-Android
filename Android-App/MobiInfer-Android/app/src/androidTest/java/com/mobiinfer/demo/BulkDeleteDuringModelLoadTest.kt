@@ -1,7 +1,6 @@
 package com.mobiinfer.demo
 
 import android.os.SystemClock
-import android.view.accessibility.AccessibilityNodeInfo
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -54,11 +53,16 @@ class BulkDeleteDuringModelLoadTest {
                 ui.node("btn_drawer_delete") { !it.isEnabled }
                 ui.click("btn_conv_select_all")
                 ui.click("btn_drawer_delete")
-                pressDialogButton("button2")
+                pressDialogButton(app.getString(R.string.cancel))
                 await(scenario, "the cancelled dialog to close") { hasWindowFocus() }
                 assertEquals(ids, ConversationStore.list(app).map { it.id }.toSet())
+                val deleteOpenedAt = SystemClock.uptimeMillis()
                 ui.click("btn_drawer_delete")
-                pressDialogButton("button1")
+                pressDialogButton(app.getString(R.string.delete), timeoutMs = 8_000)
+                assertTrue(
+                    "Batch select-all delete must stay disabled during the countdown",
+                    SystemClock.uptimeMillis() - deleteOpenedAt >= 2_000,
+                )
                 await(scenario, "a new empty draft after confirmation") {
                     currentId() != null && currentId() !in ids &&
                         homeUi().drawerContent.conversations.isEmpty() &&
@@ -150,7 +154,7 @@ class BulkDeleteDuringModelLoadTest {
                     ui.click("cb_conv_select") { it.contentDescription?.toString() == title }
                 }
                 ui.click("btn_drawer_delete")
-                pressDialogButton("button1")
+                pressDialogButton(app.getString(R.string.delete))
                 await(scenario, "the unselected chat B to open") {
                     currentId() == b && chatMessages() == bMessages
                 }
@@ -187,17 +191,8 @@ class BulkDeleteDuringModelLoadTest {
         }
     }
 
-    private fun pressDialogButton(id: String) {
-        val automation = instrumentation.uiAutomation
-        val deadline = SystemClock.uptimeMillis() + 5_000
-        do {
-            val button = automation.rootInActiveWindow
-                ?.findAccessibilityNodeInfosByViewId("android:id/$id")
-                ?.firstOrNull()
-            if (button?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true) return
-            SystemClock.sleep(50)
-        } while (SystemClock.uptimeMillis() < deadline)
-        throw AssertionError("Bulk delete confirmation did not open")
+    private fun pressDialogButton(label: String, timeoutMs: Long = 5_000) {
+        ComposeDialogTestSupport.clickButton(label, timeoutMs)
     }
 
     private fun await(

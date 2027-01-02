@@ -34,6 +34,7 @@ internal class HomeUiStateHolder(versionLabel: String) {
     val holdToTalkLevel = mutableFloatStateOf(0f)
     var loading by mutableStateOf(HomeScreenLoadingState())
     var drawerVisible by mutableStateOf(false)
+    var confirmDialog by mutableStateOf<HomeConfirmDialogState?>(null)
     var drawerContent by mutableStateOf(ConversationDrawerContentState())
     var drawerRoleBadge by mutableStateOf(HomeDrawerRoleBadge())
     var drawerCompactContext by mutableStateOf(HomeDrawerCompactContextState())

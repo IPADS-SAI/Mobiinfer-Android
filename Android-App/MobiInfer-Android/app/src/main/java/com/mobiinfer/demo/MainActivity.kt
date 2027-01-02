@@ -151,6 +151,7 @@ class MainActivity : AppCompatActivity() {
     private var exportConversationsJob: Job? = null
     private var conversationLoadToken = 0L
     private var isLoadingConversation = false
+    private var pendingDeleteConversationIds: Set<String> = emptySet()
     private val imagesCompletedDuringLoad = mutableListOf<ImageToolCoordinator.CompletedDraw>()
     // Set when the UI is showing a conversation whose history still needs to be
     // pushed into the engine (cold start, model reload, or conversation switch).
@@ -1522,9 +1523,32 @@ class MainActivity : AppCompatActivity() {
         if (ids.isEmpty() || conversationDrawerController.isDeletingConversations ||
             conversationDrawerController.isExportingConversations
         ) return
-        ChatDialogs.showDeleteConversationDialog(this, ids.size) {
-            executeConfirmedDeleteConversations(ids)
-        }
+        if (isDestroyed || isFinishing || !::homeUi.isInitialized) return
+        pendingDeleteConversationIds = ids
+        homeUi.confirmDialog = HomeConfirmDialogState(
+            title = getString(R.string.delete_conversation_title),
+            message = if (ids.size == 1) {
+                getString(R.string.delete_conversation_confirm)
+            } else {
+                getString(R.string.delete_conversations_confirm, ids.size)
+            },
+            confirmText = getString(R.string.delete),
+            dismissText = getString(R.string.cancel),
+            // Batch select-all is L3; a single remaining chat stays L2.
+            countdownSeconds = if (conversationDrawerController.allChecked && ids.size > 1) 3 else 0,
+        )
+    }
+
+    private fun confirmDialogConfirmed() {
+        val ids = pendingDeleteConversationIds
+        pendingDeleteConversationIds = emptySet()
+        if (::homeUi.isInitialized) homeUi.confirmDialog = null
+        executeConfirmedDeleteConversations(ids)
+    }
+
+    private fun dismissConfirmDialog() {
+        pendingDeleteConversationIds = emptySet()
+        if (::homeUi.isInitialized) homeUi.confirmDialog = null
     }
 
     internal fun executeConfirmedDeleteConversations(ids: Set<String>) {
@@ -1772,6 +1796,8 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onDrawerDismissRequest = { closeDrawer() },
+            onConfirmDialogConfirm = ::confirmDialogConfirmed,
+            onConfirmDialogDismiss = ::dismissConfirmDialog,
         )
     }
 

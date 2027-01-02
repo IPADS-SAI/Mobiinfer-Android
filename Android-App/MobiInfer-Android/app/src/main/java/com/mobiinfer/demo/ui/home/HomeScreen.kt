@@ -49,8 +49,10 @@ import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.mobiinfer.demo.R
+import com.mobiinfer.demo.ui.components.MobiConfirmDialog
 import com.mobiinfer.demo.ui.theme.LocalMobiColors
 import com.mobiinfer.demo.ui.theme.MobiColors
+import com.mobiinfer.demo.ui.theme.MobiTheme
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
@@ -83,11 +85,24 @@ internal data class HomeScreenLoadingState(
     val message: String? = null,
 )
 
+/** Resolved content for the shared destructive confirmation dialog hosted by HomeScreen. */
+@Immutable
+internal data class HomeConfirmDialogState(
+    val title: String,
+    val message: String,
+    val confirmText: String,
+    val dismissText: String,
+    val warningText: String? = null,
+    val countdownSeconds: Int = 0,
+)
+
 internal class HomeScreenCallbacks(
     val topChrome: HomeTopChromeCallbacks,
     val drawer: HomeDrawerCallbacks,
     val input: HomeInputBarCallbacks = HomeInputBarCallbacks(),
     val onDrawerDismissRequest: () -> Unit = {},
+    val onConfirmDialogConfirm: () -> Unit = {},
+    val onConfirmDialogDismiss: () -> Unit = {},
 )
 
 /**
@@ -274,6 +289,21 @@ internal fun HomeScreen(
                 )
             } else {
                 content()
+            }
+        }
+
+        homeUi.confirmDialog?.let { dialog ->
+            MobiTheme(dark = isSystemInDarkTheme()) {
+                MobiConfirmDialog(
+                    title = dialog.title,
+                    message = dialog.message,
+                    confirmText = dialog.confirmText,
+                    dismissText = dialog.dismissText,
+                    onConfirm = callbacks.onConfirmDialogConfirm,
+                    onDismiss = callbacks.onConfirmDialogDismiss,
+                    warningText = dialog.warningText,
+                    countdownSeconds = dialog.countdownSeconds,
+                )
             }
         }
     }

@@ -4,8 +4,6 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
-import android.view.inspector.WindowInspector
-import android.widget.Button
 import android.widget.ListPopupWindow
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -448,12 +446,7 @@ class ConversationInlineSendTest {
                 it.messages().any { m -> m is ChatMessage.AiMessage && m.isLoadingPlaceholder && m.id == 3L }
             }
             scenario.onActivity { it.call("confirmDeleteConversations", setOf(a)) }
-            scenario.await("confirm delete") { activity ->
-                WindowInspector.getGlobalWindowViews()
-                    .mapNotNull { it.findViewById<Button>(android.R.id.button1) }
-                    .firstOrNull { it.isShown && it.text.toString() == activity.getString(R.string.delete) }
-                    ?.performClick() == true
-            }
+            ComposeDialogTestSupport.clickButton(app.getString(R.string.delete))
             scenario.awaitChat(b)
             gate.complete()
             scenario.await("load detached") { !it.modelSessionCoordinator.isInlineModelLoad }
