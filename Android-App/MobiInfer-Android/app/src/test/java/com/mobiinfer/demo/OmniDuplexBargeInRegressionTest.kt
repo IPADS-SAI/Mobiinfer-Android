@@ -422,6 +422,127 @@ class OmniDuplexBargeInRegressionTest {
         assertFalse(buffer.draining)
     }
 
+    @Test
+    fun builtInSpeakerSettleRejectsEchoWhileSteadyStateAllowsArmsLengthBalancedBargeIn() {
+        // Phase 1: During initial HAL AEC settle window (< SPEAKER_AEC_SETTLE_MS), built-in
+        // speaker uses conservative non-AEC + 0.85f floor to reject strong opening-syllable echo.
+        val settleElapsedMs = 200L
+        val settleLevel = OmniVoiceSession.resolveEffectivePlaybackLevel(
+            playbackLevel = 0.20f,
+            builtInSpeaker = true,
+            playbackElapsedMs = settleElapsedMs,
+        )
+        val settleAec = OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+            useMediaAudio = false,
+            aecAttached = true,
+            builtInSpeaker = true,
+            communicationSpeakerActive = true,
+            playbackElapsedMs = settleElapsedMs,
+        )
+        assertEquals(OmniVoiceSession.SPEAKER_INITIAL_LEVEL_FLOOR, settleLevel, 1e-6f)
+        assertFalse(settleAec)
+        val settleVad = OmniAudioVad()
+        val openingEcho = voice(10, 0.042)
+        repeat(10) { frame ->
+            val active = settleVad.processFrame(
+                openingEcho,
+                offset = frame * FRAME_SIZE,
+                playing = true,
+                playbackLevel = settleLevel,
+                aecEnabled = settleAec,
+                sensitivity = DuplexBargeInSensitivity.BALANCED,
+            )
+            assertFalse("Opening speaker echo false-triggered on frame=$frame", active)
+            assertFalse(settleVad.bargeIn)
+        }
+
+        // Phase 2: In steady-state playback (>= SPEAKER_AEC_SETTLE_MS) with aligned speakerphone
+        // communication route, hardened post-#972 AEC=true rejects residual self-echo while
+        // preserving legitimate arm's-length user barge-in (0.028–0.035 RMS) on BALANCED.
+        val steadyElapsedMs = OmniVoiceSession.SPEAKER_AEC_SETTLE_MS + 350L
+        val steadyAec = OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+            useMediaAudio = false,
+            aecAttached = true,
+            builtInSpeaker = true,
+            communicationSpeakerActive = true,
+            playbackElapsedMs = steadyElapsedMs,
+        )
+        assertTrue(steadyAec)
+
+        for ((rawLevel, echoRms, userRms) in listOf(
+            Triple(0.85f, 0.022, 0.030),
+            Triple(1.00f, 0.024, 0.032),
+        )) {
+            val effectiveLevel = OmniVoiceSession.resolveEffectivePlaybackLevel(
+                playbackLevel = rawLevel,
+                builtInSpeaker = true,
+                playbackElapsedMs = steadyElapsedMs,
+            )
+            assertEquals(rawLevel, effectiveLevel, 1e-6f)
+
+            val steadyVad = OmniAudioVad()
+            val residualEcho = voice(20, echoRms)
+            repeat(20) { frame ->
+                val active = steadyVad.processFrame(
+                    residualEcho,
+                    offset = frame * FRAME_SIZE,
+                    playing = true,
+                    playbackLevel = effectiveLevel,
+                    aecEnabled = steadyAec,
+                    sensitivity = DuplexBargeInSensitivity.BALANCED,
+                )
+                assertFalse("Residual echo false-triggered at level=$rawLevel frame=$frame", active)
+                assertFalse(steadyVad.bargeIn)
+            }
+
+            val armsLengthUserSpeech = voice(8, userRms)
+            var triggerFrame = -1
+            var pulseCount = 0
+            repeat(8) { frame ->
+                steadyVad.processFrame(
+                    armsLengthUserSpeech,
+                    offset = frame * FRAME_SIZE,
+                    playing = true,
+                    playbackLevel = effectiveLevel,
+                    aecEnabled = steadyAec,
+                    sensitivity = DuplexBargeInSensitivity.BALANCED,
+                )
+                if (steadyVad.bargeIn) {
+                    pulseCount++
+                    if (triggerFrame == -1) triggerFrame = frame + 1
+                }
+            }
+            assertEquals("Expected single barge-in pulse at level=$rawLevel", 1, pulseCount)
+            assertEquals("Expected 100ms (5-frame) AEC onset at level=$rawLevel", 5, triggerFrame)
+        }
+
+        // Phase 3: If communication speakerphone route failed/is unaligned, steady-state stays
+        // conservative (aecEnabled=false) and rejects higher unaligned echo bleed.
+        val unalignedAec = OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+            useMediaAudio = false,
+            aecAttached = true,
+            builtInSpeaker = true,
+            communicationSpeakerActive = false,
+            playbackElapsedMs = steadyElapsedMs,
+        )
+        assertFalse(unalignedAec)
+        val unalignedVad = OmniAudioVad()
+        val unalignedEcho = voice(12, 0.042)
+        repeat(12) { frame ->
+            assertFalse(
+                unalignedVad.processFrame(
+                    unalignedEcho,
+                    offset = frame * FRAME_SIZE,
+                    playing = true,
+                    playbackLevel = 0.85f,
+                    aecEnabled = unalignedAec,
+                    sensitivity = DuplexBargeInSensitivity.BALANCED,
+                ),
+            )
+            assertFalse(unalignedVad.bargeIn)
+        }
+    }
+
     private fun findMinimumTriggerRms(
         aecEnabled: Boolean,
         playbackLevel: Float,

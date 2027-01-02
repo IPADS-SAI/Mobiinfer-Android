@@ -9,6 +9,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
+import android.media.AudioRouting
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.media.audiofx.AcousticEchoCanceler
@@ -38,6 +39,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.ConcurrentSkipListMap
@@ -947,11 +949,15 @@ internal class OmniVoiceSession {
             var enteredCommunicationMode = false
             try {
                 check(focus.request()) { "Could not acquire call audio focus" }
-                if (!initialUseMediaAudio) {
+                if (!initialUseMediaAudio && audioManager != null) {
                     enteredCommunicationMode = runCatchingNonCancellation {
-                        audioManager?.mode = AudioManager.MODE_IN_COMMUNICATION
+                        audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                         true
                     }.onFailure { Log.w(TAG, "Could not enter communication audio mode", it) }.getOrDefault(false)
+                    if (enteredCommunicationMode) {
+                        val setCommunicationSpeaker = playback.enterCommunicationMode()
+                        Log.i(TAG, "Communication audio mode enabled (speakerCommRoute=$setCommunicationSpeaker)")
+                    }
                 }
                 try {
                     call.visionEnabler = engine::enableVision
@@ -970,6 +976,7 @@ internal class OmniVoiceSession {
                 } finally {
                     focus.release()
                     if (enteredCommunicationMode) {
+                        playback.exitCommunicationMode()
                         runCatchingNonCancellation { audioManager?.mode = AudioManager.MODE_NORMAL }
                             .onFailure { Log.w(TAG, "Could not restore audio mode", it) }
                     }
@@ -1479,11 +1486,31 @@ internal class OmniVoiceSession {
                             )
                             false
                         } else {
+                            val builtInSpeaker = playing && playback.isBuiltInSpeakerActive()
+                            val communicationSpeakerActive = playing && playback.isCommunicationSpeakerActive()
+                            val playbackElapsedMs = if (playing) playback.playbackElapsedMs(nowElapsed) else 0L
+                            val rawPlaybackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f
+                            val effectivePlaybackLevel = if (playing) {
+                                resolveEffectivePlaybackLevel(
+                                    playbackLevel = rawPlaybackLevel,
+                                    builtInSpeaker = builtInSpeaker,
+                                    playbackElapsedMs = playbackElapsedMs,
+                                )
+                            } else {
+                                0f
+                            }
+                            val vadAec = resolveEffectivePlaybackVadAecEnabled(
+                                useMediaAudio = call.useMediaAudio.get(),
+                                aecAttached = aecAttached,
+                                builtInSpeaker = builtInSpeaker,
+                                communicationSpeakerActive = communicationSpeakerActive,
+                                playbackElapsedMs = playbackElapsedMs,
+                            )
                             val speech = vad.processFrame(
                                 frameBuf,
                                 playing = playing,
-                                playbackLevel = if (playing) playback.currentAiLevel(nowElapsed) else 0f,
-                                aecEnabled = resolveDuplexVadAecEnabled(call.useMediaAudio.get(), aecAttached),
+                                playbackLevel = effectivePlaybackLevel,
+                                aecEnabled = vadAec,
                                 sensitivity = call.bargeInSensitivity,
                             )
                             micPeak.offer(computeNormalizedMicLevel(vad.frameRms.toFloat()))
@@ -1498,6 +1525,22 @@ internal class OmniVoiceSession {
                                 sampleRate = rate,
                             )
                             if (speechDecision.triggerBargeIn) {
+                                Log.d(
+                                    TAG,
+                                    String.format(
+                                        Locale.US,
+                                        "bargeIn: rms=%.4f noise=%.4f effLvl=%.2f rawLvl=%.2f speaker=%b commRoute=%b aecAttached=%b vadAec=%b elapsedMs=%d",
+                                        vad.frameRms,
+                                        vad.noiseFloorRms,
+                                        effectivePlaybackLevel,
+                                        rawPlaybackLevel,
+                                        builtInSpeaker,
+                                        communicationSpeakerActive,
+                                        aecAttached,
+                                        vadAec,
+                                        playbackElapsedMs,
+                                    ),
+                                )
                                 val interruptedTurn = synchronized(replyLock) {
                                     modelSpeakingTurnActive.set(false)
                                     speechEpoch.incrementAndGet()
@@ -2380,6 +2423,59 @@ internal class OmniVoiceSession {
             else startFrame + (nowNs - startedNs).coerceAtLeast(0L) * sampleRate / 1_000_000_000L
     }
 
+    /**
+     * Thread-safe state machine coordinating [AudioManager] communication mode and speakerphone
+     * communication route across call entry, mid-call headset/BT hot-swap callbacks, and call
+     * teardown.
+     */
+    internal class CommunicationRouteCoordinator(
+        private val hasExternalOutput: () -> Boolean,
+        private val enableSpeakerRoute: () -> Boolean,
+        private val clearSpeakerRoute: () -> Unit,
+    ) {
+        private val routeLock = Any()
+
+        @Volatile
+        var communicationModeActive: Boolean = false
+            private set
+
+        @Volatile
+        var communicationSpeakerActive: Boolean = false
+            private set
+
+        fun enterCommunicationMode(): Boolean = synchronized(routeLock) {
+            communicationModeActive = true
+            syncRouteLocked(hasExternalOutput())
+        }
+
+        fun syncCommunicationRoute(hasExternalHeadset: Boolean = hasExternalOutput()): Boolean = synchronized(routeLock) {
+            syncRouteLocked(hasExternalHeadset)
+        }
+
+        fun exitCommunicationMode(): Boolean = synchronized(routeLock) {
+            communicationModeActive = false
+            val wasActive = communicationSpeakerActive
+            if (wasActive) {
+                communicationSpeakerActive = false
+                clearSpeakerRoute()
+            }
+            wasActive
+        }
+
+        private fun syncRouteLocked(hasExternalHeadset: Boolean): Boolean {
+            if (!communicationModeActive) return false
+            if (!hasExternalHeadset) {
+                if (!communicationSpeakerActive) {
+                    communicationSpeakerActive = enableSpeakerRoute()
+                }
+            } else if (communicationSpeakerActive) {
+                communicationSpeakerActive = false
+                clearSpeakerRoute()
+            }
+            return communicationSpeakerActive
+        }
+    }
+
     private class VoicePlayback(
         private val appContext: Context,
         private val sessionActive: () -> Boolean,
@@ -2392,6 +2488,11 @@ internal class OmniVoiceSession {
         private val writerLock = Any()
         private val closed = AtomicBoolean(false)
         private val audibleGeneration = AtomicLong(-1L)
+        private val playbackStartedElapsedMs = AtomicLong(0L)
+        private val playbackPausedElapsedMs = AtomicLong(0L)
+        private val routedToBuiltInSpeaker = AtomicBoolean(false)
+        private val cachedRoutedDeviceType = AtomicInteger(AudioDeviceInfo.TYPE_UNKNOWN)
+        private val routingListenerRef = AtomicReference<AudioRouting.OnRoutingChangedListener?>(null)
         private val lastAudioWriteElapsedMs = AtomicLong(0L)
         private val trackRef = AtomicReference<AudioTrack?>(null)
         private val releasedUnderruns = AtomicInteger(0)
@@ -2408,6 +2509,24 @@ internal class OmniVoiceSession {
         private var underrunsAtStart: Int? = null
         private val continuity = PlaybackContinuityStats()
         private val audioManager = appContext.getSystemService(AudioManager::class.java)
+        private val mainHandler = Handler(Looper.getMainLooper())
+        private val communicationRoute = CommunicationRouteCoordinator(
+            hasExternalOutput = {
+                val am = audioManager
+                if (am != null) {
+                    runCatchingNonCancellation { hasExternalAudioOutput(am) }.getOrDefault(false)
+                } else {
+                    false
+                }
+            },
+            enableSpeakerRoute = {
+                val am = audioManager
+                if (am != null) enableSpeakerphoneCommunicationRoute(am) else false
+            },
+            clearSpeakerRoute = {
+                audioManager?.let(::clearSpeakerphoneCommunicationRoute)
+            },
+        )
         private val writer = Thread(::writeAudio, "omni-audio-writer").apply { start() }
 
         private val audioDeviceCallback = AtomicReference<AudioDeviceCallback?>(
@@ -2418,18 +2537,43 @@ internal class OmniVoiceSession {
 
                     private fun updateRoute() {
                         synchronized(writerLock) {
-                            if (!closed.get() && trackUsage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
-                                trackRef.get()?.let { routeVoiceCommToLoudspeakerIfNoHeadset(it) }
+                            if (closed.get()) return
+                            val player = trackRef.get()
+                            val effectiveUsage = if (player != null) trackUsage else audioUsage
+                            if (effectiveUsage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
+                                if (player != null) {
+                                    routeVoiceCommToLoudspeakerIfNoHeadset(player)
+                                } else {
+                                    val am = audioManager ?: return
+                                    val hasExternal = runCatchingNonCancellation { hasExternalAudioOutput(am) }.getOrDefault(false)
+                                    communicationRoute.syncCommunicationRoute(hasExternal)
+                                    routedToBuiltInSpeaker.set(!hasExternal)
+                                }
+                            } else {
+                                val am = audioManager ?: return
+                                val hasExternal = runCatchingNonCancellation { hasExternalAudioOutput(am) }.getOrDefault(false)
+                                routedToBuiltInSpeaker.set(!hasExternal)
+                                cachedRoutedDeviceType.set(
+                                    runCatchingNonCancellation {
+                                        player?.routedDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+                                    }.getOrDefault(AudioDeviceInfo.TYPE_UNKNOWN),
+                                )
                             }
                         }
                     }
                 }
                 runCatchingNonCancellation {
-                    manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+                    manager.registerAudioDeviceCallback(callback, mainHandler)
                     callback
                 }.getOrNull()
             },
         )
+
+        fun enterCommunicationMode(): Boolean = communicationRoute.enterCommunicationMode()
+
+        fun exitCommunicationMode(): Boolean = communicationRoute.exitCommunicationMode()
+
+        fun isCommunicationSpeakerActive(): Boolean = communicationRoute.communicationSpeakerActive
 
         fun setEnabled(value: Boolean) {
             enabled = value
@@ -2508,16 +2652,26 @@ internal class OmniVoiceSession {
             if (!isAiSpeaking(nowElapsedMs)) return 0f
             val drain = hardwareDrain.get()
             val written = drain?.endFrame ?: writtenFrames.get()
+            if (written <= 0L) return 0f
             val player = trackRef.get() ?: return 0f
             val head = drain?.head(SystemClock.elapsedRealtimeNanos()) ?: runCatchingNonCancellation {
                 playbackHead(player)
             }.getOrDefault(written)
             val pending = written - head
-            if (pending <= 0L || pending > MAX_PLAUSIBLE_PENDING_FRAMES) return 0f
-            val slot = ((head / PLAYBACK_LEVEL_CHUNK_FRAMES.toLong()).toInt()) and PLAYBACK_LEVEL_RING_MASK
-            val level = Float.fromBits(levelRingBits.get(slot))
-            return if (level.isFinite()) level.coerceIn(0f, 1f) else 0f
+            if (pending > MAX_PLAUSIBLE_PENDING_FRAMES) return 0f
+            val clampedHead = head.coerceIn(0L, (written - 1L).coerceAtLeast(0L))
+            return computeEchoWindowPeakLevel(levelRingBits, clampedHead)
         }
+
+        fun playbackElapsedMs(nowElapsedMs: Long = SystemClock.elapsedRealtime()): Long {
+            val started = playbackStartedElapsedMs.get()
+            return if (started > 0L) (nowElapsedMs - started).coerceAtLeast(0L) else 0L
+        }
+
+        fun isBuiltInSpeakerActive(): Boolean = resolveBuiltInSpeakerActive(
+            cachedRoutedDeviceType = cachedRoutedDeviceType.get(),
+            routedToBuiltInSpeakerFallback = routedToBuiltInSpeaker.get(),
+        )
 
         override fun onAudioChunk(samples: FloatArray, sampleRate: Int, isFinal: Boolean, generation: Long) {
             val playbackGeneration = queue.current()
@@ -2594,8 +2748,10 @@ internal class OmniVoiceSession {
                                 PlaybackBuffer.Action.PAUSE -> {
                                     // Keep the remaining PCM and playback head for the next burst.
                                     checkNotNull(player).pause()
-                                    continuity.onPause(SystemClock.elapsedRealtime())
+                                    val pauseMs = SystemClock.elapsedRealtime()
+                                    continuity.onPause(pauseMs)
                                     audibleGeneration.set(-1L)
+                                    playbackPausedElapsedMs.set(pauseMs)
                                 }
                                 else -> Unit
                             }
@@ -2668,6 +2824,14 @@ internal class OmniVoiceSession {
                             val nowMs = SystemClock.elapsedRealtime()
                             continuity.onPlay(nowMs)
                             lastProgressMs = nowMs
+                            val pausedAt = playbackPausedElapsedMs.getAndSet(0L)
+                            playbackStartedElapsedMs.set(
+                                resolveResumedPlaybackStartMs(
+                                    previousStartMs = playbackStartedElapsedMs.get(),
+                                    pausedAtMs = pausedAt,
+                                    resumedAtMs = nowMs,
+                                ),
+                            )
                             audibleGeneration.set(generation.id)
                         }
                         if (pcmWritten) {
@@ -2723,6 +2887,8 @@ internal class OmniVoiceSession {
                 return
             }
             audibleGeneration.set(-1L)
+            playbackStartedElapsedMs.set(0L)
+            playbackPausedElapsedMs.set(0L)
             hardwareDrain.set(null)
             lastAudioWriteElapsedMs.set(0L)
             val baseline = underrunsAtStart
@@ -2743,8 +2909,13 @@ internal class OmniVoiceSession {
 
         private fun releaseTrack() {
             val player = trackRef.getAndSet(null)
+            val routingListener = routingListenerRef.getAndSet(null)
+            cachedRoutedDeviceType.set(AudioDeviceInfo.TYPE_UNKNOWN)
             track = null
             if (player != null) {
+                if (routingListener != null) {
+                    runCatchingNonCancellation { player.removeOnRoutingChangedListener(routingListener) }
+                }
                 try {
                     releasedUnderruns.addAndGet(player.underrunCount)
                 } finally {
@@ -2761,8 +2932,31 @@ internal class OmniVoiceSession {
         private fun openTrack(rate: Int, usage: Int): AudioTrack = createTrack(rate, usage).also {
             track = it
             trackRef.set(it)
+            val routingListener = AudioRouting.OnRoutingChangedListener { routing ->
+                val type = runCatchingNonCancellation {
+                    routing?.routedDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+                }.getOrDefault(AudioDeviceInfo.TYPE_UNKNOWN)
+                cachedRoutedDeviceType.set(type)
+            }
+            val registered = runCatchingNonCancellation {
+                it.addOnRoutingChangedListener(routingListener, mainHandler)
+                true
+            }.getOrDefault(false)
+            if (registered) {
+                routingListenerRef.set(routingListener)
+            }
+            cachedRoutedDeviceType.set(
+                runCatchingNonCancellation {
+                    it.routedDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+                }.getOrDefault(AudioDeviceInfo.TYPE_UNKNOWN),
+            )
             if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
                 routeVoiceCommToLoudspeakerIfNoHeadset(it)
+            } else {
+                val builtIn = audioManager?.let { am ->
+                    runCatchingNonCancellation { !hasExternalAudioOutput(am) }.getOrDefault(true)
+                } ?: true
+                routedToBuiltInSpeaker.set(builtIn)
             }
         }
 
@@ -2810,24 +3004,21 @@ internal class OmniVoiceSession {
         }
 
         private fun routeVoiceCommToLoudspeakerIfNoHeadset(player: AudioTrack) {
-            runCatchingNonCancellation {
-                val am = audioManager ?: return
+            val routedToSpeaker = runCatchingNonCancellation {
+                val am = audioManager ?: return@runCatchingNonCancellation false
                 val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-                val hasExternalHeadset = outputs.any { dev ->
-                    when (dev.type) {
-                        AudioDeviceInfo.TYPE_WIRED_HEADSET,
-                        AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-                        AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-                        AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-                        AudioDeviceInfo.TYPE_USB_HEADSET -> true
-                        else -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
-                            (dev.type == AudioDeviceInfo.TYPE_BLE_HEADSET ||
-                                dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
-                    }
-                }
+                val hasExternalHeadset = hasExternalAudioOutput(outputs)
+                communicationRoute.syncCommunicationRoute(hasExternalHeadset)
                 val builtinSpeaker = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
                 player.setPreferredDevice(if (hasExternalHeadset) null else builtinSpeaker)
-            }
+                cachedRoutedDeviceType.set(
+                    runCatchingNonCancellation {
+                        player.routedDevice?.type ?: AudioDeviceInfo.TYPE_UNKNOWN
+                    }.getOrDefault(AudioDeviceInfo.TYPE_UNKNOWN),
+                )
+                !hasExternalHeadset && builtinSpeaker != null
+            }.getOrDefault(false)
+            routedToBuiltInSpeaker.set(routedToSpeaker)
         }
 
         override fun close() {
@@ -2835,6 +3026,7 @@ internal class OmniVoiceSession {
             audioDeviceCallback.getAndSet(null)?.let { callback ->
                 runCatchingNonCancellation { audioManager?.unregisterAudioDeviceCallback(callback) }
             }
+            communicationRoute.exitCommunicationMode()
             queue.discard()
             LockSupport.unpark(writer)
             writer.interrupt()
@@ -3013,6 +3205,14 @@ internal class OmniVoiceSession {
         const val PLAYBACK_LEVEL_CHUNK_FRAMES = 960 // 40 ms @ 24 kHz
         const val PLAYBACK_LEVEL_RING_SIZE = 512 // 512 * 40 ms = 20.48 s power-of-2 ring
         const val PLAYBACK_LEVEL_RING_MASK = PLAYBACK_LEVEL_RING_SIZE - 1
+        // 6 * 40 ms = 240 ms echo-tail window covering HAL afLatency (~130 ms) + speaker-to-mic path.
+        const val PLAYBACK_ECHO_WINDOW_SLOTS = 6
+        // Built-in loudspeaker AEC convergence grace window on playback start.
+        const val SPEAKER_AEC_SETTLE_MS = 850L
+        // Brief micro-underrun pauses below this duration preserve settled AEC state instead of
+        // re-arming the full initial settle floor on resume.
+        const val SPEAKER_AEC_MICRO_PAUSE_RESET_MS = 1_500L
+        const val SPEAKER_INITIAL_LEVEL_FLOOR = 0.85f
         const val PLAYBACK_ACTIVE_MIN_FRAMES = 480L // 20 ms @ 24 kHz
         const val MAX_PLAUSIBLE_PENDING_FRAMES = OmniEngine.OUTPUT_SAMPLE_RATE * 12L
 
@@ -3213,11 +3413,153 @@ internal class OmniVoiceSession {
             isQuickVisionPrompt: Boolean = false,
         ): Int = if (forceScreenShareFrames || isQuickVisionPrompt) 2 else 1
 
+        @SuppressLint("InlinedApi")
+        internal fun isExternalAudioOutputDeviceType(
+            type: Int,
+            sdkInt: Int = Build.VERSION.SDK_INT,
+        ): Boolean = when (type) {
+            AudioDeviceInfo.TYPE_WIRED_HEADSET,
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
+            AudioDeviceInfo.TYPE_USB_DEVICE -> true
+            AudioDeviceInfo.TYPE_USB_HEADSET -> sdkInt >= Build.VERSION_CODES.O
+            AudioDeviceInfo.TYPE_HEARING_AID -> sdkInt >= Build.VERSION_CODES.P
+            AudioDeviceInfo.TYPE_BLE_HEADSET,
+            AudioDeviceInfo.TYPE_BLE_SPEAKER -> sdkInt >= Build.VERSION_CODES.S
+            else -> false
+        }
+
+        private fun hasExternalAudioOutput(outputs: Array<AudioDeviceInfo>): Boolean =
+            outputs.any { isExternalAudioOutputDeviceType(it.type) }
+
+        private fun hasExternalAudioOutput(am: AudioManager): Boolean =
+            hasExternalAudioOutput(am.getDevices(AudioManager.GET_DEVICES_OUTPUTS))
+
+        internal fun resolveBuiltInSpeakerActive(
+            cachedRoutedDeviceType: Int,
+            routedToBuiltInSpeakerFallback: Boolean,
+        ): Boolean = if (cachedRoutedDeviceType != AudioDeviceInfo.TYPE_UNKNOWN) {
+            cachedRoutedDeviceType == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+        } else {
+            routedToBuiltInSpeakerFallback
+        }
+
+        private fun enableSpeakerphoneCommunicationRoute(am: AudioManager): Boolean {
+            return runCatchingNonCancellation {
+                if (hasExternalAudioOutput(am)) return@runCatchingNonCancellation false
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val speaker = am.availableCommunicationDevices
+                        .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                        ?: return@runCatchingNonCancellation false
+                    am.setCommunicationDevice(speaker)
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = true
+                    true
+                }
+            }.onFailure { Log.w(TAG, "Could not set speakerphone communication route", it) }
+                .getOrDefault(false)
+        }
+
+        private fun clearSpeakerphoneCommunicationRoute(am: AudioManager) {
+            runCatchingNonCancellation {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+            }.onFailure { Log.w(TAG, "Could not clear speakerphone communication route", it) }
+        }
+
         internal fun resolveDuplexAudioUsage(useMediaAudio: Boolean): Int =
             if (useMediaAudio) AudioAttributes.USAGE_MEDIA else AudioAttributes.USAGE_VOICE_COMMUNICATION
 
         internal fun resolveDuplexVadAecEnabled(useMediaAudio: Boolean, aecAttached: Boolean): Boolean =
             !useMediaAudio && aecAttached
+
+        /**
+         * Determines whether the playback VAD guard should use the hardware-AEC threshold.
+         *
+         * Headsets/earpieces retain the AEC gate whenever hardware AEC is attached. Built-in
+         * loudspeaker playback requires both hardware AEC and an aligned speakerphone
+         * communication route, uses the conservative non-AEC guard only during the initial
+         * [SPEAKER_AEC_SETTLE_MS] HAL convergence window, and switches to the hardened steady-state
+         * AEC gate thereafter so arm's-length user barge-in still succeeds across HIGH / BALANCED / LOW.
+         */
+        internal fun resolveEffectivePlaybackVadAecEnabled(
+            useMediaAudio: Boolean,
+            aecAttached: Boolean,
+            builtInSpeaker: Boolean,
+            communicationSpeakerActive: Boolean = false,
+            playbackElapsedMs: Long = Long.MAX_VALUE,
+        ): Boolean {
+            if (!resolveDuplexVadAecEnabled(useMediaAudio, aecAttached)) return false
+            if (!builtInSpeaker) return true
+            if (!communicationSpeakerActive) return false
+            return playbackElapsedMs >= SPEAKER_AEC_SETTLE_MS
+        }
+
+        /**
+         * Preserves accumulated AEC convergence time across brief micro-underrun pauses so short
+         * rebuffers do not needlessly re-arm the full [SPEAKER_AEC_SETTLE_MS] settle floor, while
+         * still resetting cleanly on fresh turns or long pauses.
+         */
+        internal fun resolveResumedPlaybackStartMs(
+            previousStartMs: Long,
+            pausedAtMs: Long,
+            resumedAtMs: Long,
+        ): Long {
+            if (previousStartMs <= 0L) return resumedAtMs
+            if (pausedAtMs <= 0L) return previousStartMs
+            val pauseDurationMs = (resumedAtMs - pausedAtMs).coerceAtLeast(0L)
+            if (pauseDurationMs >= SPEAKER_AEC_MICRO_PAUSE_RESET_MS) {
+                return resumedAtMs
+            }
+            val priorElapsedMs = (pausedAtMs - previousStartMs).coerceAtLeast(0L)
+            return (resumedAtMs - priorElapsedMs).coerceAtLeast(1L)
+        }
+
+        /**
+         * During the first [SPEAKER_AEC_SETTLE_MS] of built-in loudspeaker playback, hold the
+         * playback echo floor high while OEM AEC adapts so the opening syllable does not trigger
+         * a self-barge-in.
+         */
+        internal fun resolveEffectivePlaybackLevel(
+            playbackLevel: Float,
+            builtInSpeaker: Boolean,
+            playbackElapsedMs: Long,
+        ): Float {
+            val clamped = if (playbackLevel.isFinite()) playbackLevel.coerceIn(0f, 1f) else 0f
+            return if (builtInSpeaker && playbackElapsedMs in 0L until SPEAKER_AEC_SETTLE_MS) {
+                maxOf(clamped, SPEAKER_INITIAL_LEVEL_FLOOR)
+            } else {
+                clamped
+            }
+        }
+
+        /**
+         * Peak normalized playback level across the trailing [PLAYBACK_ECHO_WINDOW_SLOTS]
+         * (240 ms) so speaker-to-mic acoustic latency never drops the playback guard to zero
+         * while an echo syllable is still arriving at the microphone.
+         */
+        internal fun computeEchoWindowPeakLevel(
+            levelRingBits: AtomicIntegerArray,
+            headFrame: Long,
+        ): Float {
+            val currentSlotIdx = (headFrame.coerceAtLeast(0L) / PLAYBACK_LEVEL_CHUNK_FRAMES.toLong()).toInt()
+            val windowSlots = minOf(PLAYBACK_ECHO_WINDOW_SLOTS, currentSlotIdx + 1)
+            var peak = 0f
+            for (back in 0 until windowSlots) {
+                val slot = (currentSlotIdx - back) and PLAYBACK_LEVEL_RING_MASK
+                val level = Float.fromBits(levelRingBits.get(slot))
+                if (level.isFinite() && level > peak) {
+                    peak = level
+                }
+            }
+            return peak.coerceIn(0f, 1f)
+        }
 
         @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.Q)
         internal fun shouldAllowPlaybackCapture(sdkInt: Int, usage: Int): Boolean =

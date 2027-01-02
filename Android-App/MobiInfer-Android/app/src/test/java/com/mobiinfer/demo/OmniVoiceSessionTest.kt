@@ -1,6 +1,7 @@
 package com.mobiinfer.demo
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.os.Build
 import com.sun.management.ThreadMXBean
 import java.lang.management.ManagementFactory
@@ -905,5 +906,283 @@ class OmniVoiceSessionTest {
         val recovered = queue.poll(gen3)
         assertEquals(0.9f, recovered?.samples?.firstOrNull())
         assertTrue(recovered?.isFinal == true)
+    }
+
+    @Test
+    fun builtInSpeakerBargeInGuardUsesConservativeAecDuringSettleAndHardenedAecInSteadyState() {
+        // Headsets/earpieces retain the AEC gate regardless of elapsed time or speaker route.
+        assertTrue(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = false,
+                communicationSpeakerActive = false,
+                playbackElapsedMs = 0L,
+            ),
+        )
+        // Media audio or missing hardware AEC always disables the AEC gate.
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = true,
+                aecAttached = true,
+                builtInSpeaker = false,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = 2_000L,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = false,
+                builtInSpeaker = true,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = 2_000L,
+            ),
+        )
+        // Built-in speaker with unaligned communication route stays conservative for the full turn.
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+                communicationSpeakerActive = false,
+                playbackElapsedMs = 2_000L,
+            ),
+        )
+        // Built-in speaker with aligned communication route uses conservative non-AEC only during
+        // the initial HAL convergence settle window, then switches to steady-state AEC=true.
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = 0L,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = OmniVoiceSession.SPEAKER_AEC_SETTLE_MS - 1L,
+            ),
+        )
+        assertTrue(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = OmniVoiceSession.SPEAKER_AEC_SETTLE_MS,
+            ),
+        )
+        assertTrue(
+            OmniVoiceSession.resolveEffectivePlaybackVadAecEnabled(
+                useMediaAudio = false,
+                aecAttached = true,
+                builtInSpeaker = true,
+                communicationSpeakerActive = true,
+                playbackElapsedMs = 2_000L,
+            ),
+        )
+
+        // Initial loudspeaker AEC settle grace window holds the playback level floor at 0.85f.
+        assertEquals(
+            OmniVoiceSession.SPEAKER_INITIAL_LEVEL_FLOOR,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.1f, builtInSpeaker = true, playbackElapsedMs = 0L),
+            1e-6f,
+        )
+        assertEquals(
+            OmniVoiceSession.SPEAKER_INITIAL_LEVEL_FLOOR,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.2f, builtInSpeaker = true, playbackElapsedMs = 740L),
+            1e-6f,
+        )
+        assertEquals(
+            0.95f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.95f, builtInSpeaker = true, playbackElapsedMs = 400L),
+            1e-6f,
+        )
+        assertEquals(
+            0.2f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(
+                0.2f,
+                builtInSpeaker = true,
+                playbackElapsedMs = OmniVoiceSession.SPEAKER_AEC_SETTLE_MS,
+            ),
+            1e-6f,
+        )
+        assertEquals(
+            0.2f,
+            OmniVoiceSession.resolveEffectivePlaybackLevel(0.2f, builtInSpeaker = false, playbackElapsedMs = 100L),
+            1e-6f,
+        )
+
+        // Brief micro-underruns preserve settled AEC convergence time instead of re-arming 850 ms;
+        // silent pause time does not advance the settle timer, and long pauses cleanly reset it.
+        assertEquals(
+            5_000L,
+            OmniVoiceSession.resolveResumedPlaybackStartMs(
+                previousStartMs = 0L,
+                pausedAtMs = 0L,
+                resumedAtMs = 5_000L,
+            ),
+        )
+        val microResumeStart = OmniVoiceSession.resolveResumedPlaybackStartMs(
+            previousStartMs = 1_000L,
+            pausedAtMs = 3_000L,
+            resumedAtMs = 3_300L,
+        )
+        assertEquals(2_000L, 3_300L - microResumeStart)
+        val earlyPauseResumeStart = OmniVoiceSession.resolveResumedPlaybackStartMs(
+            previousStartMs = 1_000L,
+            pausedAtMs = 1_300L,
+            resumedAtMs = 1_600L,
+        )
+        assertEquals(300L, 1_600L - earlyPauseResumeStart)
+        assertEquals(
+            4_500L,
+            OmniVoiceSession.resolveResumedPlaybackStartMs(
+                previousStartMs = 1_000L,
+                pausedAtMs = 3_000L,
+                resumedAtMs = 4_500L,
+            ),
+        )
+
+        // Echo-window peak tracks trailing 240 ms (6 slots) across afLatency and ring wrap-around.
+        val ring = java.util.concurrent.atomic.AtomicIntegerArray(OmniVoiceSession.PLAYBACK_LEVEL_RING_SIZE)
+        val chunk = OmniVoiceSession.PLAYBACK_LEVEL_CHUNK_FRAMES.toLong()
+        ring.set(510, 0.72f.toRawBits())
+        ring.set(511, 0.15f.toRawBits())
+        ring.set(0, 0.05f.toRawBits())
+        ring.set(1, 0.02f.toRawBits())
+        // At frame corresponding to slot 514 (index 2 after wrap), slot 510 is 4 slots back (within 6-slot window).
+        assertEquals(0.72f, OmniVoiceSession.computeEchoWindowPeakLevel(ring, 514L * chunk), 1e-6f)
+        // Once head moves 6 slots past slot 510 (slot 516), 0.72f expires and peak drops to 0.15f (slot 511).
+        assertEquals(0.15f, OmniVoiceSession.computeEchoWindowPeakLevel(ring, 516L * chunk), 1e-6f)
+    }
+
+    @Test
+    fun communicationRouteCoordinatorHandlesMidCallHeadsetHotSwapAndPostTeardownImmunity() {
+        var externalConnected = false
+        var enableCalls = 0
+        var clearCalls = 0
+        val coordinator = OmniVoiceSession.CommunicationRouteCoordinator(
+            hasExternalOutput = { externalConnected },
+            enableSpeakerRoute = {
+                enableCalls++
+                true
+            },
+            clearSpeakerRoute = { clearCalls++ },
+        )
+
+        // Before entering communication mode, device callbacks must not touch the route.
+        assertFalse(coordinator.syncCommunicationRoute(hasExternalHeadset = false))
+        assertEquals(0, enableCalls)
+        assertEquals(0, clearCalls)
+
+        // Call entry on built-in speaker enables speakerphone communication route once.
+        assertTrue(coordinator.enterCommunicationMode())
+        assertTrue(coordinator.communicationModeActive)
+        assertTrue(coordinator.communicationSpeakerActive)
+        assertEquals(1, enableCalls)
+        assertEquals(0, clearCalls)
+
+        // Redundant speaker sync is idempotent.
+        assertTrue(coordinator.syncCommunicationRoute(hasExternalHeadset = false))
+        assertEquals(1, enableCalls)
+
+        // Mid-call Bluetooth/wired headset attach clears speakerphone route immediately.
+        externalConnected = true
+        assertFalse(coordinator.syncCommunicationRoute(hasExternalHeadset = true))
+        assertTrue(coordinator.communicationModeActive)
+        assertFalse(coordinator.communicationSpeakerActive)
+        assertEquals(1, enableCalls)
+        assertEquals(1, clearCalls)
+
+        // Redundant headset sync does not double-clear.
+        assertFalse(coordinator.syncCommunicationRoute(hasExternalHeadset = true))
+        assertEquals(1, clearCalls)
+
+        // Mid-call headset detach restores speakerphone communication route.
+        externalConnected = false
+        assertTrue(coordinator.syncCommunicationRoute(hasExternalHeadset = false))
+        assertTrue(coordinator.communicationSpeakerActive)
+        assertEquals(2, enableCalls)
+        assertEquals(1, clearCalls)
+
+        // Call teardown clears speakerphone route and blocks late callbacks from re-enabling it.
+        assertTrue(coordinator.exitCommunicationMode())
+        assertFalse(coordinator.communicationModeActive)
+        assertFalse(coordinator.communicationSpeakerActive)
+        assertEquals(2, enableCalls)
+        assertEquals(2, clearCalls)
+
+        // Late main-thread AudioDeviceCallback after teardown must be ignored.
+        assertFalse(coordinator.syncCommunicationRoute(hasExternalHeadset = false))
+        assertFalse(coordinator.communicationModeActive)
+        assertFalse(coordinator.communicationSpeakerActive)
+        assertEquals(2, enableCalls)
+        assertEquals(2, clearCalls)
+
+        // Re-entering communication mode with a headset already attached keeps speakerphone off
+        // until the headset is removed mid-call.
+        externalConnected = true
+        assertFalse(coordinator.enterCommunicationMode())
+        assertTrue(coordinator.communicationModeActive)
+        assertFalse(coordinator.communicationSpeakerActive)
+        assertEquals(2, enableCalls)
+        assertEquals(2, clearCalls)
+
+        externalConnected = false
+        assertTrue(coordinator.syncCommunicationRoute(hasExternalHeadset = false))
+        assertEquals(3, enableCalls)
+        assertTrue(coordinator.exitCommunicationMode())
+        assertEquals(3, clearCalls)
+    }
+
+    @Test
+    fun externalAudioOutputClassificationAndCachedBuiltInSpeakerResolution() {
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADSET, 24))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_WIRED_HEADPHONES, 24))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_SCO, 24))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP, 24))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_USB_DEVICE, 24))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET, 25))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_USB_HEADSET, 26))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_HEARING_AID, 27))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_HEARING_AID, 28))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET, 30))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLE_HEADSET, 31))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLE_SPEAKER, 30))
+        assertTrue(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BLE_SPEAKER, 31))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BUILTIN_SPEAKER, 34))
+        assertFalse(OmniVoiceSession.isExternalAudioOutputDeviceType(AudioDeviceInfo.TYPE_BUILTIN_EARPIECE, 34))
+
+        assertTrue(
+            OmniVoiceSession.resolveBuiltInSpeakerActive(
+                cachedRoutedDeviceType = AudioDeviceInfo.TYPE_BUILTIN_SPEAKER,
+                routedToBuiltInSpeakerFallback = false,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveBuiltInSpeakerActive(
+                cachedRoutedDeviceType = AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                routedToBuiltInSpeakerFallback = true,
+            ),
+        )
+        assertTrue(
+            OmniVoiceSession.resolveBuiltInSpeakerActive(
+                cachedRoutedDeviceType = AudioDeviceInfo.TYPE_UNKNOWN,
+                routedToBuiltInSpeakerFallback = true,
+            ),
+        )
+        assertFalse(
+            OmniVoiceSession.resolveBuiltInSpeakerActive(
+                cachedRoutedDeviceType = AudioDeviceInfo.TYPE_UNKNOWN,
+                routedToBuiltInSpeakerFallback = false,
+            ),
+        )
     }
 }
