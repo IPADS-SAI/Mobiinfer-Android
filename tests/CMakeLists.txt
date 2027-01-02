@@ -493,6 +493,18 @@ unset(LLAMA_TEST_NAME)
 llama_build_and_test(test-mtmd-bounds.cpp)
 target_link_libraries(test-mtmd-bounds PRIVATE mtmd)
 
+# MOSS-Audio-Tokenizer (v2 / Nano) streaming 48 kHz stereo audio codec
+if (LLAMA_BUILD_TOOLS AND NOT EMSCRIPTEN)
+    add_executable(test-moss-audio-codec test-moss-audio-codec.cpp)
+    target_include_directories(test-moss-audio-codec PRIVATE
+        ${PROJECT_SOURCE_DIR}/tools/omni/moss_tts
+        ${PROJECT_SOURCE_DIR}/ggml/src)
+    target_link_libraries(test-moss-audio-codec PRIVATE moss-audio-codec ggml)
+    target_compile_features(test-moss-audio-codec PRIVATE cxx_std_17)
+    llama_test(test-moss-audio-codec)
+    set_tests_properties(test-moss-audio-codec PROPERTIES TIMEOUT 60)
+endif()
+
 # GGUF model data fetcher library for tests that need real model metadata
 # Only compile when cpp-httplib has SSL support (CPPHTTPLIB_OPENSSL_SUPPORT)
 if (TARGET cpp-httplib)
@@ -1799,6 +1811,7 @@ set(MOBI_L0_CTESTS
     test-moe-step
     test-moe-unmap-state
     test-moe-wt3-opt
+    test-moss-audio-codec
     test-mtmd-image-preproc
     test-mtmd-qwen-vl-resize
     test-mtmd-bounds
