@@ -49,6 +49,7 @@ class ChatAdapter(
     }
 
     companion object {
+        private val SPEAKING_PAYLOAD = Any()
         private const val TYPE_WELCOME = 0
         private const val TYPE_USER = 1
         private const val TYPE_AI = 2
@@ -209,6 +210,19 @@ class ChatAdapter(
     private var onImageClick: ((String) -> Unit)? = null
     private var onImageLongClick: ((String) -> Unit)? = null
     private var onCopyResponse: ((String) -> Unit)? = null
+    internal var onSpeakClick: ((ChatMessage.AiMessage) -> Unit)? = null
+    private var speakingMessageId: Long? = null
+
+    internal fun setSpeakingMessage(id: Long?) {
+        val previous = speakingMessageId
+        if (previous == id) return
+        speakingMessageId = id
+        for (changedId in listOfNotNull(previous, id)) {
+            val index = currentList.indexOfFirst { it is ChatMessage.AiMessage && it.id == changedId }
+            if (index >= 0) notifyItemChanged(index, SPEAKING_PAYLOAD)
+        }
+    }
+
     internal var onReplyFile: ((View, ChatMessage.AiMessage, String) -> Unit)? = null
     private var onImageErrorClick: ((String) -> Unit)? = null
     internal var imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null
@@ -525,6 +539,14 @@ class ChatAdapter(
                 ImageResultViewHolder(view)
             }
             else -> throw IllegalArgumentException("Unknown view type: $viewType")
+        }
+    }
+
+    override fun onBindViewHolder(holder: RecyclerView.ViewHolder, position: Int, payloads: MutableList<Any>) {
+        if (holder is AiMessageViewHolder && payloads.isNotEmpty() && payloads.all { it === SPEAKING_PAYLOAD }) {
+            holder.updateSpeakingAction(getItem(position).id)
+        } else {
+            super.onBindViewHolder(holder, position, payloads)
         }
     }
 
@@ -1032,6 +1054,7 @@ class ChatAdapter(
         private val layoutActions: View = itemView.findViewById(R.id.layout_ai_actions)
         private val btnCopyResponse: MaterialButton = itemView.findViewById(R.id.btn_copy_response)
         private val btnCopyCode: MaterialButton = itemView.findViewById(R.id.btn_copy_code)
+        private val btnSpeak: android.widget.ImageButton = itemView.findViewById(R.id.btn_speak_response)
         private val btnReplyFile: View = itemView.findViewById(R.id.btn_reply_file)
         private val btnStop: MaterialButton = itemView.findViewById(R.id.btn_stop_generating)
         private val layoutThinking: View = itemView.findViewById(R.id.layout_thinking)
@@ -1392,6 +1415,15 @@ class ChatAdapter(
                 tvText.visibility = View.GONE
             }
             updateCopyActions(answer, isGenerating)
+            if (row != null && !isGenerating && !row.isLoadingPlaceholder && !row.waitingForImage &&
+                !answer.isNullOrBlank() && onSpeakClick != null
+            ) {
+                updateSpeakingAction(row.id)
+                btnSpeak.visibility = View.VISIBLE
+                btnSpeak.setOnClickListener { onSpeakClick?.invoke(row) }
+            } else {
+                clearSpeakAction()
+            }
             val exportMarkdown = if (row != null && answer != null && onReplyFile != null) {
                 ReplyMarkdown.extract(row, answer)
             } else {
@@ -1455,6 +1487,19 @@ class ChatAdapter(
             )
         }
 
+        internal fun updateSpeakingAction(id: Long) {
+            val speaking = speakingMessageId == id
+            btnSpeak.setImageResource(if (speaking) R.drawable.ic_stop_circle else R.drawable.ic_volume_up)
+            btnSpeak.contentDescription = itemView.context.getString(
+                if (speaking) R.string.read_aloud_stop else R.string.read_aloud_action,
+            )
+        }
+
+        private fun clearSpeakAction() {
+            btnSpeak.visibility = View.GONE
+            btnSpeak.setOnClickListener(null)
+        }
+
         private fun clearReplyFileAction() {
             btnReplyFile.tag = null
             btnReplyFile.visibility = View.GONE
@@ -1463,6 +1508,7 @@ class ChatAdapter(
 
         private fun clearCopyActions() {
             clearReplyFileAction()
+            clearSpeakAction()
             layoutActions.visibility = View.GONE
             btnCopyResponse.setOnClickListener(null)
             btnCopyCode.visibility = View.GONE

@@ -38,6 +38,7 @@ import androidx.core.view.accessibility.AccessibilityNodeInfoCompat.Accessibilit
 import androidx.core.view.isVisible
 import androidx.core.view.updatePadding
 import androidx.drawerlayout.widget.DrawerLayout
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.withStarted
@@ -63,6 +64,34 @@ import kotlinx.coroutines.withContext
 import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
+
+    private val readAloud by lazy {
+        ChatReadAloudController(
+            scope = lifecycleScope,
+            system = SystemTtsSpeaker(this),
+            neural = VoxCpmStreamingSpeaker(applicationContext) {
+                promptExecutionCoordinatorIfReady()?.isGenerating == true
+            },
+            engine = { ModelPrefsStore.getReadAloudEngine(this) },
+            autoEnabled = { ModelPrefsStore.getReadAloudAutoSpeak(this) },
+            rate = { ModelPrefsStore.getReadAloudSpeechRate(this) },
+            codeCue = getString(R.string.read_aloud_code_cue),
+            tableCue = getString(R.string.read_aloud_table_cue),
+            onFallback = { reason ->
+                val message = when (reason) {
+                    VoxCpmFallback.NOT_INSTALLED -> R.string.read_aloud_fallback_missing
+                    VoxCpmFallback.BUSY -> R.string.read_aloud_fallback_busy
+                    VoxCpmFallback.UNAVAILABLE -> R.string.read_aloud_fallback_unavailable
+                }
+                Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+            },
+            onError = { Toast.makeText(this, it, Toast.LENGTH_SHORT).show() },
+            playbackError = getString(R.string.read_aloud_playback_error),
+        )
+    }
+
+    private fun canReadAloud() =
+        lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && !isFinishing && !isOmniCallActive()
 
     private lateinit var recyclerChat: RecyclerView
     private lateinit var chatAdapter: ChatAdapter
@@ -619,6 +648,8 @@ class MainActivity : AppCompatActivity() {
             expectedChatSystemPrompt = ::expectedChatSystemPrompt,
             chatSystemPrompt = ::chatSystemPrompt,
             onFormatStreamError = ::formatStreamErrorMessage,
+            onOutgoingTurn = { readAloud.stop() },
+            onReplyCompleted = { id, text -> if (canReadAloud()) readAloud.speakIfAutoEnabled(id, text) },
         )
     }
     private val promptExecutionCoordinator: ChatPromptExecutionCoordinator by promptExecutionCoordinatorDelegate
@@ -1000,6 +1031,12 @@ class MainActivity : AppCompatActivity() {
             onStreamingRender = ::followStreamingIfAtBottom,
         )
         chatAdapter.setCallRecapAction(::runRecapAction)
+        chatAdapter.onSpeakClick = { item ->
+            if (canReadAloud()) readAloud.toggleSpeak(item.id, item.text)
+        }
+        lifecycleScope.launch {
+            readAloud.speakingMessageId.collect(chatAdapter::setSpeakingMessage)
+        }
         lifecycleScope.launch {
             combine(
                 LlamaEngine.backendProbedFlow,
@@ -1143,6 +1180,7 @@ class MainActivity : AppCompatActivity() {
         restoreContext: Boolean,
         isFreshDraft: Boolean = false
     ) {
+        readAloud.stop()
         // Switching conversations must abort the in-flight generation; otherwise
         // it keeps running against a cleared message list (wasted compute, and
         // the new chat's input stays disabled until it finishes). The draw goes
@@ -2804,6 +2842,7 @@ class MainActivity : AppCompatActivity() {
             requestOmniProjection.launch(projection.createScreenCaptureIntent())
             return
         }
+        readAloud.stop()
         hideComposerKeyboard()
         val conversation = ensureCurrentConversationId()
         omniConversationId = conversation
@@ -2819,6 +2858,7 @@ class MainActivity : AppCompatActivity() {
         if (isBusy()) return
         val model = LlamaEngine.getSelectedModel(applicationContext)
         if (!model.isOmni || !model.checkActivation(this)) return
+        readAloud.stop()
         etInput.clearFocus()
         (getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
             .hideSoftInputFromWindow(etInput.windowToken, 0)
@@ -3180,6 +3220,7 @@ class MainActivity : AppCompatActivity() {
             is ComposerSendAction.SendImageGeneration -> {
                 if (!selected.checkActivation(this)) return
                 if (!imageToolCoordinator.checkImageActivation()) return
+                readAloud.stop()
                 clearStagedImage()
                 imageToolCoordinator.beginImageGeneration(action.prompt)
                 return
@@ -3187,6 +3228,7 @@ class MainActivity : AppCompatActivity() {
             is ComposerSendAction.SendStagedImage -> {
                 if (!selected.checkActivation(this)) return
                 val consumed = imageAttachmentCoordinator.consumeForSend() ?: return
+                readAloud.stop()
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
                     LlamaEngine.getMaxContextSize(applicationContext)
@@ -3209,6 +3251,7 @@ class MainActivity : AppCompatActivity() {
             }
             is ComposerSendAction.SendTextOrDocument -> {
                 if (!selected.checkActivation(this)) return
+                readAloud.stop()
                 val effectiveDoc = currentDoc?.refitToContext(
                     LlamaEngine.getContextSize(applicationContext),
                     LlamaEngine.getMaxContextSize(applicationContext)
@@ -3575,6 +3618,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onStop() {
+        readAloud.stop()
         omniCallSheet?.dismiss()
         releaseHeldVoiceTurn(discard = true)
         if (liveCameraSheetDelegate.isInitialized()) liveCameraSheetController.dismiss()
@@ -3591,6 +3635,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        readAloud.release()
         omniCallSheet?.dismiss()
         cancelHeldVoiceSession()
         val destroyStopPlan = MainActivityLifecycleGuard.planDestroyStops(isFinishing = isFinishing)

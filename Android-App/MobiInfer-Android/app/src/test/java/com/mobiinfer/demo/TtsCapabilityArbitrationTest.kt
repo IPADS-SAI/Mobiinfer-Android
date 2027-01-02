@@ -428,4 +428,81 @@ class TtsCapabilityArbitrationTest {
         )
         assertEquals(R.string.model_activation_temporary, TtsActivity.resolveArbitrationFeedbackRes(llmBusy))
     }
+
+    private fun testTtsModel(): ModelInfo = localModelInfo(
+        id = "voxcpm2",
+        displayName = "VoxCPM2 (Q8_0, Local)",
+        ggufFileName = "VoxCPM2-BaseLM-Q8_0.gguf",
+        localRelativePath = "speech/VoxCPM2-BaseLM-Q8_0.gguf",
+        ggufBytes = 512L * 1024L * 1024L,
+        totalBytes = 1024L * 1024L * 1024L,
+        quant = "Q8_0",
+        architecture = "minicpm4",
+        acousticFileName = "VoxCPM2-Acoustic-F16.gguf",
+    )
+
+    @Test
+    fun readAloudSkipsPeerEvictionWithoutRecordingSessionFault() = runBlocking {
+        val ttsModel = testTtsModel()
+        val faults = EngineCapabilityArbitrator.SessionFaultTracker()
+        var evictCalls = 0
+        var initCalls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime(ramBytes = 12_000_000_000L) },
+            sessionFaults = faults,
+            activeStacks = { EngineCapabilityArbitrator.ActiveStacksSnapshot(llmLoaded = true) },
+            evictIdlePeers = { evictCalls++; true },
+            initOmni = { _, _ -> initCalls++; true },
+        )
+        try {
+            assertFalse(engine.loadReadAloudModel(ttsModel))
+            assertEquals(0, evictCalls)
+            assertEquals(0, initCalls)
+            assertFalse(engine.isLoaded)
+            assertEquals(
+                EngineCapabilityArbitrator.DecisionStatus.EVICT_IDLE_PEER_FIRST,
+                engine.lastArbitrationDecision?.status,
+            )
+            assertTrue("Declining peer eviction for read-aloud must not record a TTS fault", faults.isEmpty())
+            assertFalse("Declining peer eviction should not enter Error state", engine.state.value is TtsState.Error)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun readAloudLoadsAndUnloadsWithoutDisplacingDedicatedTtsSession() = runBlocking {
+        val ttsModel = testTtsModel()
+        var initCalls = 0
+        var freeCalls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            modelPaths = {
+                TtsEngine.ModelPaths(
+                    modelId = ttsModel.id,
+                    baseLmPath = "/virtual/baselm.gguf",
+                    acousticPath = "/virtual/acoustic.gguf",
+                )
+            },
+            initOmni = { _, _ -> initCalls++; true },
+            freeOmni = { freeCalls++ },
+        )
+        try {
+            assertTrue(engine.loadReadAloudModel(ttsModel))
+            assertEquals(1, initCalls)
+            assertTrue(engine.isLoaded)
+            engine.unloadReadAloudModel(ttsModel.id)
+            assertEquals(1, freeCalls)
+            assertFalse(engine.isLoaded)
+
+            // Dedicated screen owns the loaded model; unloadReadAloudModel must not release it.
+            assertTrue(engine.loadModel())
+            assertEquals(2, initCalls)
+            engine.unloadReadAloudModel(ttsModel.id)
+            assertEquals(1, freeCalls)
+            assertTrue(engine.isLoaded)
+        } finally {
+            engine.destroy()
+        }
+    }
 }

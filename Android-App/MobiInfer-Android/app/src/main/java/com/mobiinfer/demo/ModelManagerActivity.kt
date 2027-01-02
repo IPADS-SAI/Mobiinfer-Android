@@ -119,6 +119,7 @@ class ModelManagerActivity : AppCompatActivity() {
     }
 
     private val modelStoragePicker = ModelStoragePicker(this)
+    private lateinit var readAloudSettings: ReadAloudSettingsController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -137,6 +138,7 @@ class ModelManagerActivity : AppCompatActivity() {
             modelStoragePicker.openSettings()
         }
         refreshModelStorageDescription()
+        readAloudSettings = ReadAloudSettingsController(this)
         updateWindowOrientation(resources.configuration)
         findViewById<AdaptiveColumnLayout>(R.id.model_manager_column).maxWidthDp = 720
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -2664,6 +2666,7 @@ class ModelManagerActivity : AppCompatActivity() {
         super.onResume()
         refreshModelStorageDescription()
         if (localeSync.syncOnResume(this)) return
+        readAloudSettings.refreshAvailability()
         // Keep the loaded model on standalone thresholds while Model Manager is
         // foregrounded in full-screen, or co-resident when in split/multi-window.
         val multiWindow = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInMultiWindowMode

@@ -108,6 +108,29 @@ class ModelPrefsStoreTest {
     }
 
     @Test
+    fun readAloudPreferencesDefaultPersistAndClamp() {
+        val prefs = FakeSharedPreferences()
+        assertEquals(ChatReadAloudEngine.SYSTEM, ModelPrefsStore.getReadAloudEngine(prefs))
+        assertFalse(ModelPrefsStore.getReadAloudAutoSpeak(prefs))
+        assertEquals(1f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        ModelPrefsStore.setReadAloudEngine(prefs, ChatReadAloudEngine.VOXCPM)
+        ModelPrefsStore.setReadAloudAutoSpeak(prefs, true)
+        ModelPrefsStore.setReadAloudSpeechRate(prefs, 1.25f)
+        assertEquals("voxcpm", prefs.data[ModelPrefsStore.KEY_READ_ALOUD_ENGINE])
+        assertEquals(ChatReadAloudEngine.VOXCPM, ModelPrefsStore.getReadAloudEngine(prefs))
+        assertTrue(ModelPrefsStore.getReadAloudAutoSpeak(prefs))
+        assertEquals(1.25f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        ModelPrefsStore.setReadAloudSpeechRate(prefs, -1f)
+        assertEquals(0.6f, prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE])
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE] = 3f
+        assertEquals(2f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_SPEECH_RATE] = Float.NaN
+        assertEquals(1f, ModelPrefsStore.getReadAloudSpeechRate(prefs))
+        prefs.data[ModelPrefsStore.KEY_READ_ALOUD_ENGINE] = "unknown"
+        assertEquals(ChatReadAloudEngine.SYSTEM, ModelPrefsStore.getReadAloudEngine(prefs))
+    }
+
+    @Test
     fun nonPositiveLegacyValuesMigrateToDefaultsAndPositiveChoicesSurvive() {
         for (legacy in listOf(0, -1)) {
             val prefs = FakeSharedPreferences()

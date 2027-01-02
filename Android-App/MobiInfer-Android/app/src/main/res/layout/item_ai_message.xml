@@ -243,7 +243,7 @@
 
     <LinearLayout
         android:id="@+id/layout_ai_actions"
-        android:layout_width="wrap_content"
+        android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:layout_marginStart="4dp"
         android:layout_marginTop="2dp"
@@ -255,10 +255,10 @@
             android:id="@+id/btn_copy_response"
             android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:minWidth="0dp"
-            android:minHeight="36dp"
+            android:minHeight="48dp"
             android:paddingStart="8dp"
             android:paddingTop="4dp"
             android:paddingEnd="10dp"
@@ -275,9 +275,11 @@
         <com.google.android.material.button.MaterialButton
             android:id="@+id/btn_organize_call_recap"
             style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
+            android:layout_weight="1"
             android:layout_height="wrap_content"
             android:minWidth="0dp"
+            android:minHeight="48dp"
             android:text="@string/omni_meeting_minutes_organize"
             android:textSize="12sp"
             android:visibility="gone" />
@@ -286,10 +288,10 @@
             android:id="@+id/btn_copy_code"
             android:layout_weight="1"
             style="@style/Widget.Material3.Button.TextButton"
-            android:layout_width="wrap_content"
+            android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:minWidth="0dp"
-            android:minHeight="36dp"
+            android:minHeight="48dp"
             android:paddingStart="8dp"
             android:paddingTop="4dp"
             android:paddingEnd="10dp"
@@ -313,6 +315,17 @@
             android:padding="14dp"
             android:visibility="gone"
             app:srcCompat="@drawable/ic_share"
+            app:tint="?attr/colorPrimary" />
+
+        <androidx.appcompat.widget.AppCompatImageButton
+            android:id="@+id/btn_speak_response"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="?attr/selectableItemBackgroundBorderless"
+            android:contentDescription="@string/read_aloud_action"
+            android:padding="12dp"
+            android:visibility="gone"
+            app:srcCompat="@drawable/ic_volume_up"
             app:tint="?attr/colorPrimary" />
 
     </LinearLayout>

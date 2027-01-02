@@ -64,6 +64,8 @@ internal class ChatPromptExecutionCoordinator(
     private val expectedChatSystemPrompt: () -> String,
     private val chatSystemPrompt: () -> String,
     private val onFormatStreamError: (Throwable) -> String,
+    private val onOutgoingTurn: () -> Unit,
+    private val onReplyCompleted: (Long, String) -> Unit,
 ) {
     var generationJob: Job? = null
     var activeReplyMessageId: Long? = null
@@ -387,6 +389,7 @@ internal class ChatPromptExecutionCoordinator(
         attachedDoc: DocumentTextExtractor.ExtractedDocument? = null,
         promptOverride: String? = null,
     ) {
+        onOutgoingTurn()
         scrollAnchorController.resetForNewOutgoingTurn()
         etInput.clearFocus()
         (activity.getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager)
@@ -647,6 +650,7 @@ internal class ChatPromptExecutionCoordinator(
                     if (!activity.isDestroyed && !activity.isFinishing) {
                         onRefreshConversationList()
                         if (!isBusy()) onEnableInput(true) else onRefreshSendButtonState()
+                        if (replyComplete) onReplyCompleted(aiMsgId, visible)
                     }
                 }
             }
