@@ -219,6 +219,38 @@ if(NOT ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_krea2_fusion.cpp" AN
     add_test(NAME test-krea2-fusion COMMAND test-krea2-fusion)
 endif()
 
+if(NOT ANDROID AND TARGET ggml)
+    add_executable(test-dit-galloc EXCLUDE_FROM_ALL test_dit_galloc.cpp)
+    target_compile_features(test-dit-galloc PRIVATE cxx_std_17)
+    target_compile_definitions(test-dit-galloc PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-dit-galloc PRIVATE "${SDCPP_SOURCE_DIR}/ggml/src")
+    target_link_libraries(test-dit-galloc PRIVATE ggml)
+    add_test(NAME test-dit-galloc COMMAND test-dit-galloc)
+endif()
+
+if(NOT ANDROID AND TARGET ggml)
+    add_executable(test-h3-dit-qk-chain EXCLUDE_FROM_ALL test_h3_dit_qk_chain_match.cpp)
+    target_compile_definitions(test-h3-dit-qk-chain PRIVATE GGML_MAX_NAME=160)
+    target_include_directories(test-h3-dit-qk-chain PRIVATE
+        "${SDCPP_SOURCE_DIR}/include"
+        "${SDCPP_SOURCE_DIR}/src"
+        "${SDCPP_SOURCE_DIR}/src/core"
+        "${SDCPP_SOURCE_DIR}/thirdparty"
+        "${SDCPP_SOURCE_DIR}/ggml/src"
+        "${SDCPP_SOURCE_DIR}/ggml/src/ggml-hexagon")
+    target_link_libraries(test-h3-dit-qk-chain PRIVATE stable-diffusion ggml)
+    add_test(NAME test-h3-dit-qk-chain COMMAND test-h3-dit-qk-chain)
+
+    if(BUILD_TESTING AND EXISTS "$ENV{HEXAGON_TOOLS_ROOT}/Tools/bin/hexagon-sim")
+        add_test(NAME test-h3-dit-qk-rope-sim
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-h3-dit-qk-rope-sim-test.sh"
+                --sdcpp-dir "${SDCPP_SOURCE_DIR}" v79)
+        add_test(NAME test-h3-dit-lora-mm-add-sim
+            COMMAND bash "${CMAKE_CURRENT_SOURCE_DIR}/run-h3-d10-lora-mm-add-sim-test.sh"
+                --sdcpp-dir "${SDCPP_SOURCE_DIR}" v79)
+    endif()
+endif()
+
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/test_minimax_h3_regression.cpp" AND TARGET ggml)
     add_executable(test-minimax-h3-regression EXCLUDE_FROM_ALL test_minimax_h3_regression.cpp)
     target_compile_definitions(test-minimax-h3-regression PRIVATE GGML_MAX_NAME=160)

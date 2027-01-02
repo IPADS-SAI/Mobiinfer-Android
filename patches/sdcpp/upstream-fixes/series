@@ -3,3 +3,4 @@ sdcpp-io-tokenizer-and-cores.patch
 reproducible-build-paths.patch
 ggml-backend-checked-sync.patch
 ggml-backend-preserve-intermediates.patch
+ggml-alloc-per-chunk-reuse.patch

@@ -1,8 +1,8 @@
 {
   "lock_version": 2,
   "layer_id": "sdcpp-pipeline",
-  "layer_toml_sha256": "96058ce6e177bdacff02a1c0a43a9ecd49b6ee557da5f620a6798004b0479054",
-  "series_sha256": "18d6f047c6de7f6089abb732a6374e0016562aa3d4616a60bbda96f86faeeb51",
+  "layer_toml_sha256": "833ee60eb9ca7693976379fe7e3f274ea501b8977c5c25785cf2305e5ee10476",
+  "series_sha256": "b6525979d7864174d25552018db681a6b20fa46552b340012e9638b8739e4929",
   "patches": [
     {
       "name": "sd-runtime-and-memory.patch",
@@ -35,6 +35,10 @@
     {
       "name": "sd-pipeline-video-progress-stages.patch",
       "sha256": "468d47a420e744a5dc6cc1c9502ef278ab5e45a8bc2d43bc94e0a49425a479e9"
+    },
+    {
+      "name": "sd-dit-graph-cut-cache-and-lora-optimizations.patch",
+      "sha256": "d095ce81813cb6fe2f871da31ca6840ad28984205470cb8135c791f9a3bf19ae"
     }
   ],
   "overlays": [
@@ -77,6 +81,11 @@
       "path": "src/core/te_weight_prefetch.h",
       "mode": "100644",
       "sha256": "1dc6852530310ab3cbe276e902b6e8169419d98816f3354bbefbcd764e9efd32"
+    },
+    {
+      "path": "src/core/tensor_half_swap.h",
+      "mode": "100644",
+      "sha256": "e2e964784fd3acabbb195546013a7246e7c5d93a0c7f4ffb7d2a28323cab8370"
     },
     {
       "path": "src/core/vae_weight_prefetch.cpp",
