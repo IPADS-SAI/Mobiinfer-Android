@@ -19,6 +19,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.job
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
@@ -212,7 +215,7 @@ internal class ImageToolCoordinator(
         private set
 
     val isActive: Boolean
-        get() = imageJob?.isActive == true
+        get() = imageJob?.isCompleted == false
 
     /**
      * Stops an in-flight draw. Never call this from inside the image job: the
@@ -229,8 +232,12 @@ internal class ImageToolCoordinator(
         job.cancel()
     }
 
+    fun stopGeneration() {
+        imageJob?.cancel()
+    }
+
     fun destroyIfIdle() {
-        if (imageJob?.isActive != true) {
+        if (!isActive) {
             imageWorkScope.cancel()
         }
     }
@@ -250,6 +257,7 @@ internal class ImageToolCoordinator(
             }
         }
         imageJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.IMAGE, job)
         job.start()
         return job
     }
@@ -298,7 +306,7 @@ internal class ImageToolCoordinator(
     }
 
     private fun isImageGenerationBusy(): Boolean =
-        imageJob?.isActive == true ||
+        isActive ||
             imageStackCoordinator.isGenerating ||
             ImageLocalApiController.isBusy ||
             ImageLocalApiController.isInteractiveEngineActive() ||
@@ -312,7 +320,11 @@ internal class ImageToolCoordinator(
             ImageActivation.CHECKING -> R.string.toast_please_wait_model
             ImageActivation.UNAVAILABLE -> R.string.imagegen_backend_unavailable
         }
-        Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        if (!activity.isDestroyed && !activity.isFinishing &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+        ) {
+            Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
+        }
         return false
     }
 
@@ -433,6 +445,7 @@ internal class ImageToolCoordinator(
                         outcome.value ?: return@draw
                     }
                 }
+                coroutineContext.ensureActive()
                 if (!owns(work)) return@draw
                 if (usedSeed == null) {
                     val appError = AppErrorFormatter.classifyImageGenError(imageEngine.lastError, isInit = false)
@@ -453,11 +466,7 @@ internal class ImageToolCoordinator(
                     requestedByModel = false, isReseed = requestOverride != null,
                 )
             } catch (e: CancellationException) {
-                // Selecting another model during preparation invalidates this
-                // redraw without necessarily leaving its conversation.
-                if (requestOverride != null && canUpdateUi(work)) {
-                    failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
-                }
+                failImageResult(work, resultId, activity.getString(R.string.error_image_generation_cancelled))
                 throw e
             } catch (e: Exception) {
                 Log.e(TAG, "Image generation failed", e)
@@ -839,7 +848,7 @@ internal class ImageToolCoordinator(
         // runs inside it.
         onCancelActiveGeneration()
         ImageLocalApiController.beginInteractiveEngineSession()
-        var cancelledInDraw = false
+        val job = currentCoroutineContext().job
         val drawResult: Pair<ImageEngine, Long?>? = try {
             val outcome = try {
                 // Preparation and generation run detached under one continuous
@@ -853,13 +862,13 @@ internal class ImageToolCoordinator(
                         statusMessageId = aiMsgId,
                         loadToken = work.token,
                         allowDownload = downloadDecision.allowDownload,
-                        isCurrent = { canUpdateUi(work) },
+                        isCurrent = { job.isActive && canUpdateUi(work) },
                         onPreparationStatus = { status ->
                             drawUi.setPreparationLabel(status)
                             onUpdateAiStatus(aiMsgId, status)
                         },
                     ) { preparedEngine ->
-                        if (!canUpdateUi(work)) {
+                        if (!job.isActive || !canUpdateUi(work)) {
                             drawUi.stop()
                             return@withPreparedImageEngine null
                         }
@@ -901,7 +910,9 @@ internal class ImageToolCoordinator(
                 // failed", and only the log can tell them apart.
                 CriticalLog.log("image", "tool preparation cancelled: ${e.message}")
                 drawUi.stop()
-                cancelledInDraw = true
+                val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+                failImageResult(work, resultId, cancelled)
+                finishUnavailableImageReply(work, aiMsgId, cancelled)
                 null
             } catch (e: Exception) {
                 Log.e(TAG, "Image tool: preparation failed", e)
@@ -915,8 +926,12 @@ internal class ImageToolCoordinator(
                     // so the wait was visible). Nothing else will stop it on this path.
                     drawUi.stop()
                     if (canUpdateUi(work)) {
-                        val reason = imageStackCoordinator.lastImagePreparationError
-                            ?: activity.getString(R.string.image_generate_failed)
+                        val reason = resolveToolPreparationFailureReason(
+                            jobActive = job.isActive,
+                            lastPreparationError = imageStackCoordinator.lastImagePreparationError,
+                            cancelledMessage = activity.getString(R.string.error_image_generation_cancelled),
+                            genericFailureMessage = activity.getString(R.string.image_generate_failed),
+                        )
                         failImageResult(work, resultId, reason)
                         finishUnavailableImageReply(work, aiMsgId, reason)
                     }
@@ -927,14 +942,18 @@ internal class ImageToolCoordinator(
         } finally {
             ImageLocalApiController.endInteractiveEngineSession()
         }
-        if (drawResult == null) {
+        if (!job.isActive) {
+            val cancelled = activity.getString(R.string.error_image_generation_cancelled)
+            failImageResult(work, resultId, cancelled)
+            finishUnavailableImageReply(work, aiMsgId, cancelled)
+        }
+        if (drawResult == null || !job.isActive) {
             withContext(NonCancellable) {
                 releaseToolImageContextIfAllowed(
-                    imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
+                    drawResult?.first ?: imageStackCoordinator.imageEngine ?: ImageEngine.getInstanceOrNull(),
                     forceEvenIfApiRunning = false,
                 )
             }
-            if (cancelledInDraw) return false
             return false
         }
         val (imageEngine, usedSeed) = drawResult
@@ -994,6 +1013,9 @@ internal class ImageToolCoordinator(
                 // is the same cost the other direction already pays.
                 releaseToolImageContextIfAllowed(imageEngine, forceEvenIfApiRunning = true)
                 reloadChatModel(work)
+            } catch (e: CancellationException) {
+                finishUnavailableImageReply(work, aiMsgId, activity.getString(R.string.reply_stopped))
+                throw e
             } finally {
                 isQuietReload = false
                 reloadStatusMessageId = null
@@ -1077,46 +1099,52 @@ internal class ImageToolCoordinator(
 
     /** Streams the model's follow-up message into [aiMsgId]. */
     private fun streamChatContinuation(work: ImageWork, aiMsgId: Long, prompt: String) {
-        setGenerationJob(
-            activity.lifecycleScope.launch(Dispatchers.Default) {
-                val selfJob = coroutineContext[Job]
-                val text = StringBuilder()
-                val completion = ReplyCompletion()
-                var completed = false
-                try {
-                    val failure = engineProvider().streamChatPrompt(prompt, predictLength = 160, completion = completion)
-                        .collectImageContinuation { token ->
-                            text.append(token)
-                            withContext(Dispatchers.Main) {
-                                if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true, false)
-                            }
-                        }
-                    if (failure == null) {
-                        completed = completion.confirmed
-                    } else {
-                        Log.e(TAG, "Continuation failed", failure)
+        val job = activity.lifecycleScope.launch(Dispatchers.Default, start = CoroutineStart.LAZY) {
+            val selfJob = coroutineContext[Job]
+            val text = StringBuilder()
+            val completion = ReplyCompletion()
+            var completed = false
+            try {
+                val failure = engineProvider().streamChatPrompt(prompt, predictLength = 160, completion = completion)
+                    .collectImageContinuation { token ->
+                        text.append(token)
                         withContext(Dispatchers.Main) {
-                            if (generationJobProvider() === selfJob && canUpdateUi(work)) {
-                                Toast.makeText(activity, onFormatStreamError(failure), Toast.LENGTH_LONG).show()
-                            }
+                            if (canUpdateUi(work)) onSetAiText(aiMsgId, ImageTool.strip(text.toString()), true, false)
                         }
                     }
-                } finally {
-                    // Stop cancels the stream. A chat switch also replaces its owner.
-                    withContext(NonCancellable + Dispatchers.Main) {
-                        if (generationJobProvider() !== selfJob || !canUpdateUi(work)) return@withContext
-                        setGenerationJob(null)
-                        onUpdateAiStatus(aiMsgId, null)
-                        val answer = ImageTool.strip(text.toString())
-                        val reply = answer.ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
-                        onSetAiText(aiMsgId, reply, false, completed && selfJob?.isActive == true && answer.isNotBlank())
-                        onEnableInput(true)
-                        onPersistConversation()
-                        onRefreshConversationList()
+                if (failure == null) {
+                    completed = completion.confirmed
+                } else {
+                    Log.e(TAG, "Continuation failed", failure)
+                    withContext(Dispatchers.Main) {
+                        if (generationJobProvider() === selfJob && canUpdateUi(work) &&
+                            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                        ) {
+                            Toast.makeText(activity, onFormatStreamError(failure), Toast.LENGTH_LONG).show()
+                        }
                     }
                 }
+            } finally {
+                // Stop cancels the stream. A chat switch also replaces its owner.
+                withContext(NonCancellable + Dispatchers.Main) {
+                    if (generationJobProvider() !== selfJob || !canUpdateUi(work)) return@withContext
+                    setGenerationJob(null)
+                    onUpdateAiStatus(aiMsgId, null)
+                    val answer = ImageTool.strip(text.toString())
+                    val reply = answer.ifBlank { activity.getString(R.string.tool_image_done_no_reply) }
+                    onSetAiText(aiMsgId, reply, false, completed && selfJob?.isActive == true && answer.isNotBlank())
+                    onEnableInput(true)
+                    onPersistConversation()
+                    onRefreshConversationList()
+                }
             }
-        )
+        }
+        setGenerationJob(job)
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.CHAT, job) {
+            if (job.isActive) engineProvider().cancelGeneration()
+            job.cancel()
+        }
+        job.start()
     }
 
     internal data class CompletedDraw(
@@ -1134,6 +1162,15 @@ internal class ImageToolCoordinator(
         private val lastImageGenerationToken = AtomicLong()
     }
 }
+
+internal fun resolveToolPreparationFailureReason(
+    jobActive: Boolean,
+    lastPreparationError: String?,
+    cancelledMessage: String,
+    genericFailureMessage: String,
+): String =
+    if (!jobActive) cancelledMessage
+    else lastPreparationError ?: genericFailureMessage
 
 internal fun closePendingImageReply(
     messages: MutableList<ChatMessage>,

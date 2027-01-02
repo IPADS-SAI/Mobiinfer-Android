@@ -213,6 +213,15 @@
         </service>
 
         <service
+            android:name=".GenerationForegroundService"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep active on-device AI inference running when app is minimized" />
+        </service>
+
+        <service
             android:name=".HtpLifecycleGuardService"
             android:exported="false"
             android:stopWithTask="false" />

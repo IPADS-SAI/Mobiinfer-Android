@@ -13,6 +13,17 @@ import org.junit.Test
 class MainActivityLifecycleGuardTest {
 
     @Test
+    fun planDestroyStopsCancelsChatUnconditionallyAndImageOnlyWhenFinishing() {
+        val recreating = MainActivityLifecycleGuard.planDestroyStops(isFinishing = false)
+        assertTrue(recreating.stopChatGeneration)
+        assertFalse(recreating.stopImageGeneration)
+
+        val finishing = MainActivityLifecycleGuard.planDestroyStops(isFinishing = true)
+        assertTrue(finishing.stopChatGeneration)
+        assertTrue(finishing.stopImageGeneration)
+    }
+
+    @Test
     fun shouldDestroySharedEngineOnlyOnFinalUserExit() {
         // True final exit: last instance, finishing, not config change, not locale restart.
         assertTrue(

@@ -5,12 +5,14 @@ import android.os.SystemClock
 import android.view.View
 import android.widget.EditText
 import androidx.lifecycle.Lifecycle
+import androidx.recyclerview.widget.RecyclerView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collect
@@ -33,12 +35,8 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Device coverage for C13/C17 chat lifecycle:
- * - streaming generation cancelled by Activity background must unwind once,
- * - returning to foreground allows a clean resubmit without stale tokens or overlap,
- * - the split-screen callback is the control and must not cancel the stream,
- * - activity recreation restores the interrupted and completed replies exactly once,
- * - repeated cancel/destroy calls must remain no-ops.
+ * Device coverage for background streaming, persisted replies, explicit Stop,
+ * and cancellation when the Activity finishes.
  *
  * The streaming case needs an awake, unlocked display and installed app model weights.
  * Missing model weights skip the device case. Pressure queue lifecycle behavior
@@ -48,7 +46,7 @@ import java.util.concurrent.atomic.AtomicReference
 class ChatBackgroundCancelTest {
 
     @Test
-    fun deviceBackgroundCancelAndResumeAreSingleShot() {
+    fun deviceGenerationContinuesInBackgroundAndStopUnwindsOnce() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val engine = LlamaEngine.getInstance(context)
@@ -139,7 +137,7 @@ class ChatBackgroundCancelTest {
             engine.cancelGeneration()
             assertEquals(LlamaState.ModelReady, engine.state.value)
 
-            // 2) Activity-driven stream: split-screen control, background cancel, foreground resubmit.
+            // 2) Activity-driven stream: split-screen control and background completion.
             scenario = ActivityScenario.launch(MainActivity::class.java)
             waitFor(30_000L, "MainActivity resumed with a loaded engine on an awake, unlocked device") {
                 scenario!!.state == Lifecycle.State.RESUMED &&
@@ -192,64 +190,68 @@ class ChatBackgroundCancelTest {
                 activity.onMultiWindowModeChanged(false, Configuration(activity.resources.configuration))
             }
 
-            // Observe background cancellation through engine and message state.
-            assertTrue("Background transition must interrupt an active stream", engine.state.value is LlamaState.Generating)
+            val textBeforeBackground = aiTextById(scenario!!, firstId)
+            assertTrue(engine.state.value is LlamaState.Generating)
+            assertTrue(GenerationForegroundService.isActive())
             scenario!!.moveToState(Lifecycle.State.CREATED)
-            waitFor(30_000L, "background cancellation to complete") {
-                engine.state.value is LlamaState.ModelReady &&
-                    !aiMessages(scenario!!).single { it.id == firstId }.isGenerating
+            waitFor(180_000L, "generation to finish while stopped") {
+                val reply = aiMessages(scenario!!).single { it.id == firstId }
+                !reply.isGenerating && !GenerationForegroundService.isActive()
             }
-            // onStop queues a save. Read on the same dispatcher after it, then
-            // verify the interrupted turn belongs to this draft.
-            runBlocking(ConversationStore.ioDispatcher) {
-                assertEquals(newId, ConversationStore.currentId(context))
-                assertTrue(ConversationStore.load(context, newId).isNotEmpty())
+            val backgroundReply = aiMessages(scenario!!).single { it.id == firstId }
+            assertTrue("Tokens must arrive after onStop", backgroundReply.text.length > textBeforeBackground.length)
+            assertEquals(LlamaState.ModelReady, engine.state.value)
+            waitFor(15_000L, "final reply persisted while Activity is stopped") {
+                runBlocking(ConversationStore.ioDispatcher) {
+                    ConversationStore.currentId(context) == newId &&
+                        ConversationStore.load(context, newId).filterIsInstance<ChatMessage.AiMessage>()
+                            .any { it.id == firstId && it.text == backgroundReply.text && !it.isGenerating }
+                }
             }
-            val aiAfterCancel = aiMessages(scenario!!)
-            assertEquals("background cancel must not add messages", aiBaseCount + 1, aiAfterCancel.size)
-            val firstAfterCancel = aiAfterCancel.first { it.id == firstId }
-            assertFalse(firstAfterCancel.isGenerating)
-            assertTrue(
-                "onCompletion must re-enable input",
-                scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
-            )
-            val textAfterCancel = firstAfterCancel.text
 
-            // Foreground resume + resubmit: no old tokens, no overlap, no duplicate destroy.
             scenario!!.moveToState(Lifecycle.State.RESUMED)
-            waitFor(15_000L, "foreground input restored") {
-                engine.state.value is LlamaState.ModelReady &&
-                    scenario!!.withActivity { it.findViewById<View>(R.id.et_input).isEnabled }
+            waitFor(15_000L, "foreground shows the completed reply and enables input") {
+                scenario!!.withActivity { activity ->
+                    val adapter = readField(activity, "chatAdapter") as ChatAdapter
+                    adapter.currentList.filterIsInstance<ChatMessage.AiMessage>()
+                        .any { it.id == firstId && it.text == backgroundReply.text && !it.isGenerating } &&
+                        activity.findViewById<View>(R.id.et_input).isEnabled
+                }
             }
             val secondBaseCount = aiMessages(scenario!!).size
-            sendUiPrompt(scenario!!, "Reply with exactly one short word: READY")
-            waitFor(30_000L, "second submission queued after resume") {
-                aiMessages(scenario!!).size == secondBaseCount + 1
+            val longPrompt = "Write a 1000-word story about a train journey. Do not stop early."
+            sendUiPrompt(scenario!!, longPrompt)
+            waitFor(90_000L, "second stream actively producing output") {
+                val replies = aiMessages(scenario!!)
+                replies.size == secondBaseCount + 1 && replies.last().isGenerating &&
+                    replies.last().text.isNotEmpty() && engine.state.value is LlamaState.Generating &&
+                    scenario!!.withActivity { activity ->
+                        val adapter = readField(activity, "chatAdapter") as ChatAdapter
+                        adapter.currentList.any { it.id == replies.last().id }
+                    }
             }
             val secondId = aiMessages(scenario!!).last().id
-            waitFor(90_000L, "second generation completes") {
-                val state = engine.state.value
-                if (state is LlamaState.Error) fail("second generation failed: ${state.exception}")
-                val second = aiMessages(scenario!!).firstOrNull { it.id == secondId }
-                state is LlamaState.ModelReady &&
-                    second != null && second.text.isNotEmpty() && !second.isGenerating
+            val stopCompletions = AtomicInteger()
+            scenario!!.withActivity { activity ->
+                generationJob(activity).invokeOnCompletion { stopCompletions.incrementAndGet() }
+                val adapter = readField(activity, "chatAdapter") as ChatAdapter
+                val list = readField(activity, "recyclerChat") as RecyclerView
+                val position = adapter.currentList.indexOfFirst { it.id == secondId }
+                check(position >= 0)
+                val holder = adapter.createViewHolder(list, adapter.getItemViewType(position))
+                adapter.bindViewHolder(holder, position)
+                val stop = holder.itemView.findViewById<View>(R.id.btn_stop_generating)
+                assertTrue(stop.performClick())
+                stop.performClick()
             }
-            val firstAfterResume = aiMessages(scenario!!).first { it.id == firstId }
-            assertEquals(
-                "old stream must not append stale tokens after resume",
-                textAfterCancel,
-                firstAfterResume.text
-            )
-            assertFalse(firstAfterResume.isGenerating)
-            val second = aiMessages(scenario!!).first { it.id == secondId }
-            assertTrue("resubmitted stream should produce output", second.text.isNotBlank())
-            assertFalse("resubmitted stream should finish", second.isGenerating)
-            assertTrue("engine should be ready after resubmit", engine.state.value is LlamaState.ModelReady)
-
-            // Negative: duplicate idle cancel must not re-enter release.
-            engine.cancelGeneration()
-            engine.cancelGeneration()
-            assertEquals(LlamaState.ModelReady, engine.state.value)
+            waitFor(30_000L, "explicit Stop to unwind") {
+                stopCompletions.get() == 1 && engine.state.value is LlamaState.ModelReady &&
+                    !aiMessages(scenario!!).single { it.id == secondId }.isGenerating &&
+                    !GenerationForegroundService.isActive()
+            }
+            val second = aiMessages(scenario!!).single { it.id == secondId }
+            assertEquals(context.getString(R.string.reply_stopped), second.status)
+            assertEquals(backgroundReply.text, aiTextById(scenario!!, firstId))
 
             // Destroy once via Activity.onDestroy; repeated destroy must be a no-op.
             // A configuration change must restore the same conversation, with
@@ -263,16 +265,25 @@ class ChatBackgroundCancelTest {
             val restored = aiMessages(scenario!!)
             assertEquals(newId, scenario!!.withActivity { readField(it, "currentConversationId") })
             assertEquals(listOf(firstId, secondId), restored.map { it.id })
-            assertEquals(listOf(textAfterCancel, second.text), restored.map { it.text })
+            assertEquals(listOf(backgroundReply.text, second.text), restored.map { it.text })
             assertFalse(restored.any { it.isGenerating })
             assertEquals("Restored history must keep the model usable", LlamaState.ModelReady, engine.state.value)
 
-            scenario!!.withActivity { it.finish() }
+            sendUiPrompt(scenario!!, longPrompt)
+            waitFor(90_000L, "third stream active before finishing") {
+                engine.state.value is LlamaState.Generating && GenerationForegroundService.isActive()
+            }
+            val destroyCompletions = AtomicInteger()
+            scenario!!.withActivity {
+                generationJob(it).invokeOnCompletion { destroyCompletions.incrementAndGet() }
+                it.finish()
+            }
             scenario!!.close()
             scenario = null
             waitFor(15_000L, "engine destroyed with finishing activity") {
-                engine.state.value is LlamaState.Uninitialized
+                engine.state.value is LlamaState.Uninitialized && !GenerationForegroundService.isActive()
             }
+            assertEquals(1, destroyCompletions.get())
             engine.destroy()
             engine.destroy()
             assertEquals(LlamaState.Uninitialized, engine.state.value)
@@ -312,6 +323,12 @@ class ChatBackgroundCancelTest {
             }
         }
         error("Field $name not found on ${owner.javaClass.name}")
+    }
+
+    private fun generationJob(activity: MainActivity): Job {
+        val delegate = readField(activity, "promptExecutionCoordinatorDelegate") as Lazy<*>
+        val coordinator = delegate.value as ChatPromptExecutionCoordinator
+        return checkNotNull(coordinator.generationJob)
     }
 
     private fun aiMessages(scenario: ActivityScenario<MainActivity>): List<ChatMessage.AiMessage> =

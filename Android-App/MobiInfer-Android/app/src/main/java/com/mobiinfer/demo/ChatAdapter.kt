@@ -220,11 +220,12 @@ class ChatAdapter(
     private var latestStreamText: String? = null
     private var latestPrefillStatus: String? = null
     private var streamRenderScheduled = false
+    private var streamingVisible = true
     private val flushStreamRender = Runnable {
         streamRenderScheduled = false
         val text = latestStreamText
         val holder = activeAiHolder
-        if (text != null && holder != null) {
+        if (streamingVisible && text != null && holder != null) {
             lastStreamRenderAt = SystemClock.elapsedRealtime()
             holder.updateText(text)
             onStreamingRender()
@@ -434,10 +435,20 @@ class ChatAdapter(
         return holder.showPreview(bitmap)
     }
 
+    fun setStreamingVisible(visible: Boolean) {
+        streamingVisible = visible
+        streamRenderHandler.removeCallbacks(flushStreamRender)
+        streamRenderScheduled = false
+        if (visible) {
+            activeAiHolder?.updatePrefillStatus(latestPrefillStatus)
+            flushStreamRender.run()
+        }
+    }
+
     fun updateStreamingText(id: Long, text: String) {
         if (id != activeAiId || text == latestStreamText) return
         latestStreamText = text
-        if (activeAiHolder == null || streamRenderScheduled) return
+        if (!streamingVisible || activeAiHolder == null || streamRenderScheduled) return
         val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStreamRenderAt
         if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
@@ -473,7 +484,7 @@ class ChatAdapter(
     fun updatePrefillStatus(id: Long, status: String?) {
         if (id != activeAiId) return
         latestPrefillStatus = status
-        activeAiHolder?.updatePrefillStatus(status)
+        if (streamingVisible) activeAiHolder?.updatePrefillStatus(status)
     }
 
     override fun getItemViewType(position: Int): Int {

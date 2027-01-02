@@ -205,6 +205,7 @@ internal class ChatScrollAnchorController(
      * only while the user is following along at the bottom and not touching.
      */
     fun followStreamingIfAtBottom() {
+        if (!isHostAlive()) return
         val recyclerChat = recyclerViewProvider() ?: return
         if (!followState.canAutoPin(recyclerChat.scrollState) || streamingScroll != null) return
         streamingScroll = recyclerChat.doOnPreDraw {
@@ -233,6 +234,7 @@ internal class ChatScrollAnchorController(
     }
 
     fun scrollToBottom() {
+        if (!isHostAlive()) return
         recyclerViewProvider()?.post {
             pinChatToBottomNow(onlyIfFollowing = false)
         }
@@ -255,6 +257,10 @@ internal class ChatScrollAnchorController(
         snapshot: List<ChatMessage>,
         shouldFollowBottom: Boolean = autoFollowStreaming,
     ) {
+        if (!isHostAlive()) {
+            chatAdapterProvider().submitList(snapshot)
+            return
+        }
         val token = bottomSettleAnchor.beginPendingCommit(shouldFollowBottom)
         detachBottomSettleObservers()
         chatAdapterProvider().submitList(snapshot) {

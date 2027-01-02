@@ -5,6 +5,7 @@ import android.util.Log
 import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import com.google.android.material.textfield.TextInputEditText
 import com.mobiinfer.demo.diagnostics.MessageDiagnosticsSnapshot
@@ -69,8 +70,12 @@ internal class ChatPromptExecutionCoordinator(
         private set
     private var activeReplyUserMessageId: Long? = null
 
+    private val isUiVisible: Boolean
+        get() = !activity.isDestroyed && !activity.isFinishing &&
+            activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+
     val isGenerating: Boolean
-        get() = generationJob?.isActive == true
+        get() = generationJob?.isCompleted == false
 
     internal enum class PreTurnContextSyncAction {
         NONE,
@@ -558,7 +563,9 @@ internal class ChatPromptExecutionCoordinator(
                 val (truncationStatus, truncationNotice) =
                     ChatStreamErrorFormatter.formatTruncationNotices(activity, truncation)
                 status = truncationStatus
-                truncationNotice?.let { Toast.makeText(activity, it, Toast.LENGTH_LONG).show() }
+                if (isUiVisible && truncationNotice != null) {
+                    Toast.makeText(activity, truncationNotice, Toast.LENGTH_LONG).show()
+                }
 
                 if (LlamaEngine.isImageToolEnabled(appCtx)) {
                     imageCall = ImageTool.parse(response.toString())
@@ -592,7 +599,7 @@ internal class ChatPromptExecutionCoordinator(
                     diagnostics = captureMessageDiagnostics(engine, metrics, finalTruncation)
                     val (finalTruncationStatus, finalTruncationNotice) =
                         ChatStreamErrorFormatter.formatTruncationNotices(activity, finalTruncation)
-                    if (followUpResult.error == null &&
+                    if (isUiVisible && followUpResult.error == null &&
                         finalTruncationNotice != null &&
                         finalTruncationNotice != truncationNotice
                     ) {
@@ -619,7 +626,7 @@ internal class ChatPromptExecutionCoordinator(
             } catch (e: Exception) {
                 status = onFormatStreamError(e)
                 excludeUserFromHistory = shouldExcludeUserOnError(response.isEmpty(), e)
-                if (generationJob === selfJob) {
+                if (generationJob === selfJob && isUiVisible) {
                     Toast.makeText(activity, status, Toast.LENGTH_LONG).show()
                 }
             } finally {
@@ -653,6 +660,9 @@ internal class ChatPromptExecutionCoordinator(
             }
         }
         generationJob = job
+        GenerationForegroundService.track(activity, GenerationForegroundServicePolicy.Task.CHAT, job) {
+            requestGenerationStop(job)
+        }
         job.start()
     }
 
@@ -858,11 +868,7 @@ internal class ChatPromptExecutionCoordinator(
                                     val formatted = onFormatStreamError(err)
                                     followUpErrorStatus = formatted
                                     withContext(Dispatchers.Main) {
-                                        Toast.makeText(
-                                            activity,
-                                            formatted,
-                                            Toast.LENGTH_LONG,
-                                        ).show()
+                                        if (isUiVisible) Toast.makeText(activity, formatted, Toast.LENGTH_LONG).show()
                                     }
                                 }
                                 .collect { token ->
@@ -871,17 +877,9 @@ internal class ChatPromptExecutionCoordinator(
                                     val visible = AgentToolsProtocol.stripToolCalls(roundRaw.toString())
                                     lastRoundVisibleText = visible
                                     withContext(Dispatchers.Main) {
-                                        val idx = messages.indexOfFirst { it.id == aiMsgId }
-                                        if (idx >= 0) {
-                                            val cur = messages[idx] as? ChatMessage.AiMessage
-                                            if (cur != null) {
-                                                messages[idx] = cur.copy(text = visible, isGenerating = true)
-                                            }
-                                        }
-                                        chatAdapter.updateStreamingText(aiMsgId, visible)
-                                        scrollAnchorController.followStreamingIfAtBottom()
+                                        setAiText(aiMsgId, visible)
+                                        onPersistDuringStreaming()
                                     }
-                                    onPersistDuringStreaming()
                                 }
                         } finally {
                             val roundFold = roundObserver.finishAndCaptureFoldStats()

@@ -116,4 +116,75 @@ class ImageResultReseedTest {
         assertEquals(direct, messages.first())
         assertEquals(cancelled, messages.last())
     }
+
+    @Test fun stoppedToolPreparationReportsCancelledEvenWithStalePreparationError() {
+        assertEquals(
+            "cancelled",
+            resolveToolPreparationFailureReason(
+                jobActive = false,
+                lastPreparationError = "stale error",
+                cancelledMessage = "cancelled",
+                genericFailureMessage = "failed",
+            ),
+        )
+        assertEquals(
+            "cancelled",
+            resolveToolPreparationFailureReason(
+                jobActive = false,
+                lastPreparationError = null,
+                cancelledMessage = "cancelled",
+                genericFailureMessage = "failed",
+            ),
+        )
+        assertEquals(
+            "out of memory",
+            resolveToolPreparationFailureReason(
+                jobActive = true,
+                lastPreparationError = "out of memory",
+                cancelledMessage = "cancelled",
+                genericFailureMessage = "failed",
+            ),
+        )
+        assertEquals(
+            "failed",
+            resolveToolPreparationFailureReason(
+                jobActive = true,
+                lastPreparationError = null,
+                cancelledMessage = "cancelled",
+                genericFailureMessage = "failed",
+            ),
+        )
+    }
+
+    @Test fun stoppingModelRequestedToolDrawClosesImageAndWaitingAssistantReply() {
+        val pendingImage = direct.copy(
+            id = 30,
+            pngPath = null,
+            seedUsed = null,
+            isGenerating = true,
+            requestedByModel = true,
+        )
+        val waitingReply = ChatMessage.AiMessage(
+            id = 31,
+            text = "",
+            isGenerating = true,
+            waitingForImage = true,
+        )
+        val messages = mutableListOf<ChatMessage>(pendingImage, waitingReply)
+
+        assertTrue(failPendingImage(messages, pendingImage.id, "cancelled"))
+        val closedReply = requireNotNull(closePendingImageReply(messages, waitingReply.id, "cancelled"))
+
+        val failedImage = messages[0] as ChatMessage.ImageResult
+        assertFalse(failedImage.isGenerating)
+        assertEquals("cancelled", failedImage.error)
+        assertFalse(closedReply.isGenerating)
+        assertFalse(closedReply.waitingForImage)
+        assertEquals("cancelled", closedReply.status)
+        assertEquals(closedReply, messages[1])
+
+        // Repeated stop / post-cancel cleanup must be an idempotent no-op.
+        assertFalse(failPendingImage(messages, pendingImage.id, "again"))
+        assertNull(closePendingImageReply(messages, waitingReply.id, "again"))
+    }
 }
