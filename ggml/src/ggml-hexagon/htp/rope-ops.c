@@ -1538,6 +1538,9 @@ static int execute_op_rope_f32(struct htp_ops_context * octx) {
         htp_rope_set_rows_vtcm_layout_build(
             &sr_layout, src0->ne[0], src0->ne[1], dst->type,
             n_hvx, src_ff ? src_ff->ne[0] : 0u, has_rms);
+        if (sr_layout.total_bytes == 0u) {
+            return HTP_STATUS_NO_SUPPORT;
+        }
         if (octx->ctx->vtcm_size < sr_layout.total_bytes || octx->ctx->vtcm_size < kparams->vtcm_size) {
             return HTP_STATUS_VTCM_TOO_SMALL;
         }

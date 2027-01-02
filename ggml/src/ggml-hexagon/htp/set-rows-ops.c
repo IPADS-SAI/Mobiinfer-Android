@@ -446,6 +446,13 @@ int op_set_rows(struct htp_ops_context * octx) {
         default:            return HTP_STATUS_NO_SUPPORT;
     }
 
+    if (srctx.vtcm_layout.total_bytes == 0u) {
+        return HTP_STATUS_NO_SUPPORT;
+    }
+    if (octx->ctx->vtcm_size < srctx.vtcm_layout.total_bytes) {
+        return HTP_STATUS_VTCM_TOO_SMALL;
+    }
+
     FARF(HIGH, "set-rows: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : src0-vtcm-size %zu dst-vtcm-size %zu n-hvx %d\n",
          octx->src[0]->ne[0], octx->src[0]->ne[1], octx->src[0]->ne[2], octx->src[0]->ne[3],
          octx->src[1]->ne[0], octx->src[1]->ne[1], octx->src[1]->ne[2], octx->src[1]->ne[3],
