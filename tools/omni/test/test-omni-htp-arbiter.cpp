@@ -245,6 +245,37 @@ bool test_arbiter_reentrancy_and_exception_safety() {
         vit_waiter.join();
         CHECK(vit_acquired.load(std::memory_order_acquire));
     }
+
+    // If sync_before_yield() throws, begin_llm_bubble() must fail closed (return 0,
+    // keep Owner::LLM, do not wake Vision, and do not increment llm_bubble_yields).
+    {
+        OmniHtpLlmGuard g(&arbiter, true, true, sync_fn);
+        const uint64_t yields_before = arbiter.stats().llm_bubble_yields;
+        std::atomic<bool> vit_acquired{false};
+        std::thread vit_waiter([&]() {
+            arbiter.acquire_vision();
+            vit_acquired.store(true, std::memory_order_release);
+            arbiter.release_vision();
+        });
+        while (!arbiter.has_vision_waiter()) {
+            std::this_thread::yield();
+        }
+        bool sync_called = false;
+        const uint64_t tok = arbiter.begin_llm_bubble(0, 4, /*is_prefill=*/true, [&]() {
+            sync_called = true;
+            throw std::runtime_error("simulated sync failure");
+        });
+        CHECK(sync_called);
+        CHECK(tok == 0);
+        CHECK(arbiter.current_owner() == OmniHtpArbiter::Owner::LLM);
+        CHECK(arbiter.stats().llm_bubble_yields == yields_before);
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        CHECK(!vit_acquired.load(std::memory_order_acquire));
+        g.release();
+        vit_waiter.join();
+        CHECK(vit_acquired.load(std::memory_order_acquire));
+        CHECK(arbiter.current_owner() == OmniHtpArbiter::Owner::NONE);
+    }
     return true;
 }
 
