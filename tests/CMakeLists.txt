@@ -739,7 +739,7 @@ endif()
 # Small generated GGUFs exercise production decode without downloading weights.
 if (Python3_Interpreter_FOUND AND CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CMAKE_CROSSCOMPILING)
     set(moe_runtime_cases
-        prefetch-threshold production-decode production-decode-manifest-mismatch
+        prefetch-threshold production-decode production-decode-manifest-mismatch cpu-mmap-load
         graph-recovery-abort graph-recovery-short-read
         pressure-release pressure-restore pressure-idle-pool
         resize-widths resize-partial-failure resize-rebuild-failure)
@@ -1597,6 +1597,7 @@ set(MOBI_L0_CTESTS
     test-moe-chunk-pager
     test-moe-compute
     test-moe-config
+    test-moe-cpu-mmap-load
     test-moe-crc-cache
     test-moe-decode-split
     test-moe-dsp-slot-fastpath
