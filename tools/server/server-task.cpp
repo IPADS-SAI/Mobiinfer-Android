@@ -1642,7 +1642,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat() {
 }
 
 json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
-    bool first = n_decoded == 1;
+    bool first = is_first;
     std::time_t t = std::time(0);
     json choices;
 
@@ -1699,7 +1699,7 @@ json server_task_result_cmpl_partial::to_json_oaicompat_chat() {
 json server_task_result_cmpl_partial::to_json_oaicompat_resp() {
     std::vector<json> events;
 
-    if (n_decoded == 1) {
+    if (is_first) {
         events.push_back(json {
             {"event", "response.created"},
             {"data", json {

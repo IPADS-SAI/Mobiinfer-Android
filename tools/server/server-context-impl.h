@@ -153,6 +153,7 @@ struct server_slot {
 
     // stats
     size_t n_sent_text = 0; // number of sent text character
+    bool   n_sent_first = false; // a content partial (stream start) has been sent
 
     int64_t t_print_last = 0;
     int64_t t_start_process_prompt;
