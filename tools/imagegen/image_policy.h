@@ -1162,4 +1162,59 @@ inline uint32_t apply_capability_config_v1(
     return IMAGEGEN_POLICY_OK;
 }
 
+struct H3PrefetchPolicyDecision {
+    bool         disable_prefetch = false;
+    const char * source           = "param";
+    bool         overrode_param   = false;
+    bool         invalid_env      = false;
+};
+
+// Resolve next-segment async prefetch policy while preserving the C API
+// contract of imagegen_params.disable_prefetch:
+//   - Non-video models always use params->disable_prefetch directly.
+//   - Video models (non-empty audio_vae_path) also respect params->disable_prefetch
+//     when SD_H3_DISABLE_PREFETCH is unset, empty, or invalid (callers such as
+//     ImageEngine.kt choose their own default, and programmatic disable_prefetch=true
+//     remains functional without mutating process env).
+//   - SD_H3_DISABLE_PREFETCH=1/true/on/yes explicitly disables prefetch.
+//   - SD_H3_DISABLE_PREFETCH=0/false/off/no explicitly enables prefetch.
+//   - Any other non-empty env value is flagged invalid_env=true and falls back
+//     to params->disable_prefetch.
+inline H3PrefetchPolicyDecision resolve_h3_prefetch_policy(
+        bool is_h3_video,
+        bool param_disable_prefetch,
+        const char * env_disable_prefetch) {
+    H3PrefetchPolicyDecision dec;
+    dec.disable_prefetch = param_disable_prefetch;
+    dec.source           = "param";
+    if (!is_h3_video) {
+        return dec;
+    }
+
+    if (env_disable_prefetch != nullptr && env_disable_prefetch[0] != '\0') {
+        size_t b = 0;
+        size_t e = std::strlen(env_disable_prefetch);
+        while (b < e && std::isspace(static_cast<unsigned char>(env_disable_prefetch[b]))) ++b;
+        while (e > b && std::isspace(static_cast<unsigned char>(env_disable_prefetch[e - 1]))) --e;
+        if (b < e) {
+            std::string value;
+            value.reserve(e - b);
+            for (size_t i = b; i < e; ++i) {
+                value.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(env_disable_prefetch[i]))));
+            }
+            if (value == "1" || value == "true" || value == "on" || value == "yes") {
+                dec.disable_prefetch = true;
+                dec.source           = "env";
+            } else if (value == "0" || value == "false" || value == "off" || value == "no") {
+                dec.disable_prefetch = false;
+                dec.source           = "env";
+            } else {
+                dec.invalid_env = true;
+            }
+        }
+    }
+    dec.overrode_param = (dec.disable_prefetch != param_disable_prefetch);
+    return dec;
+}
+
 } // namespace imagegen_policy
