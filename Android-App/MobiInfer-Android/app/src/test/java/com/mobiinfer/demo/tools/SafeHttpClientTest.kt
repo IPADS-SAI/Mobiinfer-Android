@@ -120,6 +120,36 @@ class SafeHttpClientTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun get_latin1LabelsDecodeAsWindows1252LikeBrowsers() {
+        // "It’s – 5€" typed in a Windows editor and served as Latin-1.
+        val cp1252Bytes = byteArrayOf(
+            'I'.code.toByte(), 't'.code.toByte(), 0x92.toByte(), 's'.code.toByte(), ' '.code.toByte(),
+            0x96.toByte(), ' '.code.toByte(), '5'.code.toByte(), 0x80.toByte(),
+        )
+        LoopbackHttpServer { req ->
+            when (req.path) {
+                "/header" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html; charset=ISO-8859-1"),
+                    body = cp1252Bytes,
+                )
+                "/meta" -> RawHttpResponse(
+                    status = 200,
+                    headers = mapOf("Content-Type" to "text/html"),
+                    body = "<meta charset=\"iso-8859-1\">".toByteArray(Charsets.US_ASCII) + cp1252Bytes,
+                )
+                else -> RawHttpResponse(status = 404, headers = mapOf("Content-Type" to "text/plain"), body = ByteArray(0))
+            }
+        }.use { server ->
+            val client = SafeHttpClient(defaultConfig = loopbackConfig(), dnsResolver = loopbackDns())
+            val header = assertSuccess(client.get("http://127.0.0.1:${server.port}/header"))
+            assertEquals("It\u2019s \u2013 5\u20AC", header.body)
+            val meta = assertSuccess(client.get("http://127.0.0.1:${server.port}/meta"))
+            assertTrue(meta.body, meta.body.endsWith("It\u2019s \u2013 5\u20AC"))
+        }
+    }
+
+    @Test
     fun get_allowsSupportedTextAndJsonMediaTypesAndDecodesCharsetsSafely() {
         LoopbackHttpServer { req ->
             when (req.path) {
@@ -157,7 +187,7 @@ class SafeHttpClientTest {
 
             val rLatin1 = assertSuccess(client.get("http://127.0.0.1:${server.port}/latin1"))
             assertEquals("text/plain", rLatin1.contentType)
-            assertEquals("ISO-8859-1", rLatin1.charsetName)
+            assertEquals("windows-1252", rLatin1.charsetName)
             assertEquals("caf\u00E9", rLatin1.body)
 
             val rJsonSuffix = assertSuccess(client.get("http://127.0.0.1:${server.port}/unknown-charset"))
