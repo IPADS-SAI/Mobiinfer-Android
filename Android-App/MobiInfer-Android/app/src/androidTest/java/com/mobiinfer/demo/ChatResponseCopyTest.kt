@@ -32,6 +32,7 @@ class ChatResponseCopyTest {
             val row = LayoutInflater.from(context).inflate(R.layout.item_ai_message, null)
             val holder = adapter.AiMessageViewHolder(row)
             val files = row.findViewById<View>(R.id.btn_reply_file)
+            val speak = row.findViewById<View>(R.id.btn_speak_response)
             val copy = row.findViewById<View>(R.id.btn_copy_response)
             val code = row.findViewById<View>(R.id.btn_copy_code)
             val item = ChatMessage.AiMessage(
@@ -46,6 +47,8 @@ class ChatResponseCopyTest {
             holder.bind(item)
             hidden()
             adapter.onReplyFile = { _, reply, markdown -> selected.add(reply to markdown) }
+            val spoken = mutableListOf<Long>()
+            adapter.onSpeakClick = { spoken += it.id }
             holder.bind(item)
             val width = (320 * context.resources.displayMetrics.density).toInt()
             row.measure(
@@ -53,7 +56,7 @@ class ChatResponseCopyTest {
                 View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED),
             )
             row.layout(0, 0, width, row.measuredHeight)
-            for (button in listOf(copy, code, files)) {
+            for (button in listOf(copy, code, files, speak)) {
                 assertEquals(View.VISIBLE, button.visibility)
                 assertTrue(button.width > 0)
                 assertTrue(button.left >= 0 && button.right <= (button.parent as View).width)
@@ -64,8 +67,17 @@ class ChatResponseCopyTest {
             assertEquals("```kt\n1\n```\n\n```kt\n2\n```", selected.single().second)
             val minimum = (48 * context.resources.displayMetrics.density).roundToInt()
             assertTrue(files.width >= minimum && files.height >= minimum)
+            assertTrue(speak.width >= minimum && speak.height >= minimum)
+            assertEquals(context.getString(R.string.read_aloud_action), speak.contentDescription)
+            assertTrue(speak.performClick())
+            assertEquals(listOf(item.id), spoken)
+            adapter.setSpeakingMessage(item.id)
+            holder.bind(item)
+            assertEquals(context.getString(R.string.read_aloud_stop), speak.contentDescription)
             holder.showPending(waiting = true)
             hidden()
+            assertEquals(View.GONE, speak.visibility)
+            assertFalse(speak.hasOnClickListeners())
             holder.bind(item)
             holder.updateText("partial")
             hidden()

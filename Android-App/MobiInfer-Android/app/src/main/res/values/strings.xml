@@ -1251,4 +1251,26 @@
     <string name="generation_notification_title">MobiInfer generation</string>
     <string name="generation_notification_text">Generating in background…</string>
     <string name="generation_notification_stop">Stop</string>
+
+    <string name="read_aloud_title">Read Aloud</string>
+    <string name="read_aloud_engine_title">Speech engine</string>
+    <string name="read_aloud_engine_value">Speech engine (%1$s)</string>
+    <string name="read_aloud_system">System TTS</string>
+    <string name="read_aloud_system_detail">Starts quickly without reloading the chat model.</string>
+    <string name="read_aloud_voxcpm">VoxCPM Neural TTS</string>
+    <string name="read_aloud_voxcpm_detail">High-quality local speech with sentence-by-sentence playback.</string>
+    <string name="read_aloud_missing_hint">Install VoxCPM weights in Model Management to use neural speech.</string>
+    <string name="read_aloud_auto_speak">Auto-read AI replies</string>
+    <string name="read_aloud_rate_title">Speech rate</string>
+    <string name="read_aloud_rate_value">Speech rate (%1$s×)</string>
+    <string name="read_aloud_rate_option">%1$s×</string>
+    <string name="read_aloud_action">Read reply aloud</string>
+    <string name="read_aloud_stop">Stop reading aloud</string>
+    <string name="read_aloud_code_cue">Code block.</string>
+    <string name="read_aloud_table_cue">Table.</string>
+    <string name="read_aloud_fallback_missing">VoxCPM weights are missing. Using System TTS.</string>
+    <string name="read_aloud_fallback_busy">The chat model is busy. Using System TTS.</string>
+    <string name="read_aloud_fallback_unavailable">VoxCPM could not load. Using System TTS.</string>
+    <string name="read_aloud_system_error">System TTS could not read this reply.</string>
+    <string name="read_aloud_playback_error">Could not play the reply aloud.</string>
 </resources>

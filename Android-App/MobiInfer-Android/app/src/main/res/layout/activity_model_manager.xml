@@ -1277,6 +1277,8 @@
                     </LinearLayout>
                 </com.google.android.material.card.MaterialCardView>
 
+                <include layout="@layout/settings_read_aloud" />
+
                 <!-- ================== SECTION 3: RUNTIME & CONNECTIVITY ================== -->
                 <TextView
                     android:layout_width="wrap_content"

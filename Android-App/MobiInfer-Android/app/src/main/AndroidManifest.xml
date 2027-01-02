@@ -53,6 +53,9 @@
     <!-- Check for an external Markdown receiver before opening the share sheet. -->
     <queries>
         <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+        <intent>
             <action android:name="android.intent.action.SEND" />
             <data android:mimeType="text/markdown" />
         </intent>

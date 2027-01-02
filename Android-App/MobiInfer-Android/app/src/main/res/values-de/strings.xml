@@ -1185,4 +1185,26 @@
     <string name="generation_notification_title">MobiInfer-Generierung</string>
     <string name="generation_notification_text">Wird im Hintergrund generiert…</string>
     <string name="generation_notification_stop">Stoppen</string>
+
+    <string name="read_aloud_title">Vorlesen</string>
+    <string name="read_aloud_engine_title">Sprachausgabe</string>
+    <string name="read_aloud_engine_value">Sprachausgabe (%1$s)</string>
+    <string name="read_aloud_system">System-Sprachausgabe</string>
+    <string name="read_aloud_system_detail">Schneller Start ohne erneutes Laden des Chatmodells.</string>
+    <string name="read_aloud_voxcpm">VoxCPM-Sprachausgabe</string>
+    <string name="read_aloud_voxcpm_detail">Hochwertige lokale Sprachausgabe mit satzweiser Wiedergabe.</string>
+    <string name="read_aloud_missing_hint">Installieren Sie die VoxCPM-Modelldateien in der Modellverwaltung.</string>
+    <string name="read_aloud_auto_speak">KI-Antworten automatisch vorlesen</string>
+    <string name="read_aloud_rate_title">Sprechtempo</string>
+    <string name="read_aloud_rate_value">Sprechtempo (%1$s×)</string>
+    <string name="read_aloud_rate_option">%1$s×</string>
+    <string name="read_aloud_action">Antwort vorlesen</string>
+    <string name="read_aloud_stop">Vorlesen stoppen</string>
+    <string name="read_aloud_code_cue">Codeblock.</string>
+    <string name="read_aloud_table_cue">Tabelle.</string>
+    <string name="read_aloud_fallback_missing">VoxCPM-Modelldateien fehlen. System-Sprachausgabe wird verwendet.</string>
+    <string name="read_aloud_fallback_busy">Das Chatmodell ist beschäftigt. System-Sprachausgabe wird verwendet.</string>
+    <string name="read_aloud_fallback_unavailable">VoxCPM konnte nicht geladen werden. System-Sprachausgabe wird verwendet.</string>
+    <string name="read_aloud_system_error">Die System-Sprachausgabe konnte diese Antwort nicht vorlesen.</string>
+    <string name="read_aloud_playback_error">Die Antwort konnte nicht vorgelesen werden.</string>
 </resources>

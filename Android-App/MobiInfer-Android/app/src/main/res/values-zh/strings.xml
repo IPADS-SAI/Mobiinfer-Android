@@ -1249,4 +1249,26 @@
     <string name="generation_notification_title">MobiInfer 生成任务</string>
     <string name="generation_notification_text">MobiInfer 正在后台生成…</string>
     <string name="generation_notification_stop">停止</string>
+
+    <string name="read_aloud_title">语音播报</string>
+    <string name="read_aloud_engine_title">播报引擎</string>
+    <string name="read_aloud_engine_value">播报引擎（%1$s）</string>
+    <string name="read_aloud_system">系统语音</string>
+    <string name="read_aloud_system_detail">快速开始播报，无需重新加载聊天模型。</string>
+    <string name="read_aloud_voxcpm">VoxCPM 神经语音</string>
+    <string name="read_aloud_voxcpm_detail">本地生成高质量语音，逐句播放。</string>
+    <string name="read_aloud_missing_hint">请在模型管理中安装 VoxCPM 权重以使用神经语音。</string>
+    <string name="read_aloud_auto_speak">自动播报回复</string>
+    <string name="read_aloud_rate_title">播报语速</string>
+    <string name="read_aloud_rate_value">播报语速（%1$s 倍）</string>
+    <string name="read_aloud_rate_option">%1$s 倍</string>
+    <string name="read_aloud_action">播报回复</string>
+    <string name="read_aloud_stop">停止播报</string>
+    <string name="read_aloud_code_cue">代码块。</string>
+    <string name="read_aloud_table_cue">表格。</string>
+    <string name="read_aloud_fallback_missing">未安装 VoxCPM 权重，已切换至系统语音。</string>
+    <string name="read_aloud_fallback_busy">聊天模型正忙，已切换至系统语音。</string>
+    <string name="read_aloud_fallback_unavailable">VoxCPM 无法加载，已切换至系统语音。</string>
+    <string name="read_aloud_system_error">系统语音无法播报此回复。</string>
+    <string name="read_aloud_playback_error">无法播放回复语音。</string>
 </resources>

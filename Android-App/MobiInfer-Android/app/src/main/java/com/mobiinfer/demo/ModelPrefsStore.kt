@@ -23,6 +23,10 @@ object ModelPrefsStore {
     private const val KEY_MODEL_STORAGE_CONFIRMED = "model_storage_confirmed"
     private const val KEY_MODEL_STORAGE_ROOT_HISTORY = "model_storage_root_history"
 
+    const val KEY_READ_ALOUD_ENGINE = "read_aloud_engine"
+    const val KEY_READ_ALOUD_AUTO_SPEAK = "read_aloud_auto_speak"
+    const val KEY_READ_ALOUD_SPEECH_RATE = "read_aloud_speech_rate"
+
     internal fun isModelStorageConfirmed(context: Context) = isModelStorageConfirmed(prefs(context))
 
     internal fun isModelStorageConfirmed(prefs: SharedPreferences): Boolean =
@@ -201,6 +205,37 @@ object ModelPrefsStore {
 
     internal fun prefs(context: Context): SharedPreferences =
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun getReadAloudEngine(context: Context): ChatReadAloudEngine = getReadAloudEngine(prefs(context))
+
+    internal fun getReadAloudEngine(preferences: SharedPreferences): ChatReadAloudEngine {
+        val value = preferences.getString(KEY_READ_ALOUD_ENGINE, null)
+        return ChatReadAloudEngine.entries.firstOrNull { it.wireValue == value } ?: ChatReadAloudEngine.SYSTEM
+    }
+
+    internal fun setReadAloudEngine(preferences: SharedPreferences, engine: ChatReadAloudEngine) {
+        preferences.edit().putString(KEY_READ_ALOUD_ENGINE, engine.wireValue).apply()
+    }
+
+    fun getReadAloudAutoSpeak(context: Context): Boolean = getReadAloudAutoSpeak(prefs(context))
+
+    internal fun getReadAloudAutoSpeak(preferences: SharedPreferences): Boolean =
+        preferences.getBoolean(KEY_READ_ALOUD_AUTO_SPEAK, false)
+
+    internal fun setReadAloudAutoSpeak(preferences: SharedPreferences, enabled: Boolean) {
+        preferences.edit().putBoolean(KEY_READ_ALOUD_AUTO_SPEAK, enabled).apply()
+    }
+
+    fun getReadAloudSpeechRate(context: Context): Float = getReadAloudSpeechRate(prefs(context))
+
+    internal fun getReadAloudSpeechRate(preferences: SharedPreferences): Float =
+        clampReadAloudRate(preferences.getFloat(KEY_READ_ALOUD_SPEECH_RATE, 1f))
+
+    internal fun setReadAloudSpeechRate(preferences: SharedPreferences, rate: Float) {
+        preferences.edit().putFloat(KEY_READ_ALOUD_SPEECH_RATE, clampReadAloudRate(rate)).apply()
+    }
+
+    private fun clampReadAloudRate(rate: Float): Float = if (rate.isNaN()) 1f else rate.coerceIn(0.6f, 2f)
 
     internal fun isXiaomiDevice(
         manufacturer: String = Build.MANUFACTURER.orEmpty(),
