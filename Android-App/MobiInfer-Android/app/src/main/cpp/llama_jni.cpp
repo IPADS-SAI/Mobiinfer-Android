@@ -1175,6 +1175,7 @@ Java_com_mobiinfer_demo_LlamaEngine_setEnableThinkingNative(JNIEnv * /*env*/, jo
         [jenable]() {
             const bool enable = (jenable != JNI_FALSE);
             dense_session().set_enable_thinking(enable);
+            std::lock_guard<std::mutex> lock(g_moe_runtime_mtx);
             if (g_moe_runtime) g_moe_runtime->setThinking(enable);
             LOGi("setEnableThinkingNative: enable_thinking=%d", enable ? 1 : 0);
         },

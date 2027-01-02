@@ -1,6 +1,9 @@
 package com.mobiinfer.demo
 
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -82,6 +85,56 @@ class TtsCapabilityArbitrationTest {
             assertTrue(engine.generate(text = "hello", outputPath = "/virtual/out.wav"))
             assertEquals(1, generateCalls)
             assertEquals(TtsState.Ready, engine.state.value)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun generationFailureLeavesLoadedModelAvailableForRetry() = runBlocking {
+        var calls = 0
+        val engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            generate = { _, _, _, _, _ -> ++calls > 1 },
+        )
+        try {
+            assertTrue(engine.loadModel())
+            assertFalse(engine.generate(text = "hello", outputPath = "out.wav"))
+            assertTrue(engine.isLoaded)
+            assertTrue(engine.state.value is TtsState.Error)
+            assertTrue(engine.generate(text = "hello", outputPath = "out.wav"))
+            assertEquals(2, calls)
+            assertEquals(TtsState.Ready, engine.state.value)
+        } finally {
+            engine.destroy()
+        }
+    }
+
+    @Test
+    fun generationCancellationSignalsNativeAndRestoresReady() = runBlocking {
+        var cancelCalls = 0
+        lateinit var engine: TtsEngine
+        lateinit var generation: Job
+        engine = TtsEngine.createForTest(
+            runtimeCapabilities = { readyRuntime() },
+            generate = { _, _, _, _, _ ->
+                assertEquals(TtsState.Generating, engine.state.value)
+                generation.cancel()
+                engine.cancel()
+                false
+            },
+            cancel = { cancelCalls++ },
+        )
+        try {
+            assertTrue(engine.loadModel())
+            generation = launch(start = CoroutineStart.LAZY) {
+                engine.generate(text = "hello", outputPath = "out.wav")
+            }
+            generation.join()
+            assertTrue(generation.isCancelled)
+            assertEquals(TtsState.Ready, engine.state.value)
+            engine.cancel()
+            assertEquals(1, cancelCalls)
         } finally {
             engine.destroy()
         }

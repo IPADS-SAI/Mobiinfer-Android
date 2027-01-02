@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
 import androidx.annotation.ChecksSdkIntAtLeast
+import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioManager
@@ -397,7 +398,7 @@ internal class OmniVoiceSession {
 
         val isolateLlm = ModelStorage.needsIsolatedOmniDraftSearch(directory, model)
         beforeAcquireEngine?.invoke()
-        withBorrowedOrExclusiveLlm(model, allowBorrow = !isolateLlm) {
+        suspend fun runSession() {
             currentCoroutineContext().ensureActive()
             val sessionContext = currentCoroutineContext()
             val mainHandler = Handler(Looper.getMainLooper())
@@ -491,7 +492,7 @@ internal class OmniVoiceSession {
                 )
                 if (heldTurn != null && heldPcm != null) {
                     processSimplex(heldTurn, heldPcm, speakReply = false)
-                    return@withBorrowedOrExclusiveLlm
+                    return
                 }
                 withContext(Dispatchers.Main) { onReady() }
 
@@ -576,6 +577,26 @@ internal class OmniVoiceSession {
                     playback.close()
                 }
             }
+        }
+        withRegisteredOmniSession {
+            withBorrowedOrExclusiveLlm(model, allowBorrow = !isolateLlm) { runSession() }
+        }
+    }
+
+    internal suspend fun <T> withRegisteredOmniSession(block: suspend () -> T): T {
+        val sessionJob = checkNotNull(currentCoroutineContext()[Job])
+        val released = CountDownLatch(1)
+        HtpLifecycleDefenseManager.registerOmniSession {
+            activeDuplexCall.get()?.active?.set(false)
+            sessionJob.cancel()
+            activeEngine.get()?.requestStop()
+            released.await()
+        }
+        return try {
+            block()
+        } finally {
+            released.countDown()
+            HtpLifecycleDefenseManager.unregisterOmniSession()
         }
     }
 
@@ -2386,7 +2407,29 @@ internal class OmniVoiceSession {
         private var trackUsage: Int = initialUsage
         private var underrunsAtStart: Int? = null
         private val continuity = PlaybackContinuityStats()
+        private val audioManager = appContext.getSystemService(AudioManager::class.java)
         private val writer = Thread(::writeAudio, "omni-audio-writer").apply { start() }
+
+        private val audioDeviceCallback = AtomicReference<AudioDeviceCallback?>(
+            audioManager?.let { manager ->
+                val callback = object : AudioDeviceCallback() {
+                    override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) = updateRoute()
+                    override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) = updateRoute()
+
+                    private fun updateRoute() {
+                        synchronized(writerLock) {
+                            if (!closed.get() && trackUsage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
+                                trackRef.get()?.let { routeVoiceCommToLoudspeakerIfNoHeadset(it) }
+                            }
+                        }
+                    }
+                }
+                runCatchingNonCancellation {
+                    manager.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+                    callback
+                }.getOrNull()
+            },
+        )
 
         fun setEnabled(value: Boolean) {
             enabled = value
@@ -2718,6 +2761,9 @@ internal class OmniVoiceSession {
         private fun openTrack(rate: Int, usage: Int): AudioTrack = createTrack(rate, usage).also {
             track = it
             trackRef.set(it)
+            if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
+                routeVoiceCommToLoudspeakerIfNoHeadset(it)
+            }
         }
 
         @Suppress("DEPRECATION") // Request the flag alongside performance mode on supported releases.
@@ -2760,15 +2806,12 @@ internal class OmniVoiceSession {
                     throw error
                 }
             }
-            if (usage == AudioAttributes.USAGE_VOICE_COMMUNICATION) {
-                routeVoiceCommToLoudspeakerIfNoHeadset(player)
-            }
             return player
         }
 
         private fun routeVoiceCommToLoudspeakerIfNoHeadset(player: AudioTrack) {
             runCatchingNonCancellation {
-                val am = appContext.getSystemService(AudioManager::class.java) ?: return
+                val am = audioManager ?: return
                 val outputs = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
                 val hasExternalHeadset = outputs.any { dev ->
                     when (dev.type) {
@@ -2782,15 +2825,16 @@ internal class OmniVoiceSession {
                                 dev.type == AudioDeviceInfo.TYPE_BLE_SPEAKER)
                     }
                 }
-                if (!hasExternalHeadset) {
-                    outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-                        ?.let { speaker -> player.setPreferredDevice(speaker) }
-                }
+                val builtinSpeaker = outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+                player.setPreferredDevice(if (hasExternalHeadset) null else builtinSpeaker)
             }
         }
 
         override fun close() {
             closed.set(true)
+            audioDeviceCallback.getAndSet(null)?.let { callback ->
+                runCatchingNonCancellation { audioManager?.unregisterAudioDeviceCallback(callback) }
+            }
             queue.discard()
             LockSupport.unpark(writer)
             writer.interrupt()

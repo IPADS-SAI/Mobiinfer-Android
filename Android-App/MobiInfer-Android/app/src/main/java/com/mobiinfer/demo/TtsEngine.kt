@@ -12,6 +12,8 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -78,6 +80,7 @@ class TtsEngine private constructor(
     },
     private val initOmniOverride: ((baseLmPath: String, acousticPath: String) -> Boolean)? = null,
     private val generateOverride: ((text: String, cfgValue: Float, timesteps: Int, refWavPath: String, outputPath: String) -> Boolean)? = null,
+    private val cancelOverride: (() -> Unit)? = null,
     private val freeOmniOverride: (() -> Unit)? = null,
     private val logInfo: (String) -> Unit = { Log.i(TAG, it) },
     private val logWarn: (String, Throwable?) -> Unit = { msg, err ->
@@ -132,7 +135,6 @@ class TtsEngine private constructor(
          */
         internal suspend fun releaseIdleIfUnowned(): Boolean {
             val engine = getInstanceOrNull() ?: return true
-            if (!engine.isLoaded) return true
             if (isBusyProcessWide()) return false
             return engine.unloadIfIdle()
         }
@@ -205,6 +207,7 @@ class TtsEngine private constructor(
             },
             initOmni: (String, String) -> Boolean = { _, _ -> true },
             generate: (String, Float, Int, String, String) -> Boolean = { _, _, _, _, _ -> true },
+            cancel: () -> Unit = {},
             freeOmni: () -> Unit = {},
             nativeReady: Boolean = true,
             nativeInitFailure: Exception? = null,
@@ -226,6 +229,7 @@ class TtsEngine private constructor(
             modelPathsProvider = modelPaths,
             initOmniOverride = initOmni,
             generateOverride = generate,
+            cancelOverride = cancel,
             freeOmniOverride = freeOmni,
             logInfo = {},
             logWarn = { _, _ -> },
@@ -270,7 +274,14 @@ class TtsEngine private constructor(
         text: String, cfgValue: Float, timesteps: Int,
         refWavPath: String, outputPath: String
     ): Boolean
+    private external fun nativeTtsPrepareGeneration()
+    private external fun nativeTtsCancel()
     private external fun nativeOmniFree()
+
+    fun cancel() {
+        if (_state.value !is TtsState.Generating) return
+        cancelOverride?.invoke() ?: nativeTtsCancel()
+    }
 
     init {
         if (autoLoadNative) {
@@ -480,10 +491,14 @@ class TtsEngine private constructor(
         if (destroyed.get()) return@withContext false
         check(isLoaded) { "TTS engine not loaded" }
         check(text.isNotBlank()) { "Text must not be empty" }
-        check(_state.value is TtsState.Ready) { "Engine not ready: ${_state.value}" }
+        check(_state.value is TtsState.Ready || _state.value is TtsState.Error) {
+            "Engine not ready: ${_state.value}"
+        }
 
         try {
+            if (generateOverride == null) nativeTtsPrepareGeneration()
             _state.value = TtsState.Generating
+            currentCoroutineContext().ensureActive()
             logInfo("Generating speech: len=${text.length} cfg=$cfgValue steps=$timesteps refAudio=${referenceWavPath != null}")
 
             val ok = generateOverride?.invoke(
@@ -500,6 +515,7 @@ class TtsEngine private constructor(
                 outputPath
             )
 
+            currentCoroutineContext().ensureActive()
             if (!ok) {
                 val e = RuntimeException("TTS generation failed")
                 _state.value = TtsState.Error(e)

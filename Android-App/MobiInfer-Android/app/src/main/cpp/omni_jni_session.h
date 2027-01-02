@@ -200,7 +200,8 @@ public:
         return true;
     }
 
-    OmniGenerateOutcome generate(const OmniGenerateRequest & req) {
+    OmniGenerateOutcome generate(const OmniGenerateRequest & req,
+                                 const std::atomic<bool> * cancel_requested = nullptr) {
         OmniGenerateOutcome out;
         auto fail = [&](const std::string & msg, bool cancelled = false) -> OmniGenerateOutcome {
             out.ok          = false;
@@ -210,6 +211,13 @@ public:
             out.error       = msg;
             return out;
         };
+
+        auto cancelled_by_caller = [cancel_requested]() noexcept {
+            return cancel_requested && cancel_requested->load(std::memory_order_acquire);
+        };
+        if (cancelled_by_caller()) {
+            return fail("synthesis cancelled before start", /*cancelled=*/true);
+        }
 
         // Pre-validate request parameters before acquiring any runtime lock or
         // touching OpenMP spin policy.
@@ -268,7 +276,7 @@ public:
             if (active_token_ != token || token->retired.load(std::memory_order_acquire) || !runtime_) {
                 return fail("runtime retired before synthesis started", /*cancelled=*/true);
             }
-            if (my_call_id <= cancel_watermark_) {
+            if (my_call_id <= cancel_watermark_ || cancelled_by_caller()) {
                 return fail("synthesis cancelled before start", /*cancelled=*/true);
             }
             // Safe to reset per-generation cancel flag: we hold both exec_mu_
@@ -290,8 +298,8 @@ public:
             return fail("configured WAV byte cap is too small");
         }
 
-        auto is_cancelled = [&token]() noexcept -> bool {
-            return token->cancel_requested.load(std::memory_order_acquire) ||
+        auto is_cancelled = [&token, &cancelled_by_caller]() noexcept -> bool {
+            return cancelled_by_caller() || token->cancel_requested.load(std::memory_order_acquire) ||
                    token->retired.load(std::memory_order_acquire);
         };
 
