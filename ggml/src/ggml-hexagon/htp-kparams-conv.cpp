@@ -210,7 +210,8 @@ bool htp_kparams_solve_upscale(
     size_t lut_x_size = 0;
     size_t elem_y_sz  = sizeof(uint32_t);
     if (mode_raw == HTP_UPSCALE_MODE_BICUBIC) {
-        lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_bicubic_x), 128);
+        const uint32_t n_chunks = (dst_x + 31) / 32;
+        lut_x_size = hex_round_up((size_t) n_chunks * sizeof(struct upscale_bicubic_x_chunk), 128);
         elem_y_sz  = sizeof(struct upscale_bicubic_y);
     } else if (antialias) {
         lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_antialias_x), 128);

@@ -121,27 +121,44 @@ static void upscale_init_luts_bilinear(
 }
 
 static void upscale_init_luts_bicubic(
-    struct upscale_bicubic_x * lut_x,
+    struct upscale_bicubic_x_chunk * lut_x,
     struct upscale_bicubic_y * lut_y,
     const struct htp_tensor * src0,
     const struct htp_tensor * dst,
     const struct htp_upscale_kernel_params * p
 ) {
-    const uint32_t src_x = src0->ne[0];
-    const uint32_t src_y = src0->ne[1];
-    const uint32_t dst_x = dst->ne[0];
-    const uint32_t dst_y = dst->ne[1];
+    const uint32_t src_x    = src0->ne[0];
+    const uint32_t src_y    = src0->ne[1];
+    const uint32_t dst_x    = dst->ne[0];
+    const uint32_t dst_y    = dst->ne[1];
+    const uint32_t n_chunks = (dst_x + VLEN_FP32 - 1) / VLEN_FP32;
 
-    for (uint32_t ox = 0; ox < dst_x; ++ox) {
-        float xf = ((float) ox + p->pixel_offset) * p->inv_sf0 - p->pixel_offset;
-        int32_t x0 = (int32_t) floorf(xf);
-        float dx = xf - (float) x0;
-        bicubic_weights(dx, lut_x[ox].w);
+    for (uint32_t c = 0; c < n_chunks; ++c) {
+        struct upscale_bicubic_x_chunk * chunk = &lut_x[c];
+        const uint32_t ox_start = c * VLEN_FP32;
+        for (uint32_t l = 0; l < VLEN_FP32; ++l) {
+            const uint32_t ox = ox_start + l;
+            if (ox < dst_x) {
+                const float xf = ((float) ox + p->pixel_offset) * p->inv_sf0 - p->pixel_offset;
+                const int32_t x0 = (int32_t) floorf(xf);
+                float w[4];
+                bicubic_weights(xf - (float) x0, w);
 
-        lut_x[ox].x[0] = clamp_i32(x0 - 1, 0, (int32_t) src_x - 1);
-        lut_x[ox].x[1] = clamp_i32(x0 + 0, 0, (int32_t) src_x - 1);
-        lut_x[ox].x[2] = clamp_i32(x0 + 1, 0, (int32_t) src_x - 1);
-        lut_x[ox].x[3] = clamp_i32(x0 + 2, 0, (int32_t) src_x - 1);
+                chunk->off[0][l] = clamp_i32(x0 - 1, 0, (int32_t) src_x - 1) * (int32_t) sizeof(float);
+                chunk->off[1][l] = clamp_i32(x0 + 0, 0, (int32_t) src_x - 1) * (int32_t) sizeof(float);
+                chunk->off[2][l] = clamp_i32(x0 + 1, 0, (int32_t) src_x - 1) * (int32_t) sizeof(float);
+                chunk->off[3][l] = clamp_i32(x0 + 2, 0, (int32_t) src_x - 1) * (int32_t) sizeof(float);
+                chunk->w[0][l]   = w[0];
+                chunk->w[1][l]   = w[1];
+                chunk->w[2][l]   = w[2];
+                chunk->w[3][l]   = w[3];
+            } else {
+                for (uint32_t t = 0; t < 4; ++t) {
+                    chunk->off[t][l] = 0;
+                    chunk->w[t][l]   = 0.0f;
+                }
+            }
+        }
     }
     for (uint32_t oy = 0; oy < dst_y; ++oy) {
         float yf = ((float) oy + p->pixel_offset) * p->inv_sf1 - p->pixel_offset;
@@ -826,6 +843,78 @@ static void compute_bilinear_antialias_chunk(
     }
 }
 
+static inline HVX_Vector hvx_vec_wsum4_f32(
+    HVX_Vector w0, HVX_Vector v0,
+    HVX_Vector w1, HVX_Vector v1,
+    HVX_Vector w2, HVX_Vector v2,
+    HVX_Vector w3, HVX_Vector v3
+) {
+#if __HVX_ARCH__ < 79
+    const HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(w0, v0);
+    const HVX_Vector p1 = Q6_Vqf32_vmpy_VsfVsf(w1, v1);
+    const HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(w2, v2);
+    const HVX_Vector p3 = Q6_Vqf32_vmpy_VsfVsf(w3, v3);
+    const HVX_Vector s0 = Q6_Vqf32_vadd_Vqf32Vqf32(p0, p1);
+    const HVX_Vector s1 = Q6_Vqf32_vadd_Vqf32Vqf32(p2, p3);
+    return Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
+#else
+    const HVX_Vector s0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(w0, v0), hvx_vec_mul_f32_f32(w1, v1));
+    const HVX_Vector s1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(w2, v2), hvx_vec_mul_f32_f32(w3, v3));
+    return hvx_vec_add_f32_f32(s0, s1);
+#endif
+}
+
+static inline void compute_bicubic_chunk_32(
+    float * restrict dst_chunk,
+    const float * restrict R_buf,
+    float * restrict tmp_a,
+    float * restrict tmp_b,
+    uint32_t region_size,
+    const struct upscale_bicubic_x_chunk * restrict chunk,
+    uint32_t nbytes
+) {
+    Q6_vgather_ARMVw((HVX_Vector *) tmp_a, (size_t) R_buf, region_size, hvx_vmem(chunk->off[0]));
+    Q6_vgather_ARMVw((HVX_Vector *) tmp_b, (size_t) R_buf, region_size, hvx_vmem(chunk->off[1]));
+
+    hvx_gather_sync(tmp_a);
+    const HVX_Vector vg0 = hvx_vmem(tmp_a);
+    Q6_vgather_ARMVw((HVX_Vector *) tmp_a, (size_t) R_buf, region_size, hvx_vmem(chunk->off[2]));
+#if __HVX_ARCH__ < 79
+    const HVX_Vector p0 = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(chunk->w[0]), vg0);
+#else
+    const HVX_Vector p0 = hvx_vec_mul_f32_f32(hvx_vmem(chunk->w[0]), vg0);
+#endif
+
+    hvx_gather_sync(tmp_b);
+    const HVX_Vector vg1 = hvx_vmem(tmp_b);
+    Q6_vgather_ARMVw((HVX_Vector *) tmp_b, (size_t) R_buf, region_size, hvx_vmem(chunk->off[3]));
+#if __HVX_ARCH__ < 79
+    const HVX_Vector s0 = Q6_Vqf32_vadd_Vqf32Vqf32(p0, Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(chunk->w[1]), vg1));
+#else
+    const HVX_Vector s0 = hvx_vec_add_f32_f32(p0, hvx_vec_mul_f32_f32(hvx_vmem(chunk->w[1]), vg1));
+#endif
+
+    hvx_gather_sync(tmp_a);
+    const HVX_Vector vg2 = hvx_vmem(tmp_a);
+#if __HVX_ARCH__ < 79
+    const HVX_Vector p2 = Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(chunk->w[2]), vg2);
+#else
+    const HVX_Vector p2 = hvx_vec_mul_f32_f32(hvx_vmem(chunk->w[2]), vg2);
+#endif
+
+    hvx_gather_sync(tmp_b);
+    const HVX_Vector vg3 = hvx_vmem(tmp_b);
+#if __HVX_ARCH__ < 79
+    const HVX_Vector s1  = Q6_Vqf32_vadd_Vqf32Vqf32(p2, Q6_Vqf32_vmpy_VsfVsf(hvx_vmem(chunk->w[3]), vg3));
+    const HVX_Vector val = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(s0, s1));
+#else
+    const HVX_Vector s1  = hvx_vec_add_f32_f32(p2, hvx_vec_mul_f32_f32(hvx_vmem(chunk->w[3]), vg3));
+    const HVX_Vector val = hvx_vec_add_f32_f32(s0, s1);
+#endif
+
+    hvx_vec_store_u(dst_chunk, nbytes, val);
+}
+
 static void compute_bicubic_chunk(
     const struct upscale_context * ctx,
     const float * srcb,
@@ -836,12 +925,17 @@ static void compute_bicubic_chunk(
     uint32_t dst_y_count,
     uint32_t src_y_start
 ) {
-    (void) R_buf;
-    (void) gather_tmp;
+    // Fully HVX-vectorized separable 2-pass bicubic interpolation:
+    // 1) Vertical 4-row HVX weighted sum into 128B-aligned VTCM R_buf[0..src_x)
+    // 2) Horizontal double-buffered VTCM Q6_vgather_ARMVw + HVX FMA over 32-output chunks
     const uint32_t src_x = ctx->octx->src[0]->ne[0];
     const uint32_t dst_x = ctx->octx->dst->ne[0];
-    const struct upscale_bicubic_x * lut_x = (const struct upscale_bicubic_x *) ctx->lut_x;
+    const struct upscale_bicubic_x_chunk * lut_x = (const struct upscale_bicubic_x_chunk *) ctx->lut_x;
     const struct upscale_bicubic_y * lut_y = (const struct upscale_bicubic_y *) ctx->lut_y;
+    const uint32_t n_chunks = (dst_x + VLEN_FP32 - 1) / VLEN_FP32;
+    const uint32_t region_size = hex_round_up(src_x * sizeof(float), 128);
+    float * tmp_a = gather_tmp;
+    float * tmp_b = gather_tmp + VLEN_FP32;
 
     for (uint32_t oy = dst_y_start; oy < dst_y_start + dst_y_count; ++oy) {
         const struct upscale_bicubic_y * ey = &lut_y[oy];
@@ -850,44 +944,25 @@ static void compute_bicubic_chunk(
         const float * r2 = srcb + (uint32_t) (ey->y[2] - (int32_t) src_y_start) * src_x;
         const float * r3 = srcb + (uint32_t) (ey->y[3] - (int32_t) src_y_start) * src_x;
 
-        float * dst_row = dstb + (oy - dst_y_start) * dst_x;
-
         const HVX_Vector vwy0 = hvx_vec_splat_f32(ey->w[0]);
         const HVX_Vector vwy1 = hvx_vec_splat_f32(ey->w[1]);
         const HVX_Vector vwy2 = hvx_vec_splat_f32(ey->w[2]);
         const HVX_Vector vwy3 = hvx_vec_splat_f32(ey->w[3]);
 
-        for (uint32_t ox = 0; ox < dst_x; ox += VLEN_FP32) {
-            const uint32_t rem = dst_x - ox;
+        for (uint32_t sx = 0; sx < src_x; sx += VLEN_FP32) {
+            const HVX_Vector vr0 = hvx_vmemu(r0 + sx);
+            const HVX_Vector vr1 = hvx_vmemu(r1 + sx);
+            const HVX_Vector vr2 = hvx_vmemu(r2 + sx);
+            const HVX_Vector vr3 = hvx_vmemu(r3 + sx);
+            hvx_vmem(R_buf + sx) = hvx_vec_wsum4_f32(vwy0, vr0, vwy1, vr1, vwy2, vr2, vwy3, vr3);
+        }
+
+        float * dst_row = dstb + (oy - dst_y_start) * dst_x;
+        for (uint32_t c = 0; c < n_chunks; ++c) {
+            const uint32_t ox     = c * VLEN_FP32;
+            const uint32_t rem    = dst_x - ox;
             const uint32_t nbytes = (rem < VLEN_FP32) ? (rem * sizeof(float)) : VLEN;
-
-            float v0[VLEN_FP32] __attribute__((aligned(128)));
-            float v1[VLEN_FP32] __attribute__((aligned(128)));
-            float v2[VLEN_FP32] __attribute__((aligned(128)));
-            float v3[VLEN_FP32] __attribute__((aligned(128)));
-
-            const uint32_t cnt = rem < VLEN_FP32 ? rem : VLEN_FP32;
-            for (uint32_t l = 0; l < cnt; ++l) {
-                const struct upscale_bicubic_x * e = &lut_x[ox + l];
-                v0[l] = r0[e->x[0]] * e->w[0] + r0[e->x[1]] * e->w[1] + r0[e->x[2]] * e->w[2] + r0[e->x[3]] * e->w[3];
-                v1[l] = r1[e->x[0]] * e->w[0] + r1[e->x[1]] * e->w[1] + r1[e->x[2]] * e->w[2] + r1[e->x[3]] * e->w[3];
-                v2[l] = r2[e->x[0]] * e->w[0] + r2[e->x[1]] * e->w[1] + r2[e->x[2]] * e->w[2] + r2[e->x[3]] * e->w[3];
-                v3[l] = r3[e->x[0]] * e->w[0] + r3[e->x[1]] * e->w[1] + r3[e->x[2]] * e->w[2] + r3[e->x[3]] * e->w[3];
-            }
-            for (uint32_t l = cnt; l < VLEN_FP32; ++l) {
-                v0[l] = v1[l] = v2[l] = v3[l] = 0.0f;
-            }
-
-            const HVX_Vector vv0 = *(const HVX_Vector *) v0;
-            const HVX_Vector vv1 = *(const HVX_Vector *) v1;
-            const HVX_Vector vv2 = *(const HVX_Vector *) v2;
-            const HVX_Vector vv3 = *(const HVX_Vector *) v3;
-
-            const HVX_Vector acc0 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(vwy0, vv0), hvx_vec_mul_f32_f32(vwy1, vv1));
-            const HVX_Vector acc1 = hvx_vec_add_f32_f32(hvx_vec_mul_f32_f32(vwy2, vv2), hvx_vec_mul_f32_f32(vwy3, vv3));
-            const HVX_Vector val  = hvx_vec_add_f32_f32(acc0, acc1);
-
-            hvx_vec_store_u(dst_row + ox, nbytes, val);
+            compute_bicubic_chunk_32(dst_row + ox, R_buf, tmp_a, tmp_b, region_size, &lut_x[c], nbytes);
         }
     }
 }
@@ -1038,7 +1113,8 @@ int op_upscale(struct htp_ops_context * octx) {
     size_t elem_y_sz  = sizeof(uint32_t);
 
     if (p->mode == HTP_UPSCALE_MODE_BICUBIC) {
-        lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_bicubic_x), 128);
+        const uint32_t n_chunks = (dst_x + VLEN_FP32 - 1) / VLEN_FP32;
+        lut_x_size = hex_round_up((size_t) n_chunks * sizeof(struct upscale_bicubic_x_chunk), 128);
         elem_y_sz  = sizeof(struct upscale_bicubic_y);
     } else if (p->antialias) {
         lut_x_size = hex_round_up(dst_x * sizeof(struct upscale_antialias_x), 128);
@@ -1069,7 +1145,7 @@ int op_upscale(struct htp_ops_context * octx) {
     if (p->mode == HTP_UPSCALE_MODE_NEAREST) {
         upscale_init_luts_nearest((uint32_t *) lut_x, (uint32_t *) lut_y, src0, dst, p);
     } else if (p->mode == HTP_UPSCALE_MODE_BICUBIC) {
-        upscale_init_luts_bicubic((struct upscale_bicubic_x *) lut_x, (struct upscale_bicubic_y *) lut_y, src0, dst, p);
+        upscale_init_luts_bicubic((struct upscale_bicubic_x_chunk *) lut_x, (struct upscale_bicubic_y *) lut_y, src0, dst, p);
     } else if (p->antialias) {
         uint8_t * aa_scratch = (uint8_t *) base_scratch + total_lut_size;
         const size_t aa_scratch_bytes = octx->ctx->ddr_spad_size - total_lut_size;

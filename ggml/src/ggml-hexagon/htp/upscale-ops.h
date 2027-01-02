@@ -75,9 +75,9 @@ struct upscale_bilinear_y {
     float    wy1;
 };
 
-struct upscale_bicubic_x {
-    int32_t x[4];
-    float   w[4];
+struct __attribute__((aligned(128))) upscale_bicubic_x_chunk {
+    int32_t off[4][32];
+    float   w[4][32];
 };
 
 struct upscale_bicubic_y {
