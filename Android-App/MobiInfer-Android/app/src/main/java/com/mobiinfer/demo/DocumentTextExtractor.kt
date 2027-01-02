@@ -651,6 +651,8 @@ object DocumentTextExtractor {
 
         val handler = object : DefaultHandler() {
             private var inText = false
+            private var inTabStops = false
+            private var deletionDepth = 0
             private var tableDepth = 0
             private var inCell = false
             private var cellIndexInRow = 0
@@ -670,6 +672,7 @@ object DocumentTextExtractor {
                 if (out.length >= MAX_FULL_EXTRACT_CHARS) throw ExtractCharLimitReached()
                 val tag = localTag(localName, qName)
                 when (tag) {
+                    "del" -> deletionDepth++
                     "tbl" -> tableDepth++
                     "tr" -> cellIndexInRow = 0
                     "tc" -> {
@@ -690,8 +693,13 @@ object DocumentTextExtractor {
                     "t", "delText" -> {
                         if (tag == "t") inText = true
                     }
-                    "tab" -> {
+                    "tabs" -> inTabStops = true
+                    "tab" -> if (!inTabStops) {
                         out.append('\t')
+                        currentParagraphHasText = true
+                    }
+                    "noBreakHyphen" -> if (deletionDepth == 0) {
+                        out.append('\u2011')
                         currentParagraphHasText = true
                     }
                     "br", "cr" -> {
@@ -714,7 +722,9 @@ object DocumentTextExtractor {
             override fun endElement(uri: String?, localName: String?, qName: String?) {
                 val tag = localTag(localName, qName)
                 when (tag) {
+                    "del" -> deletionDepth--
                     "t" -> inText = false
+                    "tabs" -> inTabStops = false
                     "p" -> {
                         if (inCell) {
                             if (currentParagraphHasText) paragraphsInCell++
@@ -2352,7 +2362,9 @@ object DocumentTextExtractor {
         return trimToCleanBoundary(charLimited.substring(0, cut))
     }
 
-    private fun trimToCleanBoundary(slice: String): String {
+    private fun trimToCleanBoundary(rawSlice: String): String {
+        // A UTF-16 prefix may end between the two halves of a supplementary character.
+        val slice = if (rawSlice.lastOrNull()?.isHighSurrogate() == true) rawSlice.dropLast(1) else rawSlice
         if (slice.length < 32) return slice.trimEnd()
         val floor = (slice.length * 85) / 100
         val lastNl = slice.lastIndexOf('\n')
@@ -2391,6 +2403,8 @@ object DocumentTextExtractor {
             }
             i++
         }
+        // The character cap (or DOCX SAX cap before normalization) may split a pair.
+        if (sb.lastOrNull()?.isHighSurrogate() == true) sb.setLength(sb.length - 1)
         return sb.toString().trim()
     }
 
