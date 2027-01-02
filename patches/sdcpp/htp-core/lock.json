@@ -2,7 +2,7 @@
   "lock_version": 2,
   "layer_id": "htp-core",
   "layer_toml_sha256": "8f4eec510a04e7bf3b97c192b92b15aa12724f1cf2987f3fc0a4d578e5c27127",
-  "series_sha256": "a5044dbdad2e1367ebb24b8786b6016d010ed8d4cdd3f7d39f5cc8b9bf1de7a4",
+  "series_sha256": "023239488e7292864c7e39d019443df5095b050ae1a6a19f0c22fba6b95d641d",
   "patches": [
     {
       "name": "hexagon-backend-driver.patch",
@@ -31,6 +31,10 @@
     {
       "name": "hexagon-shared-swiglu-and-norm-mod-fusion.patch",
       "sha256": "c3c8711cf80f0f5846400bb22e33d54a23017d6d91f17c015f4b2573da483a3b"
+    },
+    {
+      "name": "hexagon-htp-repeat-dma.patch",
+      "sha256": "ee362bd539d2b81ef5208f9c8f381849d424e6bdb6648a3e124c156bf3a802fe"
     }
   ],
   "overlays": [
