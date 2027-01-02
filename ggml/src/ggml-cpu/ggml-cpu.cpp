@@ -7,6 +7,8 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <cstdlib>
+#include <cstring>
 #include <new>
 #include <string>
 #include <vector>
@@ -644,6 +646,125 @@ static ggml_backend_feature * ggml_backend_cpu_get_features(ggml_backend_reg_t r
     GGML_UNUSED(reg);
 }
 
+static void * ggml_backend_cpu_alloc_only_buffer_get_base(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+    return buffer->context;
+}
+
+static void ggml_backend_cpu_alloc_only_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    GGML_ASSERT(buffer);
+#if defined(_WIN32)
+    ggml_aligned_free(buffer->context, buffer->size > 0 ? buffer->size : 4096);
+#else
+    free(buffer->context);
+#endif
+}
+
+static void ggml_backend_cpu_alloc_only_buffer_memset_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, uint8_t value, size_t offset, size_t size) {
+    GGML_ASSERT(tensor);
+    memset((char *) tensor->data + offset, value, size);
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_cpu_alloc_only_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    GGML_ASSERT(tensor);
+    memcpy((char *) tensor->data + offset, data, size);
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_cpu_alloc_only_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    GGML_ASSERT(tensor);
+    memcpy(data, (const char *) tensor->data + offset, size);
+    GGML_UNUSED(buffer);
+}
+
+static bool ggml_backend_cpu_alloc_only_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * src, struct ggml_tensor * dst) {
+    GGML_ASSERT(src);
+    if (ggml_backend_buffer_is_host(src->buffer)) {
+        memcpy(dst->data, src->data, ggml_nbytes(src));
+        return true;
+    }
+    return false;
+    GGML_UNUSED(buffer);
+}
+
+static void ggml_backend_cpu_alloc_only_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+    GGML_ASSERT(buffer);
+    if (buffer->size > 0) {
+        memset(buffer->context, value, buffer->size);
+    }
+}
+
+static const struct ggml_backend_buffer_i ggml_backend_cpu_alloc_only_buffer_i = {
+    /* .free_buffer     = */ ggml_backend_cpu_alloc_only_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cpu_alloc_only_buffer_get_base,
+    /* .init_tensor     = */ NULL,
+    /* .memset_tensor   = */ ggml_backend_cpu_alloc_only_buffer_memset_tensor,
+    /* .set_tensor      = */ ggml_backend_cpu_alloc_only_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cpu_alloc_only_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_cpu_alloc_only_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cpu_alloc_only_buffer_clear,
+    /* .reset           = */ NULL,
+};
+
+static const char * ggml_backend_cpu_alloc_only_buffer_type_get_name(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return "CPU_AllocOnly";
+}
+
+static ggml_backend_buffer_t ggml_backend_cpu_alloc_only_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    constexpr size_t kPageAlign = 4096;
+    const size_t alloc_size = size > 0 ? GGML_PAD(size, kPageAlign) : kPageAlign;
+    void * data = NULL;
+#if defined(_WIN32)
+    data = ggml_aligned_malloc(alloc_size);
+#else
+    if (posix_memalign(&data, kPageAlign, alloc_size) != 0) {
+        data = NULL;
+    }
+#endif
+    if (data == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate CPU_AllocOnly buffer of size %zu\n", __func__, size);
+        return NULL;
+    }
+    return ggml_backend_buffer_init(buft, ggml_backend_cpu_alloc_only_buffer_i, data, size);
+}
+
+static size_t ggml_backend_cpu_alloc_only_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    // Keep buffer base 4 KiB page-aligned (via alloc_buffer) for O_DIRECT while
+    // using 64 B per-tensor alignment so small synthetic tensors shrink cleanly
+    // and real 4 KiB-stride MoE experts stay naturally page-aligned.
+    return 64;
+}
+
+static bool ggml_backend_cpu_alloc_only_buffer_type_is_host(ggml_backend_buffer_type_t buft) {
+    GGML_UNUSED(buft);
+    return true;
+}
+
+static ggml_backend_buffer_type_t ggml_backend_cpu_dev_buffer_type_alloc_only(size_t dev_idx) {
+    GGML_UNUSED(dev_idx);
+    static struct ggml_backend_buffer_type buft = {
+        /* .iface   = */ {
+            /* .get_name            = */ ggml_backend_cpu_alloc_only_buffer_type_get_name,
+            /* .alloc_buffer        = */ ggml_backend_cpu_alloc_only_buffer_type_alloc_buffer,
+            /* .alloc_buffer_n      = */ NULL,
+            /* .get_alignment       = */ ggml_backend_cpu_alloc_only_buffer_type_get_alignment,
+            /* .get_max_size        = */ NULL,
+            /* .get_alloc_size      = */ NULL,
+            /* .get_alloc_size_n    = */ NULL,
+            /* .is_host             = */ ggml_backend_cpu_alloc_only_buffer_type_is_host,
+            /* .is_host_addressable = */ NULL,
+        },
+        /* .device  = */ ggml_backend_reg_dev_get(ggml_backend_cpu_reg(), 0),
+        /* .context = */ NULL,
+    };
+    return &buft;
+}
+
 static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const char * name) {
     if (strcmp(name, "ggml_backend_set_n_threads") == 0) {
         ggml_backend_set_n_threads_t fct = ggml_backend_cpu_set_n_threads;
@@ -652,6 +773,9 @@ static void * ggml_backend_cpu_get_proc_address(ggml_backend_reg_t reg, const ch
     if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
         ggml_backend_dev_get_extra_bufts_t fct = ggml_backend_cpu_device_get_extra_buffers_type;
         return (void *)fct;
+    }
+    if (strcmp(name, "ggml_backend_dev_buffer_type_alloc_only") == 0) {
+        return (void *)ggml_backend_cpu_dev_buffer_type_alloc_only;
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cpu_get_features;

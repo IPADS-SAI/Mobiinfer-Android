@@ -66,6 +66,48 @@ inline int llama_classify_non_prime_freqs(
     return count;
 }
 
+// Pure helper: identify the lowest-frequency cluster when a heterogeneous SoC has
+// at least 4 cores in the lowest tier and at least 4 higher-frequency compute cores
+// (e.g. Dimensity 8400 4x2.1GHz + 3x3.0GHz + 1x3.25GHz all-big-core layout).
+// On CPU-compute devices without an NPU, pinning MoE flash I/O & prefetch threads
+// to the lower-frequency cluster keeps the 4 fast compute cores completely uncontended.
+inline int llama_classify_low_tier_io_freqs(
+        const long * freqs,
+        int          n_cpus,
+        bool *       out_low_tier) {
+    if (freqs == nullptr || out_low_tier == nullptr || n_cpus < 8) {
+        return 0;
+    }
+    long min_freq = 0;
+    long max_freq = 0;
+    for (int c = 0; c < n_cpus; ++c) {
+        out_low_tier[c] = false;
+        if (freqs[c] <= 0) {
+            return 0;
+        }
+        if (c == 0 || freqs[c] < min_freq) min_freq = freqs[c];
+        if (c == 0 || freqs[c] > max_freq) max_freq = freqs[c];
+    }
+    if (max_freq <= min_freq) {
+        return 0;
+    }
+    int low_count = 0;
+    int fast_count = 0;
+    for (int c = 0; c < n_cpus; ++c) {
+        if (freqs[c] == min_freq) {
+            out_low_tier[c] = true;
+            ++low_count;
+        } else {
+            ++fast_count;
+        }
+    }
+    if (low_count < 4 || fast_count < 4) {
+        for (int c = 0; c < n_cpus; ++c) out_low_tier[c] = false;
+        return 0;
+    }
+    return low_count;
+}
+
 inline bool llama_affinity_env_is_false(const char * val) {
     if (!val || !*val) {
         return false;
@@ -182,6 +224,132 @@ inline const llama_non_prime_topology & llama_get_non_prime_topology() {
     return topo;
 }
 
+struct llama_low_tier_io_topology {
+    static constexpr int kMaxCpus = 64;
+
+    cpu_set_t mask;
+    int       low_tier_count = 0;
+
+    llama_low_tier_io_topology() {
+        CPU_ZERO(&mask);
+        const long conf_cpus = sysconf(_SC_NPROCESSORS_CONF);
+        if (conf_cpus < 8 || conf_cpus > kMaxCpus || conf_cpus > CPU_SETSIZE) {
+            return;
+        }
+        long freqs[kMaxCpus] = { 0 };
+        for (int c = 0; c < (int) conf_cpus; ++c) {
+            char path[128];
+            std::snprintf(path, sizeof(path),
+                          "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            FILE * fp = std::fopen(path, "rb");
+            if (!fp) {
+                return;
+            }
+            long f = 0;
+            const bool ok = (std::fscanf(fp, "%ld", &f) == 1 && f > 0);
+            std::fclose(fp);
+            if (!ok) {
+                return;
+            }
+            freqs[c] = f;
+        }
+        bool is_low[kMaxCpus] = { false };
+        low_tier_count = llama_classify_low_tier_io_freqs(freqs, (int) conf_cpus, is_low);
+        if (low_tier_count > 0) {
+            for (int c = 0; c < (int) conf_cpus; ++c) {
+                if (is_low[c]) {
+                    CPU_SET(c, &mask);
+                }
+            }
+        }
+    }
+};
+
+inline const llama_low_tier_io_topology & llama_get_low_tier_io_topology() {
+    static const llama_low_tier_io_topology topo;
+    return topo;
+}
+
+inline bool llama_io_cpumask_is_legacy() {
+    const char * env = llama_affinity_getenv("LLAMA_MOE_IO_CPUMASK");
+    if (!env || !*env) {
+        return false;
+    }
+    std::string s(env);
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return (char) std::tolower(c);
+    });
+    return s == "legacy" || s == "perf" || s == "0" || s == "off";
+}
+
+// Parse explicit hex CPU mask from LLAMA_MOE_IO_CPUMASK (e.g. "0x0f" or "0f").
+// Returns >0 (pinned CPU count) if applied, 0 if unset/invalid/legacy.
+inline int llama_pin_current_thread_io_cpumask_env() {
+    const char * env = llama_affinity_getenv("LLAMA_MOE_IO_CPUMASK");
+    if (!env || !*env || llama_io_cpumask_is_legacy()) {
+        return 0;
+    }
+    char * end = nullptr;
+    const unsigned long long bits = std::strtoull(env, &end, 16);
+    if (end == env || bits == 0) {
+        return 0;
+    }
+    cpu_set_t req;
+    CPU_ZERO(&req);
+    const long conf_cpus = sysconf(_SC_NPROCESSORS_CONF);
+    const int limit = std::min<int>(conf_cpus > 0 ? (int) conf_cpus : 64, std::min<int>(64, (int) CPU_SETSIZE));
+    for (int c = 0; c < limit; ++c) {
+        if ((bits >> c) & 1ULL) {
+            CPU_SET(c, &req);
+        }
+    }
+    if (CPU_COUNT(&req) == 0) {
+        return 0;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) == 0) {
+        cpu_set_t effective;
+        CPU_ZERO(&effective);
+        CPU_AND(&effective, &req, &allowed);
+        if (CPU_COUNT(&effective) > 0) {
+            if (sched_setaffinity(0, sizeof(effective), &effective) == 0) {
+                return CPU_COUNT(&effective);
+            }
+        }
+    }
+    if (sched_setaffinity(0, sizeof(req), &req) == 0) {
+        return CPU_COUNT(&req);
+    }
+    return 0;
+}
+
+inline int llama_pin_current_thread_low_tier_io_if(bool enabled, int min_required = 4) {
+    if (!enabled) {
+        return 0;
+    }
+    const auto & topo = llama_get_low_tier_io_topology();
+    if (topo.low_tier_count < min_required) {
+        return 0;
+    }
+    cpu_set_t allowed;
+    CPU_ZERO(&allowed);
+    if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0) {
+        return 0;
+    }
+    cpu_set_t effective;
+    CPU_ZERO(&effective);
+    CPU_AND(&effective, &topo.mask, &allowed);
+    const int eff_count = CPU_COUNT(&effective);
+    if (eff_count < min_required) {
+        return 0;
+    }
+    if (sched_setaffinity(0, sizeof(effective), &effective) != 0) {
+        return 0;
+    }
+    return eff_count;
+}
+
 #endif // defined(__linux__)
 
 // Intersect detected non-prime CPUs with the calling thread's current
@@ -285,7 +453,18 @@ inline int llama_configure_worker_thread_explicit(
         bool         pin_non_prime,
         int          io_nice) {
     llama_set_current_thread_name(thread_name);
-    const int pinned = llama_pin_current_thread_non_prime_if(pin_non_prime, 4);
+    int pinned = 0;
+#if defined(__linux__)
+    pinned = llama_pin_current_thread_io_cpumask_env();
+#if !defined(GGML_USE_HEXAGON)
+    if (pinned == 0 && pin_non_prime && !llama_io_cpumask_is_legacy()) {
+        pinned = llama_pin_current_thread_low_tier_io_if(true, 4);
+    }
+#endif
+#endif
+    if (pinned == 0) {
+        pinned = llama_pin_current_thread_non_prime_if(pin_non_prime, 4);
+    }
 #if defined(__linux__)
     if (io_nice > 0) {
         const int nice_val = std::min(io_nice, 19);
