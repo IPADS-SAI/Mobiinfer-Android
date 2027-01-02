@@ -9,6 +9,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import kotlin.math.roundToInt
 
 class ImageTimingEstimatorTest {
 
@@ -231,7 +232,13 @@ class ImageTimingEstimatorTest {
         val complete = ImageTimingEstimator.progress(estimates, allTiles, startedAt + 4_000, between.fraction)
         assertEquals(weights.sampleEnd + weights.decodeShare / 4, first.fraction, 1e-6f)
         assertEquals(weights.sampleEnd + weights.decodeShare * 1.5f / 4, between.fraction, 1e-6f)
+        assertEquals(3_000L, first.remainingMs)
+        assertEquals(2_500L, between.remainingMs)
         assertEquals(ImageTimingEstimator.PROGRESS_MAX, complete.fraction, 0f)
+
+        val slowTile = decode.copy(steps = StepProgress().record(1, 4, startedAt + 2_000))
+        val slow = ImageTimingEstimator.progress(estimates, slowTile, startedAt + 2_000, start.fraction)
+        assertEquals(6_000L, slow.remainingMs)
     }
 
     @Test
@@ -394,5 +401,56 @@ class ImageTimingEstimatorTest {
             "Real timings must remain plausible so saveTiming() persists them",
             ImageTimingEstimator.isPlausibleTiming(8, engine.encodeMs, engine.stepMs, engine.decodeMs),
         )
+    }
+
+    @Test
+    fun zeroAndNonFiniteInputsProduceFiniteBoundedProgressWithoutThrowing() {
+        val zeroEst = StageEstimates(0L, 0L, 0, 0L)
+        val zeroWeights = ImageTimingEstimator.stageWeights(zeroEst)
+        assertEquals(
+            ImageTimingEstimator.PROGRESS_MAX - ImageTimingEstimator.LOAD_FLOOR,
+            zeroWeights.encodeShare + zeroWeights.sampleShare + zeroWeights.decodeShare,
+            1e-6f,
+        )
+
+        val stages = listOf(
+            ImageEngine.STAGE_LOADING,
+            ImageEngine.STAGE_RELOADING,
+            ImageEngine.STAGE_ENCODING,
+            ImageEngine.STAGE_SAMPLING,
+            ImageEngine.STAGE_DECODING,
+        )
+        for (stage in stages) {
+            for (steps in listOf(StepProgress(), StepProgress(total = 4))) {
+                val state = StageProgress(stage, startedAtMs = 1_000L, steps = steps)
+                for (prev in listOf(0f, Float.NaN, Float.POSITIVE_INFINITY, Float.NEGATIVE_INFINITY)) {
+                    val result = ImageTimingEstimator.progress(zeroEst, state, nowMs = 2_500L, previousFraction = prev)
+                    assertTrue("fraction must be finite for stage=$stage prev=$prev", result.fraction.isFinite())
+                    assertTrue(
+                        "fraction must stay within [0, PROGRESS_MAX] (got ${result.fraction})",
+                        result.fraction in 0f..ImageTimingEstimator.PROGRESS_MAX,
+                    )
+                    assertTrue(result.remainingMs >= ImageTimingEstimator.MIN_REMAINING_MS)
+                    val pct = (result.fraction * 100f).roundToInt()
+                    assertTrue(pct in 0..99)
+                }
+            }
+        }
+
+        val stepProgress = StepProgress(completed = 1, total = 8, lastStepAtMs = 2_000L)
+        for (badSpeed in listOf(0.0, -50.0, Double.NaN, Double.POSITIVE_INFINITY, Double.NEGATIVE_INFINITY)) {
+            val done = stepProgress.interpolatedSteps(1_000L, 2_500L, badSpeed, totalSteps = 8)
+            assertTrue("interpolatedSteps must be finite for speed=$badSpeed", done.isFinite())
+            assertEquals(1.0, done, 0.0)
+        }
+
+        val zeroSpecEst = ImageTimingEstimator.stageEstimates(
+            ImageDrawSpec("sd-moss-image-q4", width = 0, height = 0, steps = 0, cfg = 0f, promptChars = 0),
+            stored = null,
+        )
+        assertTrue(zeroSpecEst.encodeMs > 0L)
+        assertTrue(zeroSpecEst.perStepMs > 0L)
+        assertTrue(zeroSpecEst.decodeMs > 0L)
+        assertEquals(1, zeroSpecEst.steps)
     }
 }

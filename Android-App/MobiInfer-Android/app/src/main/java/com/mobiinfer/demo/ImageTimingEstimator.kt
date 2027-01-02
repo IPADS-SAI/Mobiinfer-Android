@@ -187,9 +187,9 @@ object ImageTimingEstimator {
     }
 
     fun stageWeights(est: StageEstimates): StageWeights {
-        val total = est.totalMs.toFloat()
-        val encodeShare = (est.encodeMs / total).coerceIn(0.06f, 0.35f)
-        val decodeShare = (est.decodeMs / total).coerceIn(0.05f, 0.25f)
+        val total = est.totalMs.coerceAtLeast(1L).toFloat()
+        val encodeShare = (est.encodeMs.coerceAtLeast(0L) / total).coerceIn(0.06f, 0.35f)
+        val decodeShare = (est.decodeMs.coerceAtLeast(0L) / total).coerceIn(0.05f, 0.25f)
         return StageWeights(encodeShare, PROGRESS_MAX - LOAD_FLOOR - encodeShare - decodeShare, decodeShare)
     }
 
@@ -225,8 +225,12 @@ object ImageTimingEstimator {
 
         fun interpolatedSteps(startedAtMs: Long, nowMs: Long, perStepMs: Double, totalSteps: Int): Double {
             val elapsedMs = (nowMs - (lastStepAtMs ?: startedAtMs)).coerceAtLeast(0L)
-            val subStep = (elapsedMs / perStepMs).coerceIn(0.0, 0.92)
-            return (completed + subStep).coerceAtMost(totalSteps.toDouble())
+            val subStep = if (perStepMs > 0.0 && perStepMs.isFinite()) {
+                (elapsedMs / perStepMs).coerceIn(0.0, 0.92)
+            } else {
+                0.0
+            }
+            return (completed + subStep).coerceAtMost(totalSteps.coerceAtLeast(0).toDouble())
         }
     }
 
@@ -255,32 +259,49 @@ object ImageTimingEstimator {
             }
             ImageEngine.STAGE_SAMPLING -> {
                 val steps = state.steps
-                val total = if (steps.total > 0) steps.total else est.steps
+                val total = (if (steps.total > 0) steps.total else est.steps).coerceAtLeast(1)
                 val speed = steps.measuredPerStepMs(state.startedAtMs) ?: est.perStepMs.toDouble()
                 val done = steps.interpolatedSteps(state.startedAtMs, nowMs, speed, total)
                 val fraction = weights.encodeEnd + weights.sampleShare * (done / total).toFloat()
-                fraction.coerceAtMost(weights.sampleEnd) to ((total - done) * speed + est.decodeMs).toLong()
+                val remaining = if (speed > 0.0 && speed.isFinite()) {
+                    ((total - done) * speed + est.decodeMs.coerceAtLeast(0L)).toLong()
+                } else {
+                    est.decodeMs.coerceAtLeast(0L)
+                }
+                fraction.coerceAtMost(weights.sampleEnd) to remaining
             }
             ImageEngine.STAGE_DECODING -> {
                 val steps = state.steps
-                val part = if (steps.total > 0) {
-                    val speed = steps.measuredPerStepMs(state.startedAtMs) ?: est.decodeMs.toDouble() / steps.total
-                    (steps.interpolatedSteps(state.startedAtMs, nowMs, speed, steps.total) / steps.total).toFloat()
+                if (steps.total > 0) {
+                    val speed = steps.measuredPerStepMs(state.startedAtMs)
+                        ?: (est.decodeMs.coerceAtLeast(0L).toDouble() / steps.total)
+                    val done = steps.interpolatedSteps(state.startedAtMs, nowMs, speed, steps.total)
+                    val part = (done / steps.total).toFloat()
+                    val remaining = if (speed > 0.0 && speed.isFinite()) {
+                        ((steps.total - done) * speed).toLong()
+                    } else {
+                        est.decodeMs - elapsedMs
+                    }
+                    (weights.sampleEnd + weights.decodeShare * part) to remaining
                 } else {
-                    softProgress(elapsedMs, est.decodeMs.toDouble()).coerceAtMost(0.98f)
+                    val part = softProgress(elapsedMs, est.decodeMs.toDouble()).coerceAtMost(0.98f)
+                    (weights.sampleEnd + weights.decodeShare * part) to (est.decodeMs - elapsedMs)
                 }
-                (weights.sampleEnd + weights.decodeShare * part) to (est.decodeMs - elapsedMs)
             }
             else -> (LOAD_FLOOR * softProgress(elapsedMs, LOAD_CRAWL_MS)) to est.totalMs
         }
+        val safePrevious = if (previousFraction.isFinite()) previousFraction else 0f
+        val safeFraction = if (fraction.isFinite()) fraction else safePrevious
         return ProgressEstimate(
-            maxOf(previousFraction, fraction).coerceIn(0f, PROGRESS_MAX),
+            maxOf(safePrevious, safeFraction).coerceIn(0f, PROGRESS_MAX),
             remainingMs.coerceAtLeast(MIN_REMAINING_MS),
         )
     }
 
-    private fun softProgress(elapsedMs: Long, estimateMs: Double): Float =
-        (-expm1(-elapsedMs / estimateMs)).toFloat()
+    private fun softProgress(elapsedMs: Long, estimateMs: Double): Float {
+        if (estimateMs <= 0.0 || !estimateMs.isFinite()) return 0f
+        return (-expm1(-elapsedMs / estimateMs)).toFloat()
+    }
 
     /**
      * Converts packed RGB24 preview bytes into an ARGB_8888 pixel array,

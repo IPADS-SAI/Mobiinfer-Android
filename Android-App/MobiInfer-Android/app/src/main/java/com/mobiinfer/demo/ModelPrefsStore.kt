@@ -1320,7 +1320,13 @@ object ModelPrefsStore {
         val legacy = readImageTiming(preferences)
         val editor = preferences.edit()
         // Keep the previous checkpoint's measurement when replacing the legacy slot.
-        if (legacy.modelId.isNotEmpty() && !preferences.contains("$KEY_IMAGE_ENCODE_MS.${legacy.modelId}")) {
+        if (legacy.modelId.isNotEmpty() &&
+            legacy.modelId != timing.modelId &&
+            legacy.encodeMs > 0L &&
+            legacy.perStepMs > 0L &&
+            legacy.decodeMs > 0L &&
+            !preferences.contains("$KEY_IMAGE_ENCODE_MS.${legacy.modelId}")
+        ) {
             editor.putImageTiming(legacy, suffix = ".${legacy.modelId}")
         }
         if (timing.modelId.isNotEmpty()) editor.putImageTiming(timing, suffix = ".${timing.modelId}")
