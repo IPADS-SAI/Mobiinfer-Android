@@ -1016,6 +1016,249 @@ void test_bound_provider_vulkan_uma_pressure(const std::string & dir_path) {
     std::cout << "Bound Vulkan Provider Q4_K+Q5_K & Q4_0+Q4_0 verified: fused=" << c2.gpu.fused
               << " upload_bytes=" << c2.gpu.bytes << " max_rel_l2=" << c2.gpu.max_relative_l2 << '\n';
 }
+
+// Regression test for lazy-init UMA BDA poisoning:
+// Bind Provider with VulkanExperts, run multi-token prefill (n_tokens > 1,
+// ggml_cpu_moe_begin warming Cache::slots_) BEFORE the first single-token decode
+// fuse_cb call, and also repeat prefill -> decode after pressure reclaim().
+// Asserts fused > 0, exact parity, prefill_hits > 0, and upload_bytes == 0
+// whenever UMA BDA is enabled on the device.
+void test_bound_provider_vulkan_prefill_then_decode_bda(const std::string & dir_path) {
+    constexpr int cols = 512, rows = 256, n_experts = 6, n = 3, n_tokens = 8;
+    const std::string path = dir_path + "/bound-vk-prefill-decode.gguf";
+    std::mt19937 rng(20270102);
+    auto sample = [&] { return (int(rng() % 10001) - 5000) * 0.00005f; };
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_w(
+        ggml_init({ggml_tensor_overhead() * 16, nullptr, /*no_alloc=*/true}), ggml_free);
+    auto make_w = [&](const char * name, int in, int out, ggml_type t) {
+        auto * w = ggml_new_tensor_3d(ctx_w.get(), t, in, out, n_experts);
+        ggml_set_name(w, name);
+        return w;
+    };
+    ggml_tensor * w0_up   = make_w("blk.0.ffn_up_exps.weight",   cols, rows, GGML_TYPE_Q2_K);
+    ggml_tensor * w0_gate = make_w("blk.0.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q2_K);
+    ggml_tensor * w0_down = make_w("blk.0.ffn_down_exps.weight", rows, cols, GGML_TYPE_Q2_K);
+    ggml_tensor * w1_up   = make_w("blk.1.ffn_up_exps.weight",   cols, rows, GGML_TYPE_Q4_0);
+    ggml_tensor * w1_gate = make_w("blk.1.ffn_gate_exps.weight", cols, rows, GGML_TYPE_Q4_0);
+    ggml_tensor * w1_down = make_w("blk.1.ffn_down_exps.weight", rows, cols, GGML_TYPE_Q4_0);
+
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> w_buf(
+        ggml_backend_alloc_ctx_tensors_from_buft(ctx_w.get(), ggml_backend_cpu_buffer_type()),
+        ggml_backend_buffer_free);
+    require(w_buf != nullptr, "failed to allocate prefill-decode Vulkan host weights");
+
+    {
+        std::unique_ptr<gguf_context, decltype(&gguf_free)> g(gguf_init_empty(), gguf_free);
+        require(g != nullptr, "cannot init prefill-decode Vulkan GGUF");
+        for (auto * w : {w0_up, w0_gate, w0_down, w1_up, w1_gate, w1_down}) {
+            std::vector<float> vals(size_t(w->ne[0]) * size_t(w->ne[1]) * size_t(w->ne[2]));
+            std::generate(vals.begin(), vals.end(), sample);
+            require(ggml_quantize_chunk(w->type, vals.data(), w->data, 0,
+                                        w->ne[1] * w->ne[2], w->ne[0], nullptr) == ggml_nbytes(w),
+                    "prefill-decode Vulkan quantize size");
+            gguf_add_tensor(g.get(), w);
+        }
+        require(gguf_write_to_file(g.get(), path.c_str(), false), "cannot write prefill-decode GGUF");
+    }
+
+    struct VkPrefillModel final : llama_model {
+        explicit VkPrefillModel(const llama_model_params & p) : llama_model(p) {}
+        void load_stats(llama_model_loader &) override {}
+        void load_hparams(llama_model_loader &) override {}
+        void load_vocab(llama_model_loader &) override {}
+        bool load_tensors(llama_model_loader &) override { return true; }
+        void load_arch_hparams(llama_model_loader &) override {}
+        void load_arch_tensors(llama_model_loader &) override {}
+        std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params &) const override {
+            return nullptr;
+        }
+    };
+
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx_g(
+        ggml_init({32u << 20, nullptr, false}), ggml_free);
+    // Multi-token prefill inputs: [cols, 1, n_tokens] and [n, n_tokens].
+    auto * x_pf   = ggml_new_tensor_3d(ctx_g.get(), GGML_TYPE_F32, cols, 1, n_tokens);
+    auto * ids_pf = ggml_new_tensor_2d(ctx_g.get(), GGML_TYPE_I32, n, n_tokens);
+    std::generate_n(static_cast<float *>(x_pf->data), cols * n_tokens, sample);
+    auto * pf_routes = static_cast<int32_t *>(ids_pf->data);
+    for (int t = 0; t < n_tokens; ++t) {
+        // Repeat experts {0, 2, 5} across tokens so usage[e] > 1 and mark_hot() admits them.
+        pf_routes[t * n + 0] = 0;
+        pf_routes[t * n + 1] = 2;
+        pf_routes[t * n + 2] = (t < n_tokens - 1) ? 5 : 1;
+    }
+
+    // Single-token decode inputs: [cols] and [n], routing to the exact prefill-warmed experts.
+    auto * x_dec   = ggml_new_tensor_1d(ctx_g.get(), GGML_TYPE_F32, cols);
+    auto * ids_dec = ggml_new_tensor_1d(ctx_g.get(), GGML_TYPE_I32, n);
+    std::generate_n(static_cast<float *>(x_dec->data), cols, sample);
+    static_cast<int32_t *>(ids_dec->data)[0] = 0;
+    static_cast<int32_t *>(ids_dec->data)[1] = 2;
+    static_cast<int32_t *>(ids_dec->data)[2] = 5;
+
+    auto build_graph = [&](ggml_tensor * wu, ggml_tensor * wg, ggml_tensor * wd,
+                           ggml_tensor * x, ggml_tensor * ids) {
+        auto * u = ggml_mul_mat_id(ctx_g.get(), wu, x, ids);
+        auto * g = ggml_mul_mat_id(ctx_g.get(), wg, x, ids);
+        auto * y = ggml_mul_mat_id(ctx_g.get(), wd, ggml_swiglu_split(ctx_g.get(), g, u), ids);
+        auto * gr = ggml_new_graph(ctx_g.get());
+        ggml_build_forward_expand(gr, y);
+        return std::make_pair(gr, y);
+    };
+    auto [pf0, y_pf0]   = build_graph(w0_up, w0_gate, w0_down, x_pf, ids_pf);
+    auto [pf1, y_pf1]   = build_graph(w1_up, w1_gate, w1_down, x_pf, ids_pf);
+    auto [dec0, y_dec0] = build_graph(w0_up, w0_gate, w0_down, x_dec, ids_dec);
+    auto [dec1, y_dec1] = build_graph(w1_up, w1_gate, w1_down, x_dec, ids_dec);
+
+    auto eval_graph = [](ggml_cgraph * gr) {
+        auto plan = ggml_graph_plan(gr, 2, nullptr);
+        std::vector<uint8_t> work(plan.work_size);
+        plan.work_data = work.data();
+        require(ggml_graph_compute(gr, &plan) == GGML_STATUS_SUCCESS, "prefill-decode graph compute failed");
+    };
+
+    // CPU reference before binding Provider.
+    eval_graph(pf0);
+    std::vector<float> ref_pf0(static_cast<float *>(y_pf0->data),
+                               static_cast<float *>(y_pf0->data) + size_t(cols) * n * n_tokens);
+    eval_graph(pf1);
+    std::vector<float> ref_pf1(static_cast<float *>(y_pf1->data),
+                               static_cast<float *>(y_pf1->data) + size_t(cols) * n * n_tokens);
+    eval_graph(dec0);
+    std::vector<float> ref_dec0(static_cast<float *>(y_dec0->data),
+                                static_cast<float *>(y_dec0->data) + size_t(cols) * n);
+    eval_graph(dec1);
+    std::vector<float> ref_dec1(static_cast<float *>(y_dec1->data),
+                                static_cast<float *>(y_dec1->data) + size_t(cols) * n);
+
+    auto check_rel = [&](const float * got, const std::vector<float> & ref, const char * msg) {
+        double err = 0, r2 = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const double d = double(got[i]) - ref[i];
+            err += d * d;
+            r2 += double(ref[i]) * ref[i];
+        }
+        const double rel = std::sqrt(err / std::max(r2, 1e-12));
+        if (!std::isfinite(rel) || rel >= 1e-3) {
+            std::cerr << "MISMATCH " << msg << " relL2=" << rel << '\n';
+        }
+        require(std::isfinite(rel) && rel < 1e-3, msg);
+    };
+
+    // Test both VulkanMode::fused (with explicit hparams.n_expert_used = n) and
+    // VulkanMode::overlap (with hparams.n_expert_used = 0 fallback).
+    for (int mode_idx = 0; mode_idx < 2; ++mode_idx) {
+        VkPrefillModel model(llama_model_default_params());
+        model.hparams.n_expert_used = (mode_idx == 0) ? uint32_t(n) : 0u;
+        for (auto * w : {w0_up, w0_gate, w0_down, w1_up, w1_gate, w1_down}) {
+            model.tensors_by_name.emplace_back(w->name, w);
+        }
+
+        portable_moe::ProviderOptions opts{};
+        opts.cache_mib = 64;
+        opts.readers = 2;
+        opts.prefetch_limit = 2;
+        opts.vulkan = (mode_idx == 0) ? portable_moe::VulkanMode::fused : portable_moe::VulkanMode::overlap;
+
+        portable_moe::Provider provider(path.c_str(), opts);
+        require(provider.allocated_bytes() == 0, "fresh Provider must allocate 0 bytes before bind");
+        require(provider.bind(&model) == 6, "prefill-decode Provider bind failed");
+
+        const auto c_bind = provider.counters();
+        const bool cpu_fallback_only = (c_bind.gpu.errors > 0);
+        const bool bda_enabled = provider.vulkan_zero_copy_enabled();
+
+        // Phase 1: multi-token prefill BEFORE any decode fuse_cb call.
+        ggml_set_f32(y_pf0, -1.0f);
+        ggml_set_f32(y_pf1, -1.0f);
+        eval_graph(pf0);
+        eval_graph(pf1);
+        check_rel(static_cast<float *>(y_pf0->data), ref_pf0, "Prefill layer 0 parity failed");
+        check_rel(static_cast<float *>(y_pf1->data), ref_pf1, "Prefill layer 1 parity failed");
+        const auto c_pf = provider.counters();
+        require(c_pf.errors == 0, "Prefill must have zero read errors");
+        require(c_pf.prefill_admitted >= 6, "Prefill must warm Cache::slots_ for both layers");
+        require(c_pf.gpu.fused == 0, "Multi-token prefill must not invoke decode fuse_cb");
+
+        // Phase 2: single-token decode hitting those prefill-warmed slots.
+        ggml_set_f32(y_dec0, -1.0f);
+        ggml_set_f32(y_dec1, -1.0f);
+        eval_graph(dec0);
+        eval_graph(dec1);
+        check_rel(static_cast<float *>(y_dec0->data), ref_dec0, "Decode layer 0 parity after prefill failed");
+        check_rel(static_cast<float *>(y_dec1->data), ref_dec1, "Decode layer 1 parity after prefill failed");
+        const auto c_dec = provider.counters();
+        require(c_dec.errors == 0, "Decode after prefill must have zero read errors");
+        require(c_dec.prefill_hits >= 6, "Decode must hit prefill-warmed Cache::slots_");
+
+        if (cpu_fallback_only) {
+            require(c_dec.gpu.fused == 0 && !bda_enabled, "CPU fallback must not fuse");
+            require(provider.reclaim().bytes_after == 0 && provider.allocated_bytes() == 0,
+                    "CPU fallback prefill-decode reclaim failed");
+            std::cout << "Bound Vulkan Provider prefill-then-decode CPU fallback verified (mode=" << mode_idx << ")\n";
+            continue;
+        }
+
+        require(c_dec.gpu.fused >= 2 && c_dec.gpu.errors == 0,
+                "Decode after prefill must fuse both Q2_K and Q4_0 layers");
+        require(c_dec.gpu.max_relative_l2 < 1e-3, "Decode max_relative_l2 exceeded threshold");
+        if (bda_enabled) {
+            require(c_dec.gpu.bytes == 0,
+                    "UMA BDA prefill-then-decode poisoned: upload_bytes must be 0");
+            require(c_dec.gpu.zero_copy_dispatches >= c_dec.gpu.fused,
+                    "UMA BDA prefill-then-decode must use zero-copy dispatches");
+        }
+
+        // Phase 3: full pressure reclaim -> multi-token prefill -> single-token decode.
+        // Verifies Provider::prepare() eagerly re-initializes VulkanDot & UMA allocator
+        // after reclaim() before prefill can poison Cache::slots_ on CPU heap.
+        const auto rec = provider.reclaim();
+        require(rec.bytes_after == 0 && provider.allocated_bytes() == 0,
+                "Prefill-decode pressure reclaim must reach 0 bytes");
+
+        ggml_set_f32(y_pf0, -1.0f);
+        ggml_set_f32(y_pf1, -1.0f);
+        eval_graph(pf0);
+        eval_graph(pf1);
+        check_rel(static_cast<float *>(y_pf0->data), ref_pf0, "Post-reclaim prefill layer 0 parity failed");
+        check_rel(static_cast<float *>(y_pf1->data), ref_pf1, "Post-reclaim prefill layer 1 parity failed");
+
+        ggml_set_f32(y_dec0, -1.0f);
+        ggml_set_f32(y_dec1, -1.0f);
+        eval_graph(dec0);
+        eval_graph(dec1);
+        check_rel(static_cast<float *>(y_dec0->data), ref_dec0, "Post-reclaim decode layer 0 parity failed");
+        check_rel(static_cast<float *>(y_dec1->data), ref_dec1, "Post-reclaim decode layer 1 parity failed");
+
+        const auto c_post = provider.counters();
+        require(c_post.errors == 0 && c_post.gpu.errors == 0, "Post-reclaim prefill-decode errors");
+        require(c_post.prefill_admitted >= c_dec.prefill_admitted + 6,
+                "Post-reclaim prefill must warm Cache::slots_");
+        require(c_post.prefill_hits >= c_dec.prefill_hits + 6,
+                "Post-reclaim decode must hit prefill-warmed slots");
+        require(c_post.gpu.fused >= c_dec.gpu.fused + 2,
+                "Post-reclaim decode must fuse both layers");
+        require(c_post.gpu.max_relative_l2 < 1e-3, "Post-reclaim max_relative_l2 exceeded threshold");
+        if (provider.vulkan_zero_copy_enabled()) {
+            require(c_post.gpu.bytes == 0,
+                    "Post-reclaim UMA BDA prefill-then-decode poisoned: upload_bytes must be 0");
+            require(c_post.gpu.zero_copy_dispatches >= c_post.gpu.fused,
+                    "Post-reclaim UMA BDA must use zero-copy dispatches");
+        }
+
+        const auto final_rec = provider.reclaim();
+        require(final_rec.bytes_after == 0 && provider.allocated_bytes() == 0,
+                "Final prefill-decode reclaim must reach 0 bytes");
+        std::cout << "Bound Vulkan Provider prefill-then-decode (mode=" << mode_idx
+                  << ", bda=" << bda_enabled
+                  << ") verified: prefill_hits=" << c_post.prefill_hits
+                  << " fused=" << c_post.gpu.fused
+                  << " zero_copy_dispatches=" << c_post.gpu.zero_copy_dispatches
+                  << " upload_bytes=" << c_post.gpu.bytes
+                  << " max_rel_l2=" << c_post.gpu.max_relative_l2 << '\n';
+    }
+}
 #endif
 #endif
 
@@ -1055,6 +1298,7 @@ int main() {
         test_vulkan_runtime_fallback_and_reclaim(tmp.dir.u8string());
 #ifdef MOBI_TEST_HAS_PROVIDER
         test_bound_provider_vulkan_uma_pressure(tmp.dir.u8string());
+        test_bound_provider_vulkan_prefill_then_decode_bda(tmp.dir.u8string());
 #endif
 #endif
         std::cout << "PASS portable_moe pressure trim/reclaim, TOCTOU exclusive lease, bound Provider E2E, and Vulkan adapter selection\n";

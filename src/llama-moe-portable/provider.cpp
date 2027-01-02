@@ -105,12 +105,24 @@ struct Provider::Data {
         bound.reserve(weights.size());
         ggml_cpu_moe_provider hooks{this, prepare_cb, read_cb, nullptr};
 #ifdef LLAMA_MOE_PORTABLE_VULKAN
-        if (gpu.enabled()) hooks.fuse = fuse_cb;
+        bool initialized_gpu = false;
+        if (gpu.enabled()) {
+            const uint32_t hparams_routed = model->hparams.n_expert_used;
+            if (hparams_routed <= VulkanExperts::max_routed) {
+                // Eagerly initialize VulkanDot and bind the UMA BDA allocator
+                // before prefill can warm Cache::slots_ on CPU heap.
+                initialized_gpu = gpu.ensure_device(hparams_routed);
+                if (initialized_gpu) hooks.fuse = fuse_cb;
+            }
+        }
 #endif
         for (const auto * w : weights) {
             if (!ggml_cpu_moe_register(w, hooks)) {
                 for (const auto * previous : bound) ggml_cpu_moe_unregister(previous);
                 bound.clear();
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+                if (initialized_gpu) (void) gpu.reclaim();
+#endif
                 return 0;
             }
             bound.push_back(w);
@@ -166,6 +178,14 @@ struct Provider::Data {
         // Share one set of loaded experts across gate/up/down for this route.
         if (layer != l || (seen & (1u << part)) || selected != routed) {
             const bool decode = ids->ne[1] == 1 && ids->ne[2] == 1 && ids->ne[3] == 1;
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+            // Re-ensure VulkanDot & UMA BDA allocator before Cache allocates
+            // any slots (e.g., on the first prefill following pressure reclaim()).
+            if (gpu.enabled() && !gpu.has_device() &&
+                ids->ne[0] > 0 && size_t(ids->ne[0]) <= VulkanExperts::max_routed) {
+                (void) gpu.ensure_device(uint32_t(ids->ne[0]));
+            }
+#endif
             cache.prepare(l, routed, usage, decode);
             layer = l;
             seen = 0;
@@ -427,6 +447,14 @@ Counters Provider::counters() const {
     result.gpu = data_->gpu.counters();
 #endif
     return result;
+}
+
+bool Provider::vulkan_zero_copy_enabled() const noexcept {
+#ifdef LLAMA_MOE_PORTABLE_VULKAN
+    return data_ && data_->gpu.zero_copy_enabled();
+#else
+    return false;
+#endif
 }
 
 size_t Provider::allocated_bytes() const noexcept {
