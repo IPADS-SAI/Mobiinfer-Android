@@ -17,14 +17,14 @@
 static inline void dma_cpy_sametype_reshape_contig(dma_queue * dma_q,
                                                    dma_addr_t  dst,
                                                    dma_addr_t  src0,
-                                                   uint32_t    total_bytes) {
+                                                   uint64_t    total_bytes) {
     if (total_bytes == 0) {
         return;
     }
 
     const uint32_t max_chunk = DMA_SAFE_CHUNK_SIZE;
     while (total_bytes > 0) {
-        const uint32_t chunk = MIN(total_bytes, max_chunk);
+        const uint32_t chunk = (uint32_t) MIN(total_bytes, (uint64_t) max_chunk);
         if (!dma_queue_push(dma_q, dma_make_data(dst, src0), chunk, chunk, chunk, /*nrows=*/1)) {
             dma_queue_flush(dma_q);
             dma_queue_push(dma_q, dma_make_data(dst, src0), chunk, chunk, chunk, /*nrows=*/1);
@@ -53,8 +53,8 @@ static inline void dma_cpy_push_2d_chunked(dma_queue * dma_q,
             dma_queue_flush(dma_q);
             dma_queue_push(dma_q, dma_make_data(dst, src), dst_stride, src_stride, row_size, cur_rows);
         }
-        dst += cur_rows * dst_stride;
-        src += cur_rows * src_stride;
+        dst += (dma_addr_t) cur_rows * (dma_addr_t) dst_stride;
+        src += (dma_addr_t) cur_rows * (dma_addr_t) src_stride;
         nrows -= cur_rows;
     }
 }
@@ -94,7 +94,7 @@ static inline void dma_cpy_sametype_sameshape_range(dma_queue *               dm
         dma_cpy_sametype_reshape_contig(dma_q,
                                         dst->data  + (dma_addr_t) row_start * ne00 * elem_size,
                                         src0->data + (dma_addr_t) row_start * ne00 * elem_size,
-                                        nrows * ne00 * elem_size);
+                                        (uint64_t) nrows * ne00 * elem_size);
         return;
     }
 
@@ -105,16 +105,16 @@ static inline void dma_cpy_sametype_sameshape_range(dma_queue *               dm
     // used to justify the next dim's stride, which is what comparing nb03 against
     // ne02*nb02 did: ggml leaves the stride of an extent-1 dim meaningless, so a view
     // could pass the check while its rows were nowhere near that stride.
-    uint32_t exp_src          = ne01 * nb01;
-    uint32_t exp_dst          = ne01 * nb1;
+    uint64_t exp_src          = (uint64_t) ne01 * nb01;
+    uint64_t exp_dst          = (uint64_t) ne01 * nb1;
     bool     contiguous_outer = true;
     if (ne02 != 1) {
-        contiguous_outer = contiguous_outer && (nb02 == exp_src) && (nb2 == exp_dst);
+        contiguous_outer = contiguous_outer && ((uint64_t) nb02 == exp_src) && ((uint64_t) nb2 == exp_dst);
     }
     exp_src *= ne02;
     exp_dst *= ne02;
     if (ne03 != 1) {
-        contiguous_outer = contiguous_outer && (nb03 == exp_src) && (nb3 == exp_dst);
+        contiguous_outer = contiguous_outer && ((uint64_t) nb03 == exp_src) && ((uint64_t) nb3 == exp_dst);
     }
 
     if (contiguous_outer) {
@@ -150,8 +150,8 @@ static inline void dma_cpy_sametype_sameshape_range(dma_queue *               dm
             cur_dst  = dst->data  + (dma_addr_t) i02 * nb2  + (dma_addr_t) i03 * nb3;
             cur_src0 = src0->data + (dma_addr_t) i02 * nb02 + (dma_addr_t) i03 * nb03;
         } else {
-            cur_dst  += cur_rows * nb1;
-            cur_src0 += cur_rows * nb01;
+            cur_dst  += (dma_addr_t) cur_rows * nb1;
+            cur_src0 += (dma_addr_t) cur_rows * nb01;
         }
     }
 }
