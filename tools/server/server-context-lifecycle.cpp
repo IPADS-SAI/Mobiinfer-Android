@@ -159,6 +159,9 @@ void server_context_impl::destroy() {
     llama_batch_free(batch);
 }
 
+std::string server_kv_snapshot_file_identity(const std::string & path);
+std::string server_kv_snapshot_experts_identity(const std::string & path);
+
 bool server_context_impl::load_model(common_params & params, std::chrono::steady_clock::time_point mmproj_retry_until) {
     bool is_resume = sleeping;
     mmproj_load_failed = false;
@@ -174,6 +177,13 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
     }
 
     params_base = params;
+
+    // Identity of the weight files about to be loaded; persisted KV snapshots are keyed on it.
+    kv_snapshot_experts_drift.clear();
+    kv_snapshot_weights_drifted.store(false, std::memory_order_release);
+    kv_snapshot_model_fid   = server_kv_snapshot_file_identity(params_base.model.path);
+    kv_snapshot_experts_fid = server_kv_snapshot_experts_identity(params_base.moe_experts);
+    kv_snapshot_draft_fid   = server_kv_snapshot_file_identity(params_base.speculative.draft.mparams.path);
 
     // Auto-detect CLSM-DFlash / DSpine2 draft GGUFs before creating ctx_tgt so
     // llama-server --model <target> --model-draft <clsm.gguf> works out of the box
@@ -372,6 +382,17 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
 
     llama_init = common_init_from_params(params_base);
 
+    // If a weight file changed while it was being loaded, the identity captured above may
+    // not describe the weights now in memory: use a key no persisted snapshot can match.
+    if (kv_snapshot_model_fid   != server_kv_snapshot_file_identity(params_base.model.path) ||
+        kv_snapshot_experts_fid != server_kv_snapshot_experts_identity(params_base.moe_experts)) {
+        SRV_WRN("%s", "model files changed while loading; persisted KV snapshots disabled for this model\n");
+        const std::string unstable = "|fid=unstable-" + std::to_string(ggml_time_us());
+        kv_snapshot_model_fid += unstable;
+        kv_snapshot_experts_fid += unstable;
+        kv_snapshot_draft_fid += unstable;
+    }
+
     model_tgt = llama_init->model();
     ctx_tgt   = llama_init->context();
 
@@ -435,6 +456,11 @@ bool server_context_impl::load_model(common_params & params, std::chrono::steady
         if (model_dft == nullptr) {
             SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
             return false;
+        }
+        // Same check as for the target, once the draft's weights are actually loaded.
+        if (kv_snapshot_draft_fid != server_kv_snapshot_file_identity(params_base.speculative.draft.mparams.path)) {
+            SRV_WRN("%s", "draft model files changed while loading; persisted draft KV snapshots disabled\n");
+            kv_snapshot_draft_fid += "|fid=unstable-" + std::to_string(ggml_time_us());
         }
 
         try {

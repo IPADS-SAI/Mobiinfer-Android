@@ -401,6 +401,14 @@ private:
     // shared_ptr reads on the server worker loop.
     mutable std::mutex                       kv_snapshot_mtx;
     std::shared_ptr<llama_kv_snapshot_store> kv_snapshot_store;
+    // Weight-file identities captured in load_model (see server_kv_snapshot_file_identity).
+    std::string                              kv_snapshot_model_fid;
+    std::string                              kv_snapshot_experts_fid;
+    std::string                              kv_snapshot_draft_fid;
+    // Set once expert files are seen to differ from the loaded identity; persisted snapshots are
+    // then disabled until the model is loaded again (the string is used by the inference worker only).
+    mutable std::string                      kv_snapshot_experts_drift;
+    mutable std::atomic<bool>                kv_snapshot_weights_drifted{false};
     std::shared_ptr<std::atomic<bool>>       kv_snapshot_enabled_flag = std::make_shared<std::atomic<bool>>(false);
     uint32_t                                 kv_snapshot_min_tokens   = k_llama_kv_snapshot_default_min_tokens;
     static constexpr int32_t                 k_kv_snapshot_min_new_tokens_resave = 2048;

@@ -5,11 +5,16 @@
 #include "src/llama-model.h"
 
 #include <algorithm>
+#include <cstdio>
+#include <vector>
 #include <cctype>
 #include <cerrno>
 #include <cinttypes>
 #include <climits>
 #include <cstdlib>
+#include <filesystem>
+#include <nlohmann/json.hpp>
+#include <fstream>
 #include <limits>
 #include <memory>
 #include <new>
@@ -60,6 +65,110 @@ int32_t server_kv_snapshot_resolve_restore_reclaim_low_mb(
         uint64_t restore_bytes,
         bool     kv_needs_alloc,
         bool     kv_streaming);
+std::string server_kv_snapshot_file_identity(const std::string & path);
+std::string server_kv_snapshot_experts_identity(const std::string & path);
+
+// Hash of name, size and mtime of each file (sizes/mtimes follow symlinks).
+static std::string server_kv_snapshot_hash_files(std::vector<std::filesystem::path> files) {
+    namespace fs = std::filesystem;
+    std::sort(files.begin(), files.end());
+    files.erase(std::unique(files.begin(), files.end()), files.end());
+    uint64_t h = 1469598103934665603ull; // FNV-1a
+    auto mix = [&h](const void * data, size_t n) {
+        const auto * b = static_cast<const unsigned char *>(data);
+        for (size_t i = 0; i < n; ++i) {
+            h = (h ^ b[i]) * 1099511628211ull;
+        }
+    };
+    for (const auto & f : files) {
+        std::error_code e;
+        const std::string name = f.filename().u8string();
+        const uint64_t size  = (uint64_t) fs::file_size(f, e);
+        const uint64_t sz    = e ? ~0ull : size;
+        e.clear();
+        const auto     mtime = fs::last_write_time(f, e);
+        const int64_t  mt    = e ? -1 : (int64_t) mtime.time_since_epoch().count();
+        mix(name.data(), name.size());
+        mix(&sz, sizeof(sz));
+        mix(&mt, sizeof(mt));
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "|fid=%016llx/%zu", (unsigned long long) h, files.size());
+    return buf;
+}
+
+// Weight identity of a GGUF model file: the file and, for a split GGUF
+// (-0000i-of-0000n.gguf), every part. Snapshots are keyed by path, so an in-place
+// update (same path/shape/size, new weights) must change the key. Paths are UTF-8.
+std::string server_kv_snapshot_file_identity(const std::string & path) {
+    if (path.empty()) {
+        return {};
+    }
+    namespace fs = std::filesystem;
+    const fs::path input = fs::u8path(path);
+    std::vector<fs::path> files = { input };
+    int split_no = 0, split_count = 0;
+    const std::string name = input.filename().u8string();
+    if (name.size() > 20 && std::sscanf(name.c_str() + name.size() - 20, "-%5d-of-%5d.gguf", &split_no, &split_count) == 2 &&
+            split_no >= 1 && split_count > 1 && split_count <= 99999) {
+        char prefix[4096];
+        if (llama_split_prefix(prefix, sizeof(prefix), path.c_str(), split_no - 1, split_count) > 0) {
+            files.clear();
+            for (int i = 0; i < split_count; ++i) {
+                char part[4096];
+                if (llama_split_path(part, sizeof(part), prefix, i, split_count) > 0) {
+                    files.push_back(fs::u8path(part));
+                }
+            }
+        }
+    }
+    return server_kv_snapshot_hash_files(std::move(files));
+}
+
+// Weight identity of external MoE experts (--moe-experts: a directory, or the manifest
+// itself under any name), following the experts loader: the manifest and the shard
+// files of its routed entries (tensor_family ffn_*_exps), plus the same-named files of
+// an LLAMA_MOE_HTP_PACKED_DIR override, which the Hexagon path reads instead.
+std::string server_kv_snapshot_experts_identity(const std::string & path) {
+    if (path.empty()) {
+        return {};
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const fs::path input = fs::u8path(path);
+    const fs::path manifest = fs::is_directory(input, ec) ? input / "manifest.json" : input;
+    std::vector<fs::path> files = { manifest };
+    const char * packed_env = std::getenv("LLAMA_MOE_HTP_PACKED_DIR"); // ci-allow-env: must mirror the experts loader, which reads this override directly
+    const fs::path packed_dir = packed_env && packed_env[0] ? fs::u8path(packed_env) : fs::path();
+    if (!packed_dir.empty()) {
+        files.push_back(packed_dir / "manifest.json");
+    }
+    std::ifstream stream(manifest);
+    const auto doc = nlohmann::json::parse(stream, nullptr, /*allow_exceptions=*/false);
+    if (doc.is_object() && doc.contains("entries") && doc["entries"].is_array()) {
+        for (const auto & e : doc["entries"]) {
+            if (!e.is_object() || !e.contains("repacked_file") || !e["repacked_file"].is_string()) {
+                continue;
+            }
+            // the loader's routed families (llama-moe-expert-roles.inc); it skips every other entry
+            const std::string family = e.value("tensor_family", std::string());
+            if (family != "ffn_gate_up_exps" && family != "ffn_gate_exps" &&
+                family != "ffn_up_exps" && family != "ffn_down_exps") {
+                continue;
+            }
+            const fs::path shard = fs::u8path(e["repacked_file"].get<std::string>());
+            files.push_back(manifest.parent_path() / shard);
+            if (!packed_dir.empty()) {
+                files.push_back(packed_dir / shard.filename());
+            }
+        }
+    }
+    std::string id = server_kv_snapshot_hash_files(std::move(files));
+    if (!packed_dir.empty()) {
+        id += "|packed=" + packed_dir.u8string(); // the override directory selects the files read
+    }
+    return id;
+}
 
 namespace {
 
@@ -533,7 +642,9 @@ server_context_impl::kv_snapshot_handle_state server_context_impl::inspect_kv_sn
         flag          = kv_snapshot_enabled_flag;
         st.min_tokens = kv_snapshot_min_tokens;
     }
-    st.enabled    = flag && flag->load(std::memory_order_acquire);
+    // weight files changed under the loaded model: no persisted snapshots (see build_kv_snapshot_spec)
+    st.enabled    = flag && flag->load(std::memory_order_acquire) &&
+                    !kv_snapshot_weights_drifted.load(std::memory_order_acquire);
     st.propagated = st.store && st.store->is_open();
     return st;
 }
@@ -554,6 +665,9 @@ std::shared_ptr<llama_kv_snapshot_store> server_context_impl::acquire_active_kv_
     if (!flag || !flag->load(std::memory_order_acquire) || !store || !store->is_open()) {
         return nullptr;
     }
+    if (kv_snapshot_weights_drifted.load(std::memory_order_acquire)) {
+        return nullptr; // weight files changed under the loaded model: no persisted snapshots
+    }
     return store;
 }
 
@@ -563,7 +677,23 @@ bool server_context_impl::is_kv_snapshot_active() const {
 
 llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_spec() const {
     std::string model_id = params_base.model.path +
-        (params_base.kv_paged ? "|paged=1" : "|paged=0");
+        (params_base.kv_paged ? "|paged=1" : "|paged=0") +
+        kv_snapshot_model_fid;
+    if (!params_base.moe_experts.empty()) {
+        model_id += "|experts=" + params_base.moe_experts + kv_snapshot_experts_fid;
+        // Expert shards are opened lazily during inference, so a shard replaced after loading
+        // changes the weights this context uses. Once that is seen, persisted snapshots are
+        // disabled until the model is loaded again (even if the files change back, shards
+        // already opened may differ); the operation in progress uses a key nothing can match.
+        if (kv_snapshot_experts_drift.empty() &&
+            server_kv_snapshot_experts_identity(params_base.moe_experts) !=
+                kv_snapshot_experts_fid.substr(0, kv_snapshot_experts_fid.find("|fid=unstable"))) {
+            kv_snapshot_experts_drift = "|experts-changed=" + std::to_string((uintptr_t) this) + "-" + std::to_string(ggml_time_us());
+            kv_snapshot_weights_drifted.store(true, std::memory_order_release);
+            SRV_WRN("%s", "MoE expert files changed after loading; persisted KV snapshots disabled until the model is reloaded\n");
+        }
+        model_id += kv_snapshot_experts_drift;
+    }
     if (model_tgt && llama_model_has_residual_proj(model_tgt)) {
         const float rp_scale = llama_model_get_residual_proj_scale(model_tgt);
         if (std::isfinite(rp_scale) && rp_scale > 0.0f) {
@@ -585,10 +715,12 @@ llama_kv_snapshot_context_spec server_context_impl::build_kv_snapshot_draft_spec
     if (!ctx_dft) {
         return {};
     }
-    std::string model_id = (!params_base.speculative.draft.mparams.path.empty()
+    const std::string & dft_path = !params_base.speculative.draft.mparams.path.empty()
             ? params_base.speculative.draft.mparams.path
-            : params_base.model.path) +
+            : params_base.model.path;
+    std::string model_id = dft_path +
         (params_base.kv_paged ? "|paged=1" : "|paged=0") +
+        (params_base.speculative.draft.mparams.path.empty() ? kv_snapshot_model_fid : kv_snapshot_draft_fid) +
         "|ctx_type=" + std::to_string((int) dft_ctx_type) +
         "|swa=" + std::to_string(dft_n_swa_active) +
         "|all_swa=" + std::to_string(dft_all_swa) +
@@ -1138,6 +1270,9 @@ void server_context_impl::try_save_kv_snapshot_prefix(server_slot & slot, int32_
         return;
     }
     const auto spec = build_kv_snapshot_spec();
+    if (kv_snapshot_weights_drifted.load(std::memory_order_acquire)) {
+        return; // building the spec just detected changed weight files
+    }
     const bool require_dft = draft_requires_kv_snapshot((size_t) n_prefix);
     const bool save_dft    = draft_state_ready_for_snapshot(slot, (size_t) n_prefix);
     if (require_dft && !save_dft) {
@@ -1241,6 +1376,10 @@ void server_context_impl::try_save_kv_snapshot_after_prefill(server_slot & slot)
         return;
     }
     const auto spec = build_kv_snapshot_spec();
+    if (kv_snapshot_weights_drifted.load(std::memory_order_acquire)) {
+        set_skip("skip_weights_changed"); // building the spec just detected changed weight files
+        return;
+    }
     const bool require_dft = draft_requires_kv_snapshot(raw_prompt.size());
     const bool save_dft    = draft_state_ready_for_snapshot(slot, raw_prompt.size());
     if (require_dft && !save_dft) {

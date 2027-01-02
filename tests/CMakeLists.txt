@@ -273,6 +273,12 @@ if (NOT WIN32 OR NOT BUILD_SHARED_LIBS)
         llama_test(test-server-kv-snapshot)
         set_tests_properties(test-server-kv-snapshot PROPERTIES TIMEOUT 60)
 
+        add_executable(test-server-kv-snapshot-stale-weights test-server-kv-snapshot-stale-weights.cpp)
+        target_include_directories(test-server-kv-snapshot-stale-weights PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
+        target_link_libraries(test-server-kv-snapshot-stale-weights PRIVATE server-context llama llama-common Threads::Threads)
+        llama_test(test-server-kv-snapshot-stale-weights)
+        set_tests_properties(test-server-kv-snapshot-stale-weights PROPERTIES TIMEOUT 60)
+
         add_executable(test-server-hybrid-multiturn-cache test-server-hybrid-multiturn-cache.cpp)
         target_include_directories(test-server-hybrid-multiturn-cache PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/../tools/server)
         target_link_libraries(test-server-hybrid-multiturn-cache PRIVATE server-context llama llama-common Threads::Threads)
@@ -1550,6 +1556,7 @@ set(MOBI_L0_CTESTS
     test-server-http-stop
     test-server-hybrid-multiturn-cache
     test-server-kv-snapshot
+    test-server-kv-snapshot-stale-weights
     test-server-media-embd-batch
     test-server-moe-prefill-error
     test-server-mtmd-safety

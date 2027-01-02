@@ -98,6 +98,7 @@ bool server_kv_snapshot_allow_draft_restore_at_length(
         common_context_seq_rm_type dft_seq_rm_type,
         size_t                     entry_n_tokens,
         size_t                     prompt_n_tokens);
+std::string server_kv_snapshot_file_identity(const std::string & path);
 
 namespace {
 
@@ -3789,9 +3790,9 @@ int main() {
                 {
                     llama_kv_snapshot_store store({spec_hyb_dft_dir, snapshot_budget, 8u});
                     const auto tgt_spec = llama_kv_snapshot_store::make_spec(
-                        tgt_ctx, draft_gguf + "|paged=0", GGML_TYPE_F16, GGML_TYPE_F16);
+                        tgt_ctx, draft_gguf + "|paged=0" + server_kv_snapshot_file_identity(draft_gguf), GGML_TYPE_F16, GGML_TYPE_F16);
                     const auto dft_spec = llama_kv_snapshot_store::make_spec(dft_ctx,
-                        qwen4_gguf + "|paged=0|ctx_type=" + std::to_string((int) LLAMA_CONTEXT_TYPE_DEFAULT) +
+                        qwen4_gguf + "|paged=0" + server_kv_snapshot_file_identity(qwen4_gguf) + "|ctx_type=" + std::to_string((int) LLAMA_CONTEXT_TYPE_DEFAULT) +
                             "|swa=0|all_swa=0|sink=0|swa_full=0",
                         GGML_TYPE_F16, GGML_TYPE_F16);
                     uint64_t draft_bytes = 0;
