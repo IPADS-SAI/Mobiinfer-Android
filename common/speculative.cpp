@@ -2261,6 +2261,7 @@ void common_speculative_draft(common_speculative * spec) {
         int n_drafting = 0;
 
         for (auto & dp : dparams) {
+            dp.first_row_confidence_rejected = false;
             GGML_ASSERT(!dp.drafting || dp.result->empty());
 
             if (dp.drafting) {

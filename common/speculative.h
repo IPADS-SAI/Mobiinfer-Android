@@ -96,6 +96,10 @@ struct common_speculative_draft_params {
 
     // Enable the duplex DSpark confidence policy for this draft request.
     bool duplex_first_row_p_min_cal = false;
+
+    // Output: at least one DSpark attempt rejected its first confidence row.
+    // Reset by common_speculative_draft; meaningful to callers only for empty results.
+    bool first_row_confidence_rejected = false;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

@@ -275,6 +275,27 @@ inline int omni_prefill_batch_rows(int configured, int context_rows) {
     return std::max(1, std::min(configured, context_rows));
 }
 
+inline bool omni_duplex_can_speculate(int decode_step, bool has_spec, bool suspended,
+        bool step0_spec = false) {
+    // Step zero still samples the target's LISTEN/SPEAK decision before drafting.
+    return (decode_step != 0 || step0_spec) && has_spec && !suspended;
+}
+
+inline bool omni_duplex_step0_spec_safe(bool enabled, bool snapshot_rollover,
+        int n_past, int n_keep, int n_ctx) {
+    // At most four drafts plus the anchor. Do not advance a legacy window
+    // slide from step 1 to step 0: that could change the anchor's context.
+    return enabled && (snapshot_rollover ||
+        int64_t(n_past) + 5 < std::max<int64_t>(n_keep, int64_t(n_ctx) - 2048));
+}
+
+inline int omni_duplex_reply_rows(int chunk_limit, int chunk_tokens, int generated, int remaining) {
+    // TTS emission boundaries do not constrain verification. The spoken-token
+    // unit limit, generation guard and remaining reply budget still do.
+    const int chunk_rows = chunk_limit > 0 ? chunk_limit - chunk_tokens : 96;
+    return std::min({chunk_rows, 96 - generated, remaining});
+}
+
 inline int omni_duplex_draft_count(int configured, int reply_rows, int batch_rows,
         int ubatch_rows, int rollback_rows, int moe_rows, int kv_rows) {
     const int verify_rows = std::min({reply_rows, batch_rows, ubatch_rows, kv_rows});
