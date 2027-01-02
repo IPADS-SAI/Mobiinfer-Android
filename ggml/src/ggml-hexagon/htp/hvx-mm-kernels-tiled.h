@@ -6095,9 +6095,11 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
     const uint8_t * restrict tile_ptr = (const uint8_t *) vx;
     const struct htp_q8_compact_b128 * restrict y0 = (const struct htp_q8_compact_b128 *) vy;
 
-    // Keep v_sum_float (IEEE FP32) as the sole cross-branch accumulator so HVX >= v79
-    // never merges a Vqf32 value with an untyped vzero across if (n_tiles64 > 0u),
-    // preventing LLVM from inserting a cancelling vX.qf32 = vX.sf when inlined.
+    // Keep v_sum_float in IEEE FP32 (Vsf) across every CFG edge (if and loop0) so no
+    // Vqf32 value is ever live across a branch merge or loop backedge. This makes the
+    // kernel immune to both Hexagon LLVM v79/v81 cross-branch Vqf32 PHI miscompiles and
+    // v85/Clang-21 Vqf32 stack-spill-to-Vsf corruption when aggressively inlined, while
+    // keeping identical 28-packet loop0 throughput (FP ops fill empty VLIW slots).
     HVX_Vector v_sum_float = Q6_V_vzero();
     const HVX_Vector mask_0f  = Q6_Vb_vsplat_R(0x0F);
     const HVX_Vector v_lut_lo = *(const HVX_Vector *) kvalues_iq2nl_lo2_u8_lut;
@@ -6105,9 +6107,6 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
 
     const uint32_t n_tiles64 = n / 64u;
     if (n_tiles64 > 0u) {
-#if __HVX_ARCH__ >= 79
-        HVX_Vector v_sum_qf;
-#endif
         const HVX_Vector * restrict vptr = (const HVX_Vector *) tile_ptr;
         const HVX_VectorPair sc_hl0 = hvx_ue5m3_unpack_fp16(vptr[4]);
         HVX_VectorPair p_hl = accum_iq2_nl_g16_pair_32x1(vptr[0], vptr[1], mask_0f, v_lut_lo, v_lut_hi,
@@ -6120,11 +6119,7 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
             const HVX_VectorPair c_hl = accum_iq2_nl_g16_pair_32x1(vptr[2], vptr[3], mask_0f, v_lut_lo, v_lut_hi,
                 (const int64_t *) (y0->q + 32u), y0->sum_lo16[1], y0->sum_hi16[1]);
             const HVX_Vector h_qf = scale_q6_k_qf32(Q6_V_lo_W(p_hl), Q6_V_hi_W(p_hl), p_sw, Q6_Vh_vsplat_R((int32_t) p_ds));
-#if __HVX_ARCH__ >= 79
-            v_sum_qf = h_qf;
-#else
             v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(h_qf, v_sum_float));
-#endif
             p_hl = c_hl;
             p_sw = Q6_Vh_vshuff_Vh(Q6_V_hi_W(sc_hl0));
             p_ds = y0->ds_f16[1] & 0xFFFFu;
@@ -6145,11 +6140,7 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
                 const HVX_VectorPair c_hl = accum_iq2_nl_g16_pair_32x1(vptr[0], vptr[1], mask_0f, v_lut_lo, v_lut_hi,
                     (const int64_t *) (b0->q + sub * 32u), b0->sum_lo16[sub], b0->sum_hi16[sub]);
                 const HVX_Vector h_qf = scale_q6_k_qf32(Q6_V_lo_W(p_hl), Q6_V_hi_W(p_hl), p_sw, Q6_Vh_vsplat_R((int32_t) p_ds));
-#if __HVX_ARCH__ >= 79
-                v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, h_qf);
-#else
                 v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(h_qf, v_sum_float));
-#endif
                 p_hl = c_hl;
                 p_sw = Q6_Vh_vshuff_Vh(Q6_V_lo_W(sc_hl));
                 p_ds = b0->ds_f16[sub] & 0xFFFFu;
@@ -6161,11 +6152,7 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
                 const HVX_VectorPair c_hl = accum_iq2_nl_g16_pair_32x1(vptr[2], vptr[3], mask_0f, v_lut_lo, v_lut_hi,
                     (const int64_t *) (b0->q + sub * 32u), b0->sum_lo16[sub], b0->sum_hi16[sub]);
                 const HVX_Vector h_qf = scale_q6_k_qf32(Q6_V_lo_W(p_hl), Q6_V_hi_W(p_hl), p_sw, Q6_Vh_vsplat_R((int32_t) p_ds));
-#if __HVX_ARCH__ >= 79
-                v_sum_qf = Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, h_qf);
-#else
                 v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(h_qf, v_sum_float));
-#endif
                 p_hl = c_hl;
                 p_sw = Q6_Vh_vshuff_Vh(Q6_V_hi_W(sc_hl));
                 p_ds = b0->ds_f16[sub] & 0xFFFFu;
@@ -6177,11 +6164,7 @@ static void tiled_vec_dot_iq2_nl_g16_32x1(const uint32_t n, float * restrict s, 
         // Epilogue
         {
             const HVX_Vector h_qf = scale_q6_k_qf32(Q6_V_lo_W(p_hl), Q6_V_hi_W(p_hl), p_sw, Q6_Vh_vsplat_R((int32_t) p_ds));
-#if __HVX_ARCH__ >= 79
-            v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vqf32(v_sum_qf, h_qf));
-#else
             v_sum_float = Q6_Vsf_equals_Vqf32(Q6_Vqf32_vadd_Vqf32Vsf(h_qf, v_sum_float));
-#endif
         }
     }
 
