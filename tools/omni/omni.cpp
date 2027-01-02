@@ -5535,7 +5535,7 @@ static void omni_attach_context_threadpool(llama_context * lctx,
 static void omni_attach_tts_threadpool(const omni_context * owner, llama_context * tts,
                                       const common_cpu_params & cpuparams, const llama_context_params & params,
                                       const omni::duplex_cpu::stage & budget, bool apply_cpumask,
-                                      bool duplex_mode) {
+                                      uint32_t tts_poll) {
     (void) owner;
     if (!tts) {
         return;
@@ -5553,14 +5553,9 @@ static void omni_attach_tts_threadpool(const omni_context * owner, llama_context
         return;
     }
 
-#if defined(__ANDROID__)
-    constexpr bool is_android = true;
-#else
-    constexpr bool is_android = false;
-#endif
     auto tpp = ggml_threadpool_params_from_cpu_params(cpuparams);
     tpp.n_threads = params.n_threads;
-    tpp.poll = omni_tts_threadpool_poll(is_android, duplex_mode, std::getenv("OMNI_TTS_POLL"));
+    tpp.poll = tts_poll;
     ggml_threadpool * raw_pool = nullptr;
     decltype(&ggml_threadpool_free) free_fn = pool_free;
     if (budget.threads > 0) {
@@ -5583,7 +5578,14 @@ static void omni_attach_tts_threadpool(const omni_context * owner, llama_context
     }
 
     if (budget.threads > 0) {
-        LOG_INF("Duplex TTS: %d pinned CPU threads\n", budget.threads);
+#ifdef __ANDROID__
+        if (__android_log_print) {
+            __android_log_print(ANDROID_LOG_INFO, "OmniPerf",
+                "Duplex TTS: %d pinned CPU threads (poll=%u)", budget.threads, tpp.poll);
+        }
+#else
+        LOG_INF("Duplex TTS: %d pinned CPU threads (poll=%u)\n", budget.threads, tpp.poll);
+#endif
     }
     ggml_threadpool_t pool_ptr = pool.get();
     {
@@ -6313,8 +6315,35 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
     };
     // Detect duplex CPU budget BEFORE narrowing affinity so OMNI_DUPLEX_CPU_AFFINITY=1
     // still sees the full SoC core topology.
+#if defined(__ANDROID__)
+    constexpr bool is_android = true;
+#else
+    constexpr bool is_android = false;
+#endif
+    const uint32_t tts_poll = cpu_tts
+        ? omni_tts_threadpool_poll(is_android, duplex_mode, common_runtime_config::raw_env("OMNI_TTS_POLL"))
+        : 0u;
+    const bool video_speech_budget = tts_env_int("OMNI_DUPLEX_VIDEO_SPEECH_BUDGET", 0, 1, 0) == 1;
+    const auto speech_options = omni_video_speech_cpu_options(
+        omni::duplex_cpu::parse_options(
+            common_runtime_config::raw_env("OMNI_DUPLEX_CPU_AFFINITY"),
+            common_runtime_config::raw_env("OMNI_DUPLEX_TTS_THREADS"),
+            common_runtime_config::raw_env("OMNI_DUPLEX_VOCODER_THREADS")),
+        video_speech_budget, duplex_mode, media_type == 2, cpu_tts, cpu_vocoder);
     const auto speech_cpu = duplex_mode && cpu_tts && cpu_vocoder && params->numa == GGML_NUMA_STRATEGY_DISABLED
-        ? omni::duplex_cpu::detect() : omni::duplex_cpu::budget{};
+        ? omni::duplex_cpu::detect(speech_options) : omni::duplex_cpu::budget{};
+    if (video_speech_budget && duplex_mode && media_type == 2) {
+#ifdef __ANDROID__
+        if (__android_log_print) {
+            __android_log_print(ANDROID_LOG_INFO, "OmniPerf",
+                "Duplex video speech budget plan: TTS=%d vocoder=%d tts_poll=%u vocoder_poll=0 (0=existing settings)",
+                speech_cpu.tts.threads, speech_cpu.vocoder.threads, tts_poll);
+        }
+#else
+        LOG_INF("Duplex video speech budget plan: TTS=%d vocoder=%d tts_poll=%u vocoder_poll=0 (0=existing settings)\n",
+                speech_cpu.tts.threads, speech_cpu.vocoder.threads, tts_poll);
+#endif
+    }
     const auto default_tts_ctx_params = omni_tts_context_params(common_context_params_to_llama(*params));
     const int planned_tts_threads = speech_cpu.tts.threads > 0
         ? speech_cpu.tts.threads
@@ -6359,7 +6388,7 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
 
             if (tts_ctx_params.n_threads > 0 && cpu_tts) {
                 omni_attach_tts_threadpool(ctx_omni, ctx_omni->ctx_tts_llama, params->cpuparams, tts_ctx_params,
-                                           speech_cpu.tts, ctx_omni->apply_cpumask_to_speech, duplex_mode);
+                                           speech_cpu.tts, ctx_omni->apply_cpumask_to_speech, tts_poll);
             }
 
             // 创建 TTS 的采样器

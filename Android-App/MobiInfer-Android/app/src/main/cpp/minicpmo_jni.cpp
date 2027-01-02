@@ -1003,6 +1003,22 @@ Java_com_mobiinfer_demo_OmniEngine_nativeInit(
                   experts_dir.c_str(), enable_tts ? 1 : 0, is_duplex ? 1 : 0, has_borrowed ? 1 : 0,
                   p.n_ctx, p.cpuparams.n_threads);
 
+            // Device A/B knobs for TTS-LLaMA placement (default off). An explicit
+            // env value wins; the handle's env guard restores them on teardown.
+            for (const auto & [prop, env_name] : {
+                     std::pair<const char *, const char *>{mobiinfer::prop_keys::kOmniTtsGpuLayers, "OMNI_TTS_N_GPU_LAYERS"},
+                     std::pair<const char *, const char *>{mobiinfer::prop_keys::kOmniVideoSpeechBudget, "OMNI_DUPLEX_VIDEO_SPEECH_BUDGET"}}) {
+                const std::string value = mobiinfer::android_prop_get(prop);
+                if (value.empty() || mobiinfer::android_env_is_set(env_name)) {
+                    continue;
+                }
+                if (handle->env_guard.set(env_name, value)) {
+                    LOG_I("nativeInit: %s=%s (from %s)", env_name, value.c_str(), prop);
+                } else {
+                    LOG_W("nativeInit: could not apply %s", prop);
+                }
+            }
+
             // 3-way heterogeneous offload:
             // - 35B LLM + ViT on Hexagon HTP0
             // - APM Whisper + Token2Wav DiT/encoder on Adreno Vulkan0 (auto-falls back to CPU)

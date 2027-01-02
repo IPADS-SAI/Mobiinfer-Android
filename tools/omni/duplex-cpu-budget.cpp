@@ -1,10 +1,10 @@
 #include "duplex-cpu-budget.h"
 
+#include "common/common-runtime-config.h"
 #include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
 #include <fstream>
 #include <string>
 
@@ -111,15 +111,18 @@ budget plan(const std::vector<core> & allowed, bool android, const options & con
 }
 
 budget detect() {
+    return detect(parse_options(common_runtime_config::raw_env("OMNI_DUPLEX_CPU_AFFINITY"),
+                                common_runtime_config::raw_env("OMNI_DUPLEX_TTS_THREADS"),
+                                common_runtime_config::raw_env("OMNI_DUPLEX_VOCODER_THREADS")));
+}
+
+budget detect(const options & config) {
 #if defined(__linux__)
 #if defined(__ANDROID__)
     constexpr bool android = true;
 #else
     constexpr bool android = false;
 #endif
-    const auto config = parse_options(std::getenv("OMNI_DUPLEX_CPU_AFFINITY"),
-                                      std::getenv("OMNI_DUPLEX_TTS_THREADS"),
-                                      std::getenv("OMNI_DUPLEX_VOCODER_THREADS"));
     if (config.policy == options::mode::disabled || (!android && config.policy != options::mode::force)) {
         return {};
     }
@@ -139,6 +142,7 @@ budget detect() {
     }
     return plan(cores, android, config);
 #else
+    (void) config;
     return {};
 #endif
 }

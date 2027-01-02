@@ -1,11 +1,28 @@
 #pragma once
 
 #include "ram_tier.h"
+#include "duplex-cpu-budget.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
+
+// Video speech gets at most four graph workers in total (callers included).
+// The remaining CPU consumers are independently scheduled; this is not a
+// process-wide runnable-thread cap. Detection still rejects unknown topology.
+inline omni::duplex_cpu::options omni_video_speech_cpu_options(
+        omni::duplex_cpu::options config, bool enabled, bool duplex, bool video,
+        bool cpu_tts, bool cpu_vocoder) {
+    if (enabled && duplex && video && cpu_tts && cpu_vocoder) {
+        if (config.policy != omni::duplex_cpu::options::mode::force) {
+            config.policy = omni::duplex_cpu::options::mode::automatic;
+        }
+        config.tts_limit = std::clamp(config.tts_limit, 1, 2);
+        config.vocoder_limit = std::clamp(config.vocoder_limit, 1, 2);
+    }
+    return config;
+}
 
 inline bool omni_requires_low_ram_video_ceiling(int64_t physical_ram_bytes) {
     // ci-allow-ram-threshold: DMA64 video admission uses a measured 14 GiB safety cutoff, independent of decimal RAM tiers.
