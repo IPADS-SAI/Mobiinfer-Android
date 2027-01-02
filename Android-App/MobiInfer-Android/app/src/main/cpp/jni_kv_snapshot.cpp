@@ -45,8 +45,7 @@ SessionKvSnapshotConfigResult configure_session_kv_snapshots(
         const std::string & dir,
         bool enabled,
         int64_t max_bytes,
-        std::mutex & moe_runtime_mtx,
-        std::unique_ptr<MoeRuntime> & moe_runtime) {
+        const jni_guard::SharedHandleSlot<MoeRuntime> & moe_runtime) {
     auto & st = snapshot_state();
     st.enabled->store(enabled, std::memory_order_release);
 
@@ -77,9 +76,8 @@ SessionKvSnapshotConfigResult configure_session_kv_snapshots(
 
     bool propagated = false;
     if (reopened) {
-        std::lock_guard<std::mutex> lock(moe_runtime_mtx);
-        if (moe_runtime) {
-            moe_runtime->setSessionKvSnapshotStore(
+        if (auto runtime = moe_runtime.acquire()) {
+            runtime->setSessionKvSnapshotStore(
                 active_store, st.enabled, kSessionKvSnapMinTokens);
             propagated = true;
         }
@@ -146,8 +144,7 @@ std::array<int64_t, 4> get_session_kv_snapshot_stats() {
 }
 
 bool clear_session_kv_snapshots(
-        std::mutex & moe_runtime_mtx,
-        std::unique_ptr<MoeRuntime> & moe_runtime,
+        const jni_guard::SharedHandleSlot<MoeRuntime> & moe_runtime,
         size_t * out_sys_removed) {
     auto & st = snapshot_state();
     std::shared_ptr<llama_kv_snapshot_store> store;
@@ -170,11 +167,8 @@ bool clear_session_kv_snapshots(
             cleared_any = true;
         }
     }
-    {
-        std::lock_guard<std::mutex> lock(moe_runtime_mtx);
-        if (moe_runtime) {
-            moe_runtime->invalidateKvSnapPreload();
-        }
+    if (auto runtime = moe_runtime.acquire()) {
+        runtime->invalidateKvSnapPreload();
     }
     if (out_sys_removed) {
         *out_sys_removed = sys_removed;

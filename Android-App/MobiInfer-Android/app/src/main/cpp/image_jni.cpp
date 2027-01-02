@@ -42,6 +42,7 @@
 #include "image_policy.h"
 #include "image_video_guard.h"
 #include "imagegen.h"
+#include "jni_concurrency.h"
 #include "jni_guard.h"
 #include "jni_utf8.h"
 #include "sd_moe_provider.h"
@@ -258,22 +259,12 @@ static bool parse_moe_backend_kind(const std::string & name, uint32_t & out_kind
 }
 
 // Progress/preview bridge. The callbacks fire on the thread that runs
-// imagegen_generate(); they take the listener under a lock, call into it and
-// never keep a JNI reference across calls.
-static JavaVM *   g_vm                = nullptr;
-static jobject    g_progress_listener = nullptr;  // global ref
-static std::mutex g_listener_mutex;
-
-static JNIEnv * attach_env() {
-    if (g_vm == nullptr) {
-        return nullptr;
-    }
-    JNIEnv * env = nullptr;
-    if (g_vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK) {
-        return env;
-    }
-    return g_vm->AttachCurrentThread(&env, nullptr) == JNI_OK ? env : nullptr;
-}
+// imagegen_generate(); they attach the thread via RAII ScopedJvmAttach when
+// detached, snapshot a local reference to the listener under the slot mutex,
+// release the mutex before invoking Java, and clean up local refs before any
+// detach.
+static std::atomic<JavaVM *>       g_vm{nullptr};
+static jni_guard::JniGlobalRefSlot g_progress_listener;
 
 // Forwards one diagnostic line from the wrapper into pipeline.log.
 static void trace_trampoline(const char * line, void *) {
@@ -282,7 +273,7 @@ static void trace_trampoline(const char * line, void *) {
 }
 
 extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM * vm, void *) {
-    g_vm = vm;
+    g_vm.store(vm, std::memory_order_release);
     imagegen_set_trace_callback(trace_trampoline, nullptr);
     return JNI_VERSION_1_6;
 }
@@ -296,58 +287,57 @@ static void deliver_preview(int pass, int step, int width, int height, const uns
         LOG_W("deliver_preview: ignoring invalid dimensions %dx%d", width, height);
         return;
     }
-    std::lock_guard<std::mutex> lock(g_listener_mutex);
-    if (g_progress_listener == nullptr) {
-        return;
-    }
-    JNIEnv * env = attach_env();
-    if (env == nullptr) {
-        return;
-    }
-    const jsize n     = static_cast<jsize>(pixels_count * 3);
-    jbyteArray pixels = env->NewByteArray(n);
-    if (pixels != nullptr) {
-        env->SetByteArrayRegion(pixels, 0, n, reinterpret_cast<const jbyte *>(rgb));
-        jclass cls = env->GetObjectClass(g_progress_listener);
-        if (cls != nullptr) {
-            // onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray)
-            jmethodID mid = env->GetMethodID(cls, "onPreview", "(IIII[B)V");
-            if (mid != nullptr) {
-                env->CallVoidMethod(g_progress_listener, mid, pass, step, width, height, pixels);
+    const jsize n = static_cast<jsize>(pixels_count * 3);
+    jni_guard::with_attached_listener_snapshot_void(
+        g_vm.load(std::memory_order_acquire),
+        g_progress_listener,
+        [&](JNIEnv * env, jobject listener) {
+            jni_guard::ScopedJniLocalRef<JNIEnv, jbyteArray> pixels(env, env->NewByteArray(n));
+            if (!pixels || env->ExceptionCheck()) {
+                return;
             }
-            env->DeleteLocalRef(cls);
-        }
-        env->DeleteLocalRef(pixels);
-    }
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-    }
+            env->SetByteArrayRegion(pixels.get(), 0, n, reinterpret_cast<const jbyte *>(rgb));
+            if (env->ExceptionCheck()) {
+                return;
+            }
+            jni_guard::ScopedJniLocalRef<JNIEnv, jclass> cls(env, env->GetObjectClass(listener));
+            if (!cls || env->ExceptionCheck()) {
+                return;
+            }
+            // onPreview(samplePass: Int, step: Int, width: Int, height: Int, rgb: ByteArray)
+            jmethodID mid = env->GetMethodID(cls.get(), "onPreview", "(IIII[B)V");
+            if (mid != nullptr && !env->ExceptionCheck()) {
+                env->CallVoidMethod(listener, mid, pass, step, width, height, pixels.get());
+            }
+        },
+        [](const char * msg) { LOG_E("deliver_preview threw: %s", msg); });
 }
 
 static bool deliver_step(int pass, int stage, int step, int steps, double elapsed_ms) {
-    std::lock_guard<std::mutex> lock(g_listener_mutex);
-    if (g_progress_listener == nullptr) {
-        return true;
-    }
-    JNIEnv * env = attach_env();
-    if (env == nullptr) {
-        return true;
-    }
-    bool keep_going = true;
-    jclass cls      = env->GetObjectClass(g_progress_listener);
-    if (cls != nullptr) {
-        // onStep(samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double): Boolean
-        jmethodID mid = env->GetMethodID(cls, "onStep", "(IIIID)Z");
-        if (mid != nullptr) {
-            keep_going = env->CallBooleanMethod(g_progress_listener, mid, pass, stage, step, steps, elapsed_ms) == JNI_TRUE;
-        }
-        env->DeleteLocalRef(cls);
-    }
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        keep_going = true;
-    }
-    return keep_going;
+    return jni_guard::with_attached_listener_snapshot(
+        g_vm.load(std::memory_order_acquire),
+        g_progress_listener,
+        true,
+        [&](JNIEnv * env, jobject listener) -> bool {
+            bool keep_going = true;
+            {
+                jni_guard::ScopedJniLocalRef<JNIEnv, jclass> cls(env, env->GetObjectClass(listener));
+                if (cls && !env->ExceptionCheck()) {
+                    // onStep(samplePass: Int, stage: Int, step: Int, steps: Int, elapsedMs: Double): Boolean
+                    jmethodID mid = env->GetMethodID(cls.get(), "onStep", "(IIIID)Z");
+                    if (mid != nullptr && !env->ExceptionCheck()) {
+                        keep_going = env->CallBooleanMethod(
+                            listener, mid, pass, stage, step, steps, elapsed_ms) == JNI_TRUE;
+                    }
+                }
+            }
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+                keep_going = true;
+            }
+            return keep_going;
+        },
+        [](const char * msg) { LOG_E("deliver_step threw: %s", msg); });
 }
 
 static void preview_trampoline(int pass, int step, int width, int height,
@@ -1049,13 +1039,8 @@ Java_com_mobiinfer_demo_ImageEngine_nativeSetProgressListener(
             if (!env) {
                 return;
             }
-            std::lock_guard<std::mutex> lock(g_listener_mutex);
-            if (g_progress_listener != nullptr) {
-                env->DeleteGlobalRef(g_progress_listener);
-                g_progress_listener = nullptr;
-            }
-            if (listener != nullptr) {
-                g_progress_listener = env->NewGlobalRef(listener);
+            if (!g_progress_listener.replace(env, listener) && listener != nullptr) {
+                LOG_W("nativeSetProgressListener: failed to create global reference; keeping previous listener");
             }
         },
         [](const char * msg) { LOG_E("nativeSetProgressListener threw: %s", msg); });

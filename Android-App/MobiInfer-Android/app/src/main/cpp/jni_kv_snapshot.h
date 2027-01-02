@@ -5,11 +5,11 @@
 // storage), and propagation into MoeRuntime without duplicating mutex/store
 // management across llama_jni.cpp.
 
+#include "jni_concurrency.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <mutex>
 #include <string>
 
 class MoeRuntime;
@@ -30,8 +30,7 @@ SessionKvSnapshotConfigResult configure_session_kv_snapshots(
         const std::string & dir,
         bool enabled,
         int64_t max_bytes,
-        std::mutex & moe_runtime_mtx,
-        std::unique_ptr<MoeRuntime> & moe_runtime);
+        const jni_guard::SharedHandleSlot<MoeRuntime> & moe_runtime);
 
 // Attach the process-wide session KV snapshot store (lazy-opening if configured) to `runtime`.
 void attach_session_kv_snapshots(MoeRuntime & runtime);
@@ -42,8 +41,7 @@ std::array<int64_t, 4> get_session_kv_snapshot_stats();
 
 // Clear session snapshots + system-prompt `.kvsnap` files and invalidate MoeRuntime preload.
 bool clear_session_kv_snapshots(
-        std::mutex & moe_runtime_mtx,
-        std::unique_ptr<MoeRuntime> & moe_runtime,
+        const jni_guard::SharedHandleSlot<MoeRuntime> & moe_runtime,
         size_t * out_sys_removed = nullptr);
 
 bool     is_session_kv_snapshots_enabled();
