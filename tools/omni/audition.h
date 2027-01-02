@@ -172,7 +172,7 @@ struct audition_audio_u8    * audition_audio_u8_init(void);
 struct audition_audio_f32   * audition_audio_f32_init(void);
 struct audition_audio_f32_batch * audition_audio_f32_batch_init(void);
 
-bool audition_audio_preprocess  (struct audition_ctx * ctx, struct audition_audio_u8 * audio, struct audition_audio_f32 ** out_mel);
+bool audition_audio_preprocess  (struct audition_ctx * ctx, const struct audition_audio_u8 * audio, struct audition_audio_f32 ** out_mel);
 // Destination capacity is measured in floats.
 bool audition_audio_encode      (struct audition_ctx * ctx, int n_threads, struct audition_audio_f32 * audio, float * vec, size_t capacity,
                                  std::mutex * vulkan_mtx = nullptr);
