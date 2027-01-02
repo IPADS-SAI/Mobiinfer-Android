@@ -465,7 +465,10 @@ class HomeChatScrollController(
     // ------------------------------------------------------------ observers
 
     private fun launchObservers(scope: CoroutineScope, state: LazyListState) {
-        scope.launch {
+        // Run snapshotFlow collectors on non-immediate Dispatchers.Main so
+        // snapshot notifications emitted during AndroidComposeView.onMeasure
+        // never re-enter measure/layout synchronously.
+        scope.launch(Dispatchers.Main) {
             snapshotFlow {
                 ChatScrollSignal(
                     isScrollInProgress = state.isScrollInProgress,
@@ -486,7 +489,7 @@ class HomeChatScrollController(
                 }
             }
         }
-        scope.launch {
+        scope.launch(Dispatchers.Main) {
             snapshotFlow { state.layoutInfo }.collect { layout ->
                 handleLayoutInfo(state, layout)
             }
@@ -631,12 +634,9 @@ class HomeChatScrollController(
             evaluateBottomSettle(state, layout)
         }
         if (streamingPinPending && !isPreDrawScheduled()) {
-            // Fallback path (no pre-draw host): consume the pending pin now
-            // that a new layout pass is available.
-            streamingPinPending = false
-            streamingFallbackJob?.cancel()
-            streamingFallbackJob = null
-            pinChatToBottomNowInternal(onlyIfFollowing = true)
+            // Defer to the next main-loop turn so dispatchRawDelta never
+            // re-enters an in-progress measure/layout pass.
+            postStreamingPinFallback(waitForFrame = false)
         }
     }
 

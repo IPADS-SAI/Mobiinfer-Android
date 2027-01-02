@@ -21,6 +21,7 @@ class ChatDownloadScopeTest {
     @Test
     fun openingModelManagerKeepsChatJobUntilAppLeavesForeground() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val app = instrumentation.targetContext.applicationContext as MiniCPMApplication
         val generation = Job()
         val managerMonitor = instrumentation.addMonitor(ModelManagerActivity::class.java.name, null, false)
         var manager: ModelManagerActivity? = null
@@ -39,8 +40,10 @@ class ChatDownloadScopeTest {
                 assertTrue(generation.isActive)
 
                 instrumentation.uiAutomation.executeShellCommand("input keyevent KEYCODE_HOME").close()
-                await("chat job to stop when app backgrounds") { generation.isCancelled }
+                await("app to enter background") { app.isInBackground.value }
+                assertTrue("chat job must continue in background", generation.isActive)
             }
+            await("chat job to stop when MainActivity finishes") { generation.isCancelled }
         } finally {
             instrumentation.removeMonitor(managerMonitor)
             instrumentation.runOnMainSync { manager?.finish() }

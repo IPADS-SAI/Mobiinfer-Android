@@ -7,6 +7,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.accessibility.AccessibilityWindowInfo
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assert.assertTrue
 
@@ -17,7 +18,10 @@ internal class HomeAccessibility {
 
     init {
         automation.serviceInfo = automation.serviceInfo.apply {
-            flags = flags or AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS
+            flags = flags or
+                AccessibilityServiceInfo.FLAG_REPORT_VIEW_IDS or
+                AccessibilityServiceInfo.FLAG_INCLUDE_NOT_IMPORTANT_VIEWS or
+                AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS
         }
     }
 
@@ -29,11 +33,28 @@ internal class HomeAccessibility {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             automation.clearCache()
         }
-        return automation.rootInActiveWindow?.also { root ->
+        val active = automation.rootInActiveWindow?.also { root ->
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
                 root.refresh()
             }
         }
+        if (active != null && active.packageName?.toString() == packageName) {
+            return active
+        }
+        // If a non-app system/IME window momentarily took active focus after
+        // ACTION_SET_TEXT, inspect the topmost application window for this package
+        // (never bypassing in-app dialogs, which share our packageName).
+        val appWindowRoot = automation.windows
+            ?.asSequence()
+            ?.filter { it.type == AccessibilityWindowInfo.TYPE_APPLICATION }
+            ?.mapNotNull { it.root }
+            ?.firstOrNull { it.packageName?.toString() == packageName }
+            ?.also { root ->
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                    root.refresh()
+                }
+            }
+        return appWindowRoot ?: active
     }
 
     fun find(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo? {
@@ -80,6 +101,28 @@ internal class HomeAccessibility {
         return null
     }
 
+    private fun summarizeTree(root: AccessibilityNodeInfo?): String {
+        if (root == null) return "root=null"
+        val ids = ArrayList<String>()
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val visited = HashSet<AccessibilityNodeInfo>()
+        queue.add(root)
+        visited.add(root)
+        while (queue.isNotEmpty() && ids.size < 25) {
+            val current = queue.removeFirst()
+            val resId = current.viewIdResourceName
+            if (!resId.isNullOrEmpty()) {
+                val shortId = resId.substringAfter(":id/", resId)
+                ids.add("$shortId(vis=${current.isVisibleToUser},b=${current.screenBounds().toShortString()})")
+            }
+            for (i in 0 until current.childCount) {
+                val child = current.getChild(i) ?: continue
+                if (visited.add(child)) queue.add(child)
+            }
+        }
+        return "root(pkg=${root.packageName},cls=${root.className},b=${root.screenBounds().toShortString()}) ids=$ids"
+    }
+
     fun node(id: String, matches: (AccessibilityNodeInfo) -> Boolean = { true }): AccessibilityNodeInfo {
         val deadline = SystemClock.uptimeMillis() + 5_000L
         do {
@@ -87,12 +130,14 @@ internal class HomeAccessibility {
             SystemClock.sleep(50)
         } while (SystemClock.uptimeMillis() < deadline)
         val fullId = "$packageName:id/$id"
-        val anyMatch = findInTree(activeRoot(), fullId, requireVisible = false) { true }
+        val root = activeRoot()
+        val anyMatch = findInTree(root, fullId, requireVisible = false) { true }
         val detail = anyMatch?.let {
             " (found visible=${it.isVisibleToUser} clickable=${it.isClickable}" +
                 " enabled=${it.isEnabled} editable=${it.isEditable}" +
+                " bounds=${it.screenBounds().toShortString()}" +
                 " text=${it.text} range=${it.rangeInfo?.current})"
-        } ?: ""
+        } ?: " (${summarizeTree(root)})"
         throw AssertionError("No visible $id matching the expected state$detail")
     }
 

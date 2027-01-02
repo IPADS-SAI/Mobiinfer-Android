@@ -30,6 +30,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.input.TextFieldValue
@@ -3739,10 +3740,14 @@ class MainActivity : AppCompatActivity() {
         restoreScrollJob?.cancel()
         if (messages.isEmpty() || index == null || (index <= 0 && offset <= 0)) return
         val loadToken = conversationLoadToken
-        restoreScrollJob = lifecycleScope.launch {
+        // Use non-immediate Dispatchers.Main plus withFrameNanos so the snapshot
+        // emission from inside AndroidComposeView.onMeasure never re-enters
+        // measure/layout synchronously via LazyListState.scrollToItem.
+        restoreScrollJob = lifecycleScope.launch(Dispatchers.Main) {
             val itemCount = withTimeoutOrNull(2_000L) {
                 snapshotFlow { homeListState.layoutInfo.totalItemsCount }.first { it > 0 }
             } ?: return@launch
+            withFrameNanos {}
             if (conversationLoadToken != loadToken || isDestroyed || isFinishing) return@launch
             val target = index.coerceIn(0, itemCount - 1)
             homeListState.scrollToItem(target, offset)

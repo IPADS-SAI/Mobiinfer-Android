@@ -82,6 +82,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
@@ -98,8 +99,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.testTagsAsResourceId
 import androidx.compose.ui.semantics.text
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -188,6 +191,7 @@ internal data class HomeChatListCallbacks(
     val onImageLongClick: ((String) -> Unit)? = null,
     val onCopyResponse: ((String) -> Unit)? = null,
     val onReplyFile: ((View, ChatMessage.AiMessage, String) -> Unit)? = null,
+    val onSpeakClick: ((ChatMessage.AiMessage) -> Unit)? = null,
     val onImageErrorClick: ((String) -> Unit)? = null,
     val imageReseedAction: ((ChatMessage.ImageResult) -> (() -> Unit)?)? = null,
 )
@@ -222,6 +226,7 @@ internal class HomeChatListState(
 
     // ---- active assistant row (mirrors the previous adapter active holder/id) ----
     private val activeAiIdState = mutableStateOf(-1L)
+    private val speakingMessageIdState = mutableStateOf<Long?>(null)
     private val renderedStreamTextState = mutableStateOf<String?>(null)
     private val streamRenderVersionState = mutableStateOf(0L)
     private val streamBindVersionState = mutableStateOf(0L)
@@ -230,6 +235,9 @@ internal class HomeChatListState(
     private val livePrefillValueState = mutableStateOf<String?>(null)
     private var activeAiBoundId = -1L
     private var latestStreamText: String? = null
+    private var latestPrefillActive = false
+    private var latestPrefillStatus: String? = null
+    private var streamingVisible = true
     private var streamRenderScheduled = false
     private var lastStreamRenderAt = 0L
     private val flushStreamRunnable = Runnable { flushStreamRenderNow() }
@@ -396,6 +404,8 @@ internal class HomeChatListState(
     override fun clearActiveAiMessage() {
         if (streamRenderScheduled) mainHandler.removeCallbacks(flushStreamRunnable)
         latestStreamText = null
+        latestPrefillActive = false
+        latestPrefillStatus = null
         streamRenderScheduled = false
         lastStreamRenderAt = 0L
         activeAiIdState.value = -1L
@@ -406,10 +416,37 @@ internal class HomeChatListState(
         livePrefillValueState.value = null
     }
 
+    internal val speakingMessageId: Long?
+        get() = speakingMessageIdState.value
+
+    internal fun setSpeakingMessage(id: Long?) {
+        if (speakingMessageIdState.value == id) return
+        speakingMessageIdState.value = id
+    }
+
+    fun setStreamingVisible(visible: Boolean) {
+        if (!isMainThread()) {
+            mainHandler.post { setStreamingVisible(visible) }
+            return
+        }
+        streamingVisible = visible
+        if (streamRenderScheduled) {
+            mainHandler.removeCallbacks(flushStreamRunnable)
+            streamRenderScheduled = false
+        }
+        if (visible && activeAiIdState.value != -1L) {
+            if (latestPrefillActive) {
+                livePrefillActiveState.value = true
+                livePrefillValueState.value = latestPrefillStatus
+            }
+            flushStreamRenderNow()
+        }
+    }
+
     override fun updateStreamingText(id: Long, text: String) {
         if (id != activeAiIdState.value || text == latestStreamText) return
         latestStreamText = text
-        if (activeAiBoundId != id || streamRenderScheduled) return
+        if (!streamingVisible || activeAiBoundId != id || streamRenderScheduled) return
         val now = SystemClock.elapsedRealtime()
         val elapsed = now - lastStreamRenderAt
         if (lastStreamRenderAt == 0L || elapsed >= STREAM_RENDER_INTERVAL_MS) {
@@ -422,6 +459,7 @@ internal class HomeChatListState(
 
     private fun flushStreamRenderNow() {
         streamRenderScheduled = false
+        if (!streamingVisible) return
         val text = latestStreamText ?: return
         if (activeAiIdState.value == -1L || activeAiBoundId != activeAiIdState.value) return
         lastStreamRenderAt = SystemClock.elapsedRealtime()
@@ -444,8 +482,12 @@ internal class HomeChatListState(
 
     override fun updatePrefillStatus(id: Long, status: String?) {
         if (id != activeAiIdState.value) return
-        livePrefillActiveState.value = true
-        livePrefillValueState.value = status
+        latestPrefillActive = true
+        latestPrefillStatus = status
+        if (streamingVisible) {
+            livePrefillActiveState.value = true
+            livePrefillValueState.value = status
+        }
     }
 
     internal fun onAiItemBound(id: Long) {
@@ -586,6 +628,7 @@ internal class HomeMarkdownRenderers(
     val tablePlugin: TablePlugin? = markwon.getPlugin(TablePlugin::class.java)
 }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 internal fun HomeChatList(
     state: HomeChatListState,
@@ -603,7 +646,9 @@ internal fun HomeChatList(
     }
     LazyColumn(
         state = listState,
-        modifier = modifier.homeResourceId("recycler_chat"),
+        modifier = modifier
+            .homeResourceId("recycler_chat")
+            .semantics { testTagsAsResourceId = true },
         contentPadding = contentPadding,
         verticalArrangement = Arrangement.Top,
     ) {
@@ -1859,6 +1904,16 @@ private fun AiMessageItem(
                         state = state,
                     )
                 }
+                val onSpeakClick = callbacks.onSpeakClick
+                if (!item.isLoadingPlaceholder && !item.waitingForImage && onSpeakClick != null) {
+                    SpeakResponseButton(
+                        item = item,
+                        speaking = state.speakingMessageId == item.id,
+                        colors = colors,
+                        state = state,
+                        onSpeakClick = onSpeakClick,
+                    )
+                }
             }
         }
 
@@ -1869,6 +1924,51 @@ private fun AiMessageItem(
                 modifier = Modifier.padding(top = 4.dp),
             )
         }
+    }
+}
+
+@Composable
+private fun SpeakResponseButton(
+    item: ChatMessage.AiMessage,
+    speaking: Boolean,
+    colors: ChatColors,
+    state: HomeChatListState,
+    onSpeakClick: (ChatMessage.AiMessage) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val description = stringResource(
+        if (speaking) R.string.read_aloud_stop else R.string.read_aloud_action,
+    )
+    val interactionSource = remember { MutableInteractionSource() }
+    Box(
+        modifier = modifier
+            .size(48.dp)
+            .homeResourceId("btn_speak_response")
+            .clip(CircleShape)
+            .clickable(
+                interactionSource = interactionSource,
+                indication = ripple(bounded = false, color = colors.primary.copy(alpha = 0.12f)),
+                role = Role.Button,
+                onClick = {
+                    if (state.isCurrentInstance(item)) {
+                        onSpeakClick(item)
+                    }
+                },
+            )
+            .semantics(mergeDescendants = true) {
+                contentDescription = description
+            }
+            .padding(12.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(
+            painter = painterResource(
+                if (speaking) R.drawable.ic_stop_circle else R.drawable.ic_volume_up,
+            ),
+            contentDescription = null,
+            tint = colors.primary,
+            modifier = Modifier.size(24.dp),
+        )
     }
 }
 

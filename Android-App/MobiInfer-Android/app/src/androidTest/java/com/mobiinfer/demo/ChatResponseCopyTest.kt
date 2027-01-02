@@ -49,9 +49,16 @@ class ChatResponseCopyTest {
         val markdown = "```kt\n1\n```"
         val copied = mutableListOf<String>()
         val exported = mutableListOf<Pair<ChatMessage.AiMessage, String>>()
+        val spoken = mutableListOf<Long>()
         val ui = HomeAccessibility()
+        var readAloudActionLabel = ""
+        var readAloudStopLabel = ""
         ActivityScenario.launch(MainActivity::class.java).use { scenario ->
             scenario.onActivity { activity ->
+                val germanConfig = Configuration().apply { setLocale(Locale.GERMAN) }
+                val localized = activity.createConfigurationContext(germanConfig)
+                readAloudActionLabel = localized.getString(R.string.read_aloud_action)
+                readAloudStopLabel = localized.getString(R.string.read_aloud_stop)
                 state.submitList(listOf(item))
                 activity.renderGermanChat(
                     state,
@@ -62,31 +69,41 @@ class ChatResponseCopyTest {
                             assertTrue(view.tag === reply)
                             exported.add(reply to text)
                         },
+                        onSpeakClick = { spoken.add(it.id) },
                     ),
                 )
             }
             val copy = ui.node("btn_copy_response") { it.isClickable && it.text.toString().contains("kopieren") }
             val code = ui.node("btn_copy_code") { it.isClickable && it.text.toString().contains("kopieren") }
             val files = ui.node("btn_reply_file") { it.isClickable && it.isEnabled }
+            val speak = ui.node("btn_speak_response") { it.isClickable && it.isEnabled }
             val list = ui.node("recycler_chat").screenBounds()
             val minimum = (list.width() * 48f / 320f).roundToInt()
-            for (button in listOf(copy, code, files)) {
+            for (button in listOf(copy, code, files, speak)) {
                 val bounds = button.screenBounds()
                 assertTrue(bounds.width() > 0 && list.contains(bounds))
             }
             assertTrue(files.screenBounds().width() >= minimum)
             assertTrue(files.screenBounds().height() >= minimum)
             assertTrue(!files.contentDescription.isNullOrEmpty())
+            assertTrue(speak.screenBounds().width() >= minimum)
+            assertTrue(speak.screenBounds().height() >= minimum)
+            assertEquals(readAloudActionLabel, speak.contentDescription?.toString())
             ui.click("btn_copy_response")
             ui.click("btn_copy_code")
             ui.click("btn_reply_file")
+            ui.click("btn_speak_response")
             scenario.onActivity { activity ->
                 assertEquals(listOf(markdown), copied)
                 assertTrue(exported.single().first === item)
                 assertEquals(markdown, exported.single().second)
+                assertEquals(listOf(item.id), spoken)
                 val clipboard = activity.getSystemService(ClipboardManager::class.java)
                 assertEquals("1", clipboard.primaryClip?.getItemAt(0)?.coerceToText(activity).toString())
+                state.setSpeakingMessage(item.id)
             }
+            ui.node("btn_speak_response") { it.contentDescription?.toString() == readAloudStopLabel }
+            scenario.onActivity { state.setSpeakingMessage(null) }
 
             for (invalid in listOf(
                 item.copy(replyComplete = false), item.copy(status = "Stopped"),
@@ -95,6 +112,11 @@ class ChatResponseCopyTest {
             )) {
                 scenario.onActivity { state.submitList(listOf(invalid)) }
                 ui.assertAbsent("btn_reply_file")
+                if (invalid.isGenerating || invalid.isLoadingPlaceholder ||
+                    invalid.waitingForImage || invalid.text.isEmpty()
+                ) {
+                    ui.assertAbsent("btn_speak_response")
+                }
             }
             val fresh = item.copy()
             scenario.onActivity { state.submitList(listOf(fresh)) }
@@ -104,6 +126,7 @@ class ChatResponseCopyTest {
                 state.submitList(emptyList())
             }
             ui.assertAbsent("btn_reply_file")
+            ui.assertAbsent("btn_speak_response")
         }
     }
 
