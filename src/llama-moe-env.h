@@ -142,6 +142,8 @@ struct llama_moe_env_config {
     bool        park_window              = true;  // LLAMA_MOE_PARK_WINDOW
     std::string prewarm_path;                     // LLAMA_MOE_PREWARM
     bool        prewarm_pin              = true;  // LLAMA_MOE_PREWARM_PIN
+    bool        prewarm_fill_empty       = false; // LLAMA_MOE_PREWARM_FILL_EMPTY
+    std::string hot_cache_path;                   // LLAMA_MOE_HOT_CACHE_PATH
     int32_t     shrunk_pf_cap            = 8;     // LLAMA_MOE_SHRUNK_PF_CAP
     bool        spec_demote              = false; // LLAMA_MOE_SPEC_DEMOTE
     int         merge_reads              = 0;     // LLAMA_MOE_MERGE_READS [0..2]

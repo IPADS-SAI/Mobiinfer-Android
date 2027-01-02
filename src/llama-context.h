@@ -527,6 +527,7 @@ struct llama_context {
     int32_t get_moe_lookahead_prefetch_depth() const;
     void park_moe_expert_memory();
     void prewarm_moe_experts();
+    bool save_moe_hot_cache(bool force = false);
     int32_t moe_prefill_warm_rows() const;
     void set_moe_prefill_final(bool value);
     llama_moe_prefill_error last_moe_prefill_error{};

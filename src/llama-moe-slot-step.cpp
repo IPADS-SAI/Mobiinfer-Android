@@ -523,6 +523,9 @@ void llama_moe_slot_runtime::impl::commit_step_transitions(const llama_moe::step
     if (adaptive_changed && !graph_gen_bumped) {
         dsp_fastpath_gen.fetch_add(1, std::memory_order_release);
     }
+    if (hot_cache_active) {
+        maybe_save_hot_cache(/*force=*/false);
+    }
 }
 
 void llama_moe_slot_runtime::impl::record_step_error(int layer, const std::string & msg) {

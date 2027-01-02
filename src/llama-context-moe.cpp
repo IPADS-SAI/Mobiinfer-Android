@@ -68,6 +68,13 @@ void llama_context::prewarm_moe_experts() {
     moe_slots->prewarm_experts();
 }
 
+bool llama_context::save_moe_hot_cache(bool force) {
+    if (!moe_slots) {
+        return false;
+    }
+    return moe_slots->save_hot_cache(force);
+}
+
 void llama_context::set_n_expert_used(int32_t n) {
     const int32_t n_max = (int32_t) model.hparams.n_expert_used;
     if (n < 0) {

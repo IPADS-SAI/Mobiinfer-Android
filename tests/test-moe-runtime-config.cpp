@@ -122,6 +122,8 @@ void test_defaults_via_lookup() {
     CHECK(cfg.ownership_group == 0);
     CHECK(cfg.park_window == true);
     CHECK(cfg.prewarm_pin == true);
+    CHECK(cfg.prewarm_fill_empty == false);
+    CHECK(cfg.hot_cache_path.empty());
     CHECK(cfg.shrunk_pf_cap == 8);
     CHECK(cfg.merge_reads == 0);
     CHECK(cfg.merge_prefetch == 0);

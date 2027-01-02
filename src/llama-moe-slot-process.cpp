@@ -358,6 +358,9 @@ int llama_moe_slot_runtime::impl::process_build_demand_request(
             requested[experts[i]] = 1;
         }
     }
+    if (hot_cache_active) {
+        record_hot_expert_hits_locked(state, experts.data(), experts.size(), window_mode ? 2u : 1u);
+    }
     return n_unique;
 }
 
@@ -1316,6 +1319,9 @@ void llama_moe_slot_runtime::process(
     }
     if (layer == pimpl->first_moe_layer) {
         observe_l0_experts(experts.data(), n_rows, (int32_t) expert_ids->ne[0]);
+        if (pimpl->hot_cache_active && n_rows > 0) {
+            pimpl->hot_cache_tokens.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
+        }
     }
     const size_t count = experts.size();
     auto & slots = state.scratch_slots;

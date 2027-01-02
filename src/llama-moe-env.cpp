@@ -475,8 +475,16 @@ llama_moe_env_config llama_moe_env_config::from_lookup(
         }
     }
     cfg.park_window  = get_flag("LLAMA_MOE_PARK_WINDOW", true);
-    cfg.prewarm_path = get_str("LLAMA_MOE_PREWARM");
-    cfg.prewarm_pin  = get_flag("LLAMA_MOE_PREWARM_PIN", true);
+    cfg.prewarm_path       = get_str("LLAMA_MOE_PREWARM");
+    cfg.prewarm_pin        = get_flag("LLAMA_MOE_PREWARM_PIN", true);
+    cfg.prewarm_fill_empty = get_bool_prop_or_env(
+            "debug.mobiinfer.prewarm_fill_empty", "LLAMA_MOE_PREWARM_FILL_EMPTY", false);
+    {
+        const std::string raw_hc = get_str("LLAMA_MOE_HOT_CACHE_PATH");
+        if (!raw_hc.empty() && !is_false_token(raw_hc.c_str()) && !eq_icase(raw_hc.c_str(), "none")) {
+            cfg.hot_cache_path = raw_hc;
+        }
+    }
     cfg.shrunk_pf_cap = get_int_clamped("LLAMA_MOE_SHRUNK_PF_CAP", 8, 0, INT_MAX);
     cfg.spec_demote   = get_flag("LLAMA_MOE_SPEC_DEMOTE", false);
     cfg.merge_reads_present    = get_present("LLAMA_MOE_MERGE_READS");
@@ -817,6 +825,12 @@ std::string llama_moe_env_config::format_summary() const {
     }
     if (!park_window) {
         append("park_window=0");
+    }
+    if (prewarm_fill_empty) {
+        append("prewarm_fill_empty=1");
+    }
+    if (!hot_cache_path.empty()) {
+        append("hot_cache=set");
     }
     if (merge_reads != 0) {
         append("merge_reads=" + std::to_string(merge_reads));

@@ -557,6 +557,10 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     int prop_cache_ram_mib = -1;
     mobiinfer::LayerWindows layer_windows;
     std::string cfg_prewarm;
+    bool cfg_prewarm_fill_empty = true;
+    bool has_cfg_prewarm_fill_empty = false;
+    std::string cfg_hot_cache_path;
+    bool has_cfg_hot_cache_path = false;
     bool phase_reuse = true;
     bool config_had_phase_reuse = false;
     int cfg_prefetch = -1;
@@ -735,6 +739,12 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
         }
         layer_windows = mobiinfer::LayerWindows::from_config(config);
         cfg_prewarm = config.value("prewarm", std::string());
+        has_cfg_prewarm_fill_empty = mobiinfer::parse_json_bool_or_int(
+                config, "prewarm_fill_empty", cfg_prewarm_fill_empty);
+        if (config.contains("hot_cache_path") && config["hot_cache_path"].is_string()) {
+            has_cfg_hot_cache_path = true;
+            cfg_hot_cache_path = config["hot_cache_path"].get<std::string>();
+        }
         if (config.contains("phase_reuse")) {
             config_had_phase_reuse = true;
             phase_reuse = config.value("phase_reuse", true);
@@ -1934,6 +1944,37 @@ MoeRuntime::MoeRuntime(const std::string & model, const std::string & experts, i
     }
     env.set_if_unset("LLAMA_MOE_PREWARM_PIN", "0");
     apply_debug_env_override(env, mobiinfer::prop_keys::kPrewarmPin, "LLAMA_MOE_PREWARM_PIN");
+    // Scheme A: synchronous empty-slot pre-fill at model load (prioritizing static
+    // prewarm -> persisted hot-expert history -> sequential 0..n_expert-1, PIN=0 so
+    // normal LRU/LRFU evicts cleanly on domain shifts). Default ON in Android App.
+    if (has_cfg_prewarm_fill_empty) {
+        env.set_bool("LLAMA_MOE_PREWARM_FILL_EMPTY", cfg_prewarm_fill_empty);
+    } else {
+        env.set_if_unset("LLAMA_MOE_PREWARM_FILL_EMPTY", "1");
+    }
+    apply_debug_env_override(env, mobiinfer::prop_keys::kPrewarmFillEmpty, "LLAMA_MOE_PREWARM_FILL_EMPTY");
+    if (has_cfg_hot_cache_path) {
+        std::string lower_hc = cfg_hot_cache_path;
+        std::transform(lower_hc.begin(), lower_hc.end(), lower_hc.begin(),
+                       [](unsigned char c) { return (char) std::tolower(c); });
+        if (lower_hc.empty() || lower_hc == "0" || lower_hc == "false" ||
+            lower_hc == "off" || lower_hc == "no" || lower_hc == "none") {
+            env.set("LLAMA_MOE_HOT_CACHE_PATH", "off");
+        } else {
+            const std::string resolved_hc = cfg_hot_cache_path.front() == '/'
+                    ? cfg_hot_cache_path : impl->directory + "/" + cfg_hot_cache_path;
+            env.set("LLAMA_MOE_HOT_CACHE_PATH", resolved_hc);
+        }
+    } else if (!mobiinfer::android_env_is_set("LLAMA_MOE_HOT_CACHE_PATH")) {
+        if (access(impl->directory.c_str(), W_OK) == 0) {
+            const std::string model_stem = std::filesystem::path(model).stem().string();
+            const std::string hc_filename = (!model_stem.empty() && model_stem != "." && model_stem != "..")
+                    ? (model_stem + ".moe_hot_experts.v1.prewarm")
+                    : std::string("moe_hot_experts.v1.prewarm");
+            env.set("LLAMA_MOE_HOT_CACHE_PATH", impl->directory + "/" + hc_filename);
+        }
+    }
+    apply_debug_env_override(env, mobiinfer::prop_keys::kHotCachePath, "LLAMA_MOE_HOT_CACHE_PATH");
     env.set_int("LLAMA_MOE_IO_THREADS", io_threads);
     env.set_bool("LLAMA_MOE_LOOKAHEAD_PREFETCH", prefetch > 0);
     env.set_int("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH", prefetch);

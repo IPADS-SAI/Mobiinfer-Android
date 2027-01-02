@@ -24,6 +24,7 @@
 
 #include "llama-moe-slot-detail.h"
 #include "llama-moe-dsp-slot-plan.h"
+#include "llama-moe-hot-cache.h"
 
 struct llama_moe_slot_runtime::impl {
     using moe_io_pool = llama_moe_detail::moe_io_pool;
@@ -593,6 +594,9 @@ struct llama_moe_slot_runtime::impl {
         /// `LLAMA_MOE_PREWARM_PIN=0`). Unlike `protected_experts` (cleared every
         /// step), these are never evicted, so the resident hot set stays put.
         std::vector<uint8_t> pinned_experts;
+        /// Per-expert session usage counts for persistent hot-expert history
+        /// (`LLAMA_MOE_HOT_CACHE_PATH`). Populated only when `hot_cache_active`.
+        std::vector<uint32_t> hot_expert_hits;
         std::atomic<bool> dec_warmed_once{false};
         /// True once a wide prefill chunk (>= 256 rows) has frequency-warmed
         /// this layer's decode RAM cache in the current prefill phase. Reset
@@ -1240,8 +1244,11 @@ struct llama_moe_slot_runtime::impl {
     lookahead_expert_prefetch::read_result install_prefetch_into_window(int layer, int32_t expert);
     void prewarm_managed(int cur_layer);
     void prewarm_windows(int cur_layer);
+    void prewarm_fill_empty_slots(int cur_layer = -1);
     void publish_prewarm_placed(int cur_layer);
     void prewarm_experts();
+    void record_hot_expert_hits_locked(layer_state & st, const int32_t * ids, size_t count, uint32_t weight);
+    bool maybe_save_hot_cache(bool force) noexcept;
     void resolve_decode_window();
     int32_t demand_capacity(const layer_state & st) const;
     void resolve_live_union_rows();
@@ -1806,7 +1813,13 @@ struct llama_moe_slot_runtime::impl {
     // 行内是逗号/空白分隔的专家 id（`#` 起注释，空行/注释行不占层号）。
     // 第一行 = 层 0，第二行 = 层 1……
     std::vector<std::vector<int32_t>> prewarm_table;
+    std::vector<std::vector<int32_t>> hot_cache_loaded;
     bool prewarm_enabled = false;
+    bool hot_cache_active = false;
+    std::atomic<uint64_t> hot_cache_tokens{0};
+    int64_t hot_cache_last_save_ns = 0;
+    uint64_t hot_cache_last_saved_tokens = 0;
+    std::mutex hot_cache_save_mtx;
     std::atomic<bool> prefill_warm_enabled{false};
     // Cumulative prefill tokens processed since the last Decode phase (reset on Decode entry).
     // Used to distinguish short Turn-2+ follow-ups (<= warm_rows, zero-evict) from long

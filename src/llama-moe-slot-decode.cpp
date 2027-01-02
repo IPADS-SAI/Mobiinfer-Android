@@ -261,6 +261,9 @@ void llama_moe_slot_runtime::process_decode_phase_a(
     }
     if (layer == pimpl->first_moe_layer) {
         observe_l0_experts(experts.data(), n_rows, (int32_t) expert_ids->ne[0]);
+        if (pimpl->hot_cache_active && n_rows > 0) {
+            pimpl->hot_cache_tokens.fetch_add((uint64_t) n_rows, std::memory_order_relaxed);
+        }
     }
     const size_t count = experts.size();
     auto & slots = state.scratch_slots;

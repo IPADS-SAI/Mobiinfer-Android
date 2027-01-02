@@ -66,6 +66,8 @@ inline constexpr const char * kSharedPfDecPool      = "debug.mobiinfer.shared_pf
 inline constexpr const char * kChunkPaging          = "debug.mobiinfer.chunk_paging";
 inline constexpr const char * kGdnDeferredCommit    = "debug.mobiinfer.gdn_deferred_commit";
 inline constexpr const char * kPrewarmPin           = "debug.mobiinfer.prewarm_pin";
+inline constexpr const char * kPrewarmFillEmpty     = "debug.mobiinfer.prewarm_fill_empty";
+inline constexpr const char * kHotCachePath         = "debug.mobiinfer.hot_cache_path";
 
 // Pressure watermarks
 inline constexpr const char * kPressureLowMb        = "debug.mobiinfer.pressure_low_mb";
