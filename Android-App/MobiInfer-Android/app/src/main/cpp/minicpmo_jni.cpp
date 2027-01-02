@@ -137,6 +137,10 @@ struct MiniCpmOHandle {
     uint32_t                       duplex_ring_idx = 0;
     std::vector<jfloat>            duplex_audio_scratch; // guarded by duplex_stage_mtx
     std::atomic<int32_t>           duplex_in_flight{0};
+    // Incomplete UTF-8 bytes at the end of the last polled duplex frame, prepended to the
+    // next frame so a codepoint split across frames is not dropped or rejected by the JSON dump.
+    std::mutex                     duplex_text_carry_mtx;
+    std::string                    duplex_text_carry;
 
     // Leaf lock protecting non-blocking stop/cancel signaling against nativeFree
     // (lock order: h->mtx -> h->ctx_rw_mtx -> h->stop_signal_mtx [leaf]).
@@ -462,6 +466,10 @@ static void resetSessionForReuse(MiniCpmOHandle * h) {
         h->peek_ctx = nullptr;
     }
     h->duplex_in_flight.store(0, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> carry_lock(h->duplex_text_carry_mtx);
+        h->duplex_text_carry.clear();
+    }
     omni_reset_session_for_reuse(h->ctx);
     h->ctx->duplex_perf.reset();
     bindAudioCallback(h);
@@ -1410,7 +1418,8 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDecodeUnit(
                 {"end_of_turn", end_of_turn},
                 {"audio_samples", h->last_audio_samples.load(std::memory_order_relaxed)},
             };
-            return jni_utf8::new_jstring(env, result.dump());
+            // A token-capped reply can end inside a codepoint; replace it instead of throwing.
+            return jni_utf8::new_jstring(env, result.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         },
         [&]() -> jstring { return jni_utf8::new_jstring(env, makeErrorDecodeJson()); },
         [](const char * msg) { LOG_E("nativeDecodeUnit threw: %s", msg); });
@@ -1518,6 +1527,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBegin(
                 h->duplex_ring_idx = 0;
             }
             h->duplex_in_flight.store(0, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> carry_lock(h->duplex_text_carry_mtx);
+                h->duplex_text_carry.clear();
+            }
             h->last_audio_samples.store(0, std::memory_order_relaxed);
             h->transcribe_cancelled.store(false, std::memory_order_release);
             h->ctx->break_event.store(false);
@@ -1731,6 +1744,12 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPollResult(
             }
             const int32_t in_flight = std::max<int32_t>(
                 0, h->duplex_in_flight.load(std::memory_order_acquire));
+            std::string frame_text;
+            if (got) {
+                // Hold a split codepoint back only while the model keeps speaking.
+                std::lock_guard<std::mutex> carry_lock(h->duplex_text_carry_mtx);
+                frame_text = jni_utf8::join_utf8_stream_chunk(h->duplex_text_carry, r.text, r.ok && r.is_speak);
+            }
 
             nlohmann::json j = {
                 {"has_frame", got},
@@ -1738,7 +1757,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPollResult(
                 {"user_seq", got ? r.user_seq : 0},
                 {"frame_id", got ? r.frame_id : -1},
                 {"is_speak", got ? r.is_speak : false},
-                {"text", got ? r.text : std::string()},
+                {"text", frame_text},
                 {"n_past", got ? r.n_past_after : 0},
                 {"ms_encode", got ? r.ms_encode : 0.0},
                 {"ms_prefill", got ? r.ms_prefill : 0.0},
@@ -1746,7 +1765,7 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexPollResult(
                 {"ms_total", got ? r.ms_total : 0.0},
                 {"in_flight", in_flight},
             };
-            return jni_utf8::new_jstring(env, j.dump());
+            return jni_utf8::new_jstring(env, j.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace));
         },
         [&]() -> jstring { return jni_utf8::new_jstring(env, makeEmptyDuplexPollJson()); },
         [](const char * msg) { LOG_E("nativeDuplexPollResult threw: %s", msg); });
@@ -1793,6 +1812,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexBargeIn(
                 return -1;
             }
             stop_speek(h->ctx);
+            {
+                std::lock_guard<std::mutex> carry_lock(h->duplex_text_carry_mtx);
+                h->duplex_text_carry.clear();
+            }
             return static_cast<jlong>(h->ctx->audio_generation.load(std::memory_order_acquire));
         },
         static_cast<jlong>(-1),
@@ -1830,6 +1853,10 @@ Java_com_mobiinfer_demo_OmniEngine_nativeDuplexEnd(
             }
             omni_prepare_for_reuse(h->ctx);
             h->duplex_in_flight.store(0, std::memory_order_release);
+            {
+                std::lock_guard<std::mutex> carry_lock(h->duplex_text_carry_mtx);
+                h->duplex_text_carry.clear();
+            }
             return JNI_TRUE;
         },
         JNI_FALSE,

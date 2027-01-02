@@ -1111,7 +1111,8 @@ if (UNIX)
     add_executable(test-jni-utf8
         ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp/tests/test-jni-utf8.cpp)
     target_include_directories(test-jni-utf8 PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp)
+        ${CMAKE_CURRENT_SOURCE_DIR}/../Android-App/MobiInfer-Android/app/src/main/cpp
+        ${PROJECT_SOURCE_DIR}/vendor)
     target_compile_features(test-jni-utf8 PRIVATE cxx_std_17)
     llama_test(test-jni-utf8)
     set_tests_properties(test-jni-utf8 PROPERTIES TIMEOUT 10)
