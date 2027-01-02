@@ -678,6 +678,52 @@ static int verify_get_rows_flat_boundaries(void) {
     return fails;
 }
 
+// Direct inlined call inside a loop with compile-time sz=NULL (flatten guarantees inlining
+// despite wrap_hvx_* also referencing tiled_vec_dot_iq2_nl_g16_32x1): deterministically
+// reproduces and locks out the v79/v81 LLVM Vqf32 cross-branch PHI miscompile where
+// vX.qf32 = vX.sf is spuriously inserted on the n_tiles64 > 0 merge edge.
+static __attribute__((noinline, flatten)) int verify_iq2_g16_32x1_inlined_null_sz(void) {
+    static const uint32_t edge_ks[]  = { 0u, 64u, 128u, 192u, 256u };
+    static const uint32_t edge_vrs[] = { 1u, 7u, 19u, 31u, 32u };
+    static const uint32_t CANARY_U32 = 0xCAFEBABEu;
+    float canary_f;
+    memcpy(&canary_f, &CANARY_U32, sizeof(canary_f));
+
+    int fails = 0;
+    double max_rel = 0.0;
+    for (size_t ki = 0; ki < sizeof(edge_ks) / sizeof(edge_ks[0]); ++ki) {
+        const uint32_t K = edge_ks[ki];
+        double ref_base[32];
+        if (K == 0u) {
+            for (int i = 0; i < 32; ++i) ref_base[i] = 0.0;
+        } else {
+            ref_dot_fp64(ref_base, 2, g_act_cmp[0], K);
+        }
+        for (size_t vi = 0; vi < sizeof(edge_vrs) / sizeof(edge_vrs[0]); ++vi) {
+            const uint32_t vr = edge_vrs[vi];
+            float out_buf[40] __attribute__((aligned(128)));
+            for (int i = 0; i < 40; ++i) out_buf[i] = canary_f;
+            volatile uint32_t k_arg = K;
+            tiled_vec_dot_iq2_nl_g16_32x1(k_arg, out_buf, g_w_iq2g16, g_act_cmp[0], vr, NULL);
+            for (uint32_t i = 0; i < vr; ++i) {
+                if (!isfinite(out_buf[i])) { fails++; continue; }
+                const double ref = ref_base[i];
+                const double rel = fabs((double) out_buf[i] - ref) / (fabs(ref) + 1.0);
+                if (rel > max_rel) max_rel = rel;
+                if (rel > 2e-4) fails++;
+            }
+            for (uint32_t i = vr; i < 40u; ++i) {
+                uint32_t u;
+                memcpy(&u, &out_buf[i], sizeof(u));
+                if (u != CANARY_U32) fails++;
+            }
+        }
+    }
+    printf("[VERIFY 32x1 INLINED] IQ2_NL_G16 edges (K=0/64/128/192/256, vr=1..32, sz=NULL, canary): max_rel=%.3e fails=%d %s\n",
+           max_rel, fails, fails == 0 ? "OK" : "FAIL");
+    return fails;
+}
+
 static int verify_iq2_g16_32x1_edges(void) {
     static const uint32_t edge_ks[] = { 0u, 64u, 128u, 192u, 256u };
     static const uint32_t edge_vrs[] = { 1u, 7u, 19u, 31u, 32u };
@@ -719,6 +765,7 @@ static int verify_iq2_g16_32x1_edges(void) {
     }
     printf("[VERIFY 32x1] IQ2_NL_G16 edges (K=0/64/128/192/256, vr=1..32, sz/canary): max_rel=%.3e fails=%d %s\n",
            max_rel, fails, fails == 0 ? "OK" : "FAIL");
+    fails += verify_iq2_g16_32x1_inlined_null_sz();
     return fails;
 }
 

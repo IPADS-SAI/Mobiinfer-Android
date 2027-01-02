@@ -83,5 +83,10 @@ for ARCH in $ARCHS; do
         esac
     done
 
-    "$HBIN/hexagon-sim" -m"$ARCH" --timing "$ELF"
+    SIM_LOG="$TMP/sim-$ARCH.log"
+    "$HBIN/hexagon-sim" -m"$ARCH" --timing "$ELF" | tee "$SIM_LOG"
+    if ! grep -q "^PASS:" "$SIM_LOG" || grep -q "^FAIL:" "$SIM_LOG"; then
+        echo "ERROR: hexagon-sim verification failed on $ARCH (missing ^PASS: or found ^FAIL:)" >&2
+        exit 1
+    fi
 done
