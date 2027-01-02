@@ -3146,6 +3146,51 @@ static int test_tts_condition_graph_o55_dims() {
     }
     CHECK(max_abs_diff < 1e-4);
 
+    // Multi-slot streaming cache check: variable n_tokens (3 -> 7 -> 5 -> 3 -> 7)
+    // should retain separate graph/buffer slots and reproduce exact outputs on hit.
+    const ggml_cgraph *         graph_3 = ctx.tts_condition_graph.cache.graph;
+    const ggml_backend_buffer_t buf_3   = ctx.tts_condition_graph.cache.hidden->buffer;
+    const std::vector<float>    merged_3_first = merged;
+
+    auto make_inputs = [&](int count, std::vector<llama_token> & ids, std::vector<float> & hidden) {
+        ids.resize((size_t) count);
+        hidden.resize((size_t) count * in_dim);
+        for (int t = 0; t < count; ++t) {
+            ids[t] = (llama_token) ((t * 17 + count * 3) % vocab);
+            for (int i = 0; i < in_dim; ++i) {
+                hidden[(size_t) t * in_dim + i] = std::cos((float) (t * 83 + count * 19 + i) * 0.011f) * 0.25f;
+            }
+        }
+    };
+
+    std::vector<llama_token> ids_7, ids_5;
+    std::vector<float>       hid_7, hid_5, merged_7_first, merged_5, merged_3_hit, merged_7_hit;
+    make_inputs(7, ids_7, hid_7);
+    make_inputs(5, ids_5, hid_5);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_7.data(), hid_7.data(), 7, in_dim, merged_7_first, tts_n_embd));
+    CHECK(tts_n_embd == out_dim);
+    CHECK((int) merged_7_first.size() == 7 * out_dim);
+    const ggml_cgraph *         graph_7 = ctx.tts_condition_graph.cache.graph;
+    const ggml_backend_buffer_t buf_7   = ctx.tts_condition_graph.cache.hidden->buffer;
+    CHECK(graph_7 != nullptr && graph_7 != graph_3);
+    CHECK(buf_7 != nullptr && buf_7 != buf_3);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_5.data(), hid_5.data(), 5, in_dim, merged_5, tts_n_embd));
+    CHECK((int) merged_5.size() == 5 * out_dim);
+    CHECK(ctx.tts_condition_graph.cache.graph != graph_3 && ctx.tts_condition_graph.cache.graph != graph_7);
+
+    // Re-running n_tokens = 3 and 7 must hit parked slots with identical pointers and values.
+    CHECK(tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, in_dim, merged_3_hit, tts_n_embd));
+    CHECK(ctx.tts_condition_graph.cache.graph == graph_3);
+    CHECK(ctx.tts_condition_graph.cache.hidden->buffer == buf_3);
+    CHECK(merged_3_hit == merged_3_first);
+
+    CHECK(tts_condition_graph_forward(&ctx, ids_7.data(), hid_7.data(), 7, in_dim, merged_7_hit, tts_n_embd));
+    CHECK(ctx.tts_condition_graph.cache.graph == graph_7);
+    CHECK(ctx.tts_condition_graph.cache.hidden->buffer == buf_7);
+    CHECK(merged_7_hit == merged_7_first);
+
     // Reject mismatched llm_n_embd (legacy 4096 vs o5.5 2048) and out-of-vocab token
     CHECK(!tts_condition_graph_forward(&ctx, token_ids, llm_hidden.data(), n_tokens, 4096, merged, tts_n_embd));
     const llama_token bad_tokens[1] = {vocab};
