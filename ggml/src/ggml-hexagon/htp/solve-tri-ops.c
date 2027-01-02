@@ -42,40 +42,29 @@ static inline void solve_tri_row_scalar(const float * A_row,
     }
 }
 
-static inline HVX_Vector hvx_load_partial_f32(const float * src, uint32_t n) {
-    HVX_Vector v = *((const HVX_UVector *) src);
-    HVX_VectorPred mask = Q6_Q_vsetq2_R(n * sizeof(float));
-    return Q6_V_vmux_QVV(mask, v, Q6_V_vzero());
-}
-
-static inline void solve_tri_row_hvx(const float * A_row,
-                                     const float * B_row,
-                                     float *       X,
-                                     uint32_t      row,
-                                     uint32_t      k,
-                                     uint32_t      col0,
-                                     uint32_t      coln,
-                                     float         inv_diag) {
-    const bool full = (coln == VLEN_FP32);
-
-    HVX_Vector sum_v = Q6_V_vzero();
+// Direct-DDR HVX kernel for full 32-float (128B) blocks only; partial tails (< 32)
+// stay on solve_tri_row_scalar so we never issue an out-of-bounds 128B DDR load.
+static inline void solve_tri_row_hvx_full(const float * A_row,
+                                          const float * B_row,
+                                          float *       X,
+                                          uint32_t      row,
+                                          uint32_t      k,
+                                          uint32_t      col0,
+                                          float         inv_diag) {
+    HVX_Vector sum_qf = Q6_V_vzero();
     for (uint32_t t = 0; t < row; ++t) {
-        const float   a         = A_row[t];
-        const float * x_row_col = X + t * k + col0;
-
-        HVX_Vector x_v = full ? *((const HVX_UVector *) x_row_col) : hvx_load_partial_f32(x_row_col, coln);
-        HVX_Vector a_v = hvx_vec_splat_f32(a);
-        sum_v          = hvx_vec_add_f32_f32(sum_v, hvx_vec_mul_f32_f32(x_v, a_v));
+        const HVX_Vector x_v  = *((const HVX_UVector *) (X + t * k + col0));
+        const HVX_Vector a_v  = hvx_vec_splat_f32(A_row[t]);
+        const HVX_Vector p_qf = Q6_Vqf32_vmpy_VsfVsf(x_v, a_v);
+        sum_qf                = Q6_Vqf32_vadd_Vqf32Vqf32(sum_qf, p_qf);
     }
 
-    const float * b_row_col = B_row + col0;
-    float *       x_out_col = X + row * k + col0;
+    const HVX_Vector sum_v      = Q6_Vsf_equals_Vqf32(sum_qf);
+    const HVX_Vector b_v        = *((const HVX_UVector *) (B_row + col0));
+    const HVX_Vector inv_diag_v = hvx_vec_splat_f32(inv_diag);
 
-    HVX_Vector b_v        = full ? *((const HVX_UVector *) b_row_col) : hvx_load_partial_f32(b_row_col, coln);
-    HVX_Vector inv_diag_v = hvx_vec_splat_f32(inv_diag);
-
-    HVX_Vector out_v = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(b_v, sum_v), inv_diag_v);
-    hvx_vec_store_u((void *) x_out_col, coln * sizeof(float), out_v);
+    const HVX_Vector out_v = hvx_vec_mul_f32_f32(hvx_vec_sub_f32_f32(b_v, sum_v), inv_diag_v);
+    hvx_vec_store_u((void *) (X + row * k + col0), VLEN, out_v);
 }
 
 // Batch-level thread: each job is one full batch.
@@ -120,16 +109,11 @@ static void solve_tri_batch_thread_f32(const htp_thread_t * th, unsigned int nth
 
             uint32_t col0 = 0;
             for (; col0 < k_full; col0 += col_block) {
-                solve_tri_row_hvx(A_row, B_row, X_batch, row, k, col0, col_block, inv_diag);
+                solve_tri_row_hvx_full(A_row, B_row, X_batch, row, k, col0, inv_diag);
             }
 
             if (col0 < k) {
-                const uint32_t coln = k - col0;
-                if (coln >= 8) {
-                    solve_tri_row_hvx(A_row, B_row, X_batch, row, k, col0, coln, inv_diag);
-                } else {
-                    solve_tri_row_scalar(A_row, B_row, X_batch, row, k, col0, coln, inv_diag);
-                }
+                solve_tri_row_scalar(A_row, B_row, X_batch, row, k, col0, k - col0, inv_diag);
             }
         }
     }
@@ -184,8 +168,8 @@ static void solve_tri_chunk_thread_f32(const htp_thread_t * th, unsigned int nth
             const float * A_row = A_batch + row * n;
             const float * B_row = B_batch + row * k;
 
-            if (coln >= 8) {
-                solve_tri_row_hvx(A_row, B_row, X_batch, row, k, col0, coln, inv_diag);
+            if (coln == VLEN_FP32) {
+                solve_tri_row_hvx_full(A_row, B_row, X_batch, row, k, col0, inv_diag);
             } else {
                 solve_tri_row_scalar(A_row, B_row, X_batch, row, k, col0, coln, inv_diag);
             }
@@ -213,6 +197,10 @@ int op_solve_tri(struct htp_ops_context * octx) {
     const uint32_t k_chunks      = kparams->k_chunks;
     const uint32_t total_batches = kparams->total_batches;
     const bool     batched       = (kparams->batched != 0);
+
+    if (src0->ne[0] == 0 || src1->ne[0] == 0 || total_batches == 0 || col_block == 0) {
+        return HTP_STATUS_INVAL_PARAMS;
+    }
 
     FARF(HIGH, "solve-tri: (%ux%ux%ux%u) x (%ux%ux%ux%u) -> (%ux%ux%ux%u) : batched %d\n",
          src0->ne[0], src0->ne[1], src0->ne[2], src0->ne[3],
