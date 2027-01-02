@@ -49,6 +49,12 @@ internal class HtpLifecycleDefenseController(
     private val thermalUnloadEnabled: Boolean = DEFAULT_THERMAL_UNLOAD_ENABLED,
     private val warnThermal: (String) -> Unit,
     private val log: (String) -> Unit = {},
+    /**
+     * Optional monotonic-ms run-affinity keep-warm deadline for background-idle
+     * unload only. Default MIN_VALUE = old behavior. This never blocks
+     * pressure/thermal/task-removed unloads, which do not consult this lease.
+     */
+    private val keepWarmUntilMs: () -> Long = { Long.MIN_VALUE },
 ) {
 
     enum class UnloadReason(val wireName: String) {
@@ -739,6 +745,8 @@ internal class HtpLifecycleDefenseController(
         var unloadToken = 0L
         var shouldStopGuard = false
         var elapsedMs = 0L
+        var leaseReArmGeneration = 0L
+        var leaseReArmDelayMs = 0L
         val protectedWork = isProtectedFromBackgroundUnload()
         val engineLoadedNow = isAnyHtpEngineResident()
         synchronized(lock) {
@@ -748,21 +756,38 @@ internal class HtpLifecycleDefenseController(
             if (!inBackground || protectedWork || isGenerationActive() || !engineLoadedNow || unloadDispatchedForResidency) {
                 return
             }
-            unloadDispatchedForResidency = true
-            unloadToken = nextUnloadToken++
-            unloadInFlightToken = unloadToken
-            unloadInFlightReason = UnloadReason.BACKGROUND_IDLE
-            elapsedMs = (clockMs() - backgroundEnteredAtMs).coerceAtLeast(0L)
-            pendingReturnState = ReturnFromUnloadState(
-                reason = UnloadReason.BACKGROUND_IDLE,
-                showThermalNotice = false,
-            )
-            guardStartGeneration++
-            if (guardServiceActive) {
-                guardServiceActive = false
-                shouldStopGuard = true
+            // Guard the subtraction: Long.MIN_VALUE - now would wrap positive.
+            val nowMs = clockMs()
+            val leaseUntilMs = keepWarmUntilMs()
+            val leaseRemainingMs = if (leaseUntilMs > nowMs) leaseUntilMs - nowMs else 0L
+            if (leaseRemainingMs > 0L) {
+                // Time-based background idle only: a run-affinity keep-warm lease
+                // defers the unload to its deadline, then the normal unload fires.
+                // Pressure/thermal/task-removed paths never consult this lease.
+                leaseReArmGeneration = idleTimerGeneration
+                leaseReArmDelayMs = leaseRemainingMs
+            } else {
+                unloadDispatchedForResidency = true
+                unloadToken = nextUnloadToken++
+                unloadInFlightToken = unloadToken
+                unloadInFlightReason = UnloadReason.BACKGROUND_IDLE
+                elapsedMs = (nowMs - backgroundEnteredAtMs).coerceAtLeast(0L)
+                pendingReturnState = ReturnFromUnloadState(
+                    reason = UnloadReason.BACKGROUND_IDLE,
+                    showThermalNotice = false,
+                )
+                guardStartGeneration++
+                if (guardServiceActive) {
+                    guardServiceActive = false
+                    shouldStopGuard = true
+                }
+                shouldUnload = true
             }
-            shouldUnload = true
+        }
+        if (leaseReArmDelayMs > 0L) {
+            log("background idle unload deferred: run-affinity keep-warm lease active for ${leaseReArmDelayMs}ms")
+            armIdleTimer(leaseReArmGeneration, leaseReArmDelayMs)
+            return
         }
         if (shouldUnload) {
             log("background idle timer expired after ${elapsedMs}ms: unloading HTP cleanly")
