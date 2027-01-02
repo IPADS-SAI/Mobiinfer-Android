@@ -3,11 +3,10 @@ package com.mobiinfer.demo
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.os.Bundle
 import android.os.SystemClock
 import android.view.View
-import android.widget.CompoundButton
-import android.widget.EditText
-import android.widget.TextView
+import android.view.accessibility.AccessibilityNodeInfo
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.test.core.app.ActivityScenario
@@ -53,6 +52,7 @@ import java.util.UUID
 @SdkSuppress(minSdkVersion = 26)
 class LinuxShellActivityTest {
     private val context get() = ApplicationProvider.getApplicationContext<Context>()
+    private val ui = HomeAccessibility()
 
     private var wasEnabled = false
     private var agentWasEnabled = false
@@ -138,16 +138,16 @@ class LinuxShellActivityTest {
         LinuxShellRuntime.setEnabled(context, false)
         withShellScreen { scenario ->
             scenario.awaitStatus(R.string.linux_shell_disabled)
-            scenario.onActivity {
-                assertFalse(it.findViewById<View>(R.id.shell_action).isEnabled)
-                assertFalse(it.findViewById<EditText>(R.id.shell_input).isEnabled)
-                it.findViewById<View>(R.id.shell_enable).performClick()
-            }
+            assertFalse(ui.node("shell_action") { !it.isEnabled }.isEnabled)
+            assertFalse(ui.node("shell_input") { !it.isEnabled }.isEnabled)
+            ui.click("shell_enable")
+            awaitNodeChecked("shell_enable", checked = true)
             scenario.awaitStatus(R.string.linux_shell_ready)
-            assertTrue(LinuxShellRuntime.enabled(context))
-            scenario.onActivity { it.findViewById<View>(R.id.shell_enable).performClick() }
+            awaitCondition("terminal enabled") { LinuxShellRuntime.enabled(context) }
+            ui.click("shell_enable")
+            awaitNodeChecked("shell_enable", checked = false)
             scenario.awaitStatus(R.string.linux_shell_disabled)
-            assertFalse(LinuxShellRuntime.enabled(context))
+            awaitCondition("terminal disabled") { !LinuxShellRuntime.enabled(context) }
             assertTrue(LinuxShellRuntime.installed(context))
         }
     }
@@ -158,28 +158,16 @@ class LinuxShellActivityTest {
         try {
             withShellScreen { scenario ->
                 scenario.awaitStatus(R.string.linux_shell_ready)
-                scenario.onActivity {
-                    it.findViewById<EditText>(R.id.shell_input).setText("sleep 20")
-                    it.findViewById<View>(R.id.shell_action).performClick()
-                }
+                setInput("sleep 20")
+                ui.click("shell_action")
                 pressDialogButton(android.R.id.button1)
                 scenario.awaitStatus(R.string.linux_shell_running)
-                scenario.onActivity { it.findViewById<View>(R.id.shell_action).performClick() }
+                ui.click("shell_action")
                 scenario.awaitStatus(R.string.linux_shell_stopped)
-                scenario.onActivity {
-                    it.findViewById<EditText>(R.id.shell_input).setText(writer(marker))
-                    it.findViewById<View>(R.id.shell_action).performClick()
-                }
+                setInput(writer(marker))
+                ui.click("shell_action")
                 // Finish the actual terminal while its child is running.
-                val deadline = SystemClock.elapsedRealtime() + 5_000
-                var started = false
-                do {
-                    scenario.onActivity {
-                        started = "started" in it.findViewById<TextView>(R.id.shell_output).text
-                    }
-                    if (!started) SystemClock.sleep(40)
-                } while (!started && SystemClock.elapsedRealtime() < deadline)
-                assertTrue(started)
+                awaitOutput { "started" in it }
             }
             delay(4_200)
             val verify = runCommand("cat $marker")
@@ -200,32 +188,23 @@ class LinuxShellActivityTest {
         withShellScreen(intent) { scenario ->
             scenario.awaitStatus(R.string.linux_shell_ready)
             val command = "printf manual"
-            scenario.onActivity {
-                assertEquals("", it.findViewById<EditText>(R.id.shell_input).text.toString())
-                assertEquals("", it.findViewById<TextView>(R.id.shell_output).text.toString())
-                val action = it.findViewById<View>(R.id.shell_action)
-                assertFalse(action.isEnabled)
-                it.findViewById<EditText>(R.id.shell_input).setText(command)
-                action.performClick()
-            }
+            assertEquals("", nodeText("shell_input"))
+            assertEquals("", nodeText("shell_output"))
+            awaitNodeEnabled("shell_action", enabled = false)
+            setInput(command)
+            ui.click("shell_action")
             pressDialogButton(android.R.id.button2)
-            scenario.onActivity {
-                assertEquals("", it.findViewById<TextView>(R.id.shell_output).text.toString())
-                it.findViewById<View>(R.id.shell_action).performClick()
-            }
+            assertEquals("", nodeText("shell_output"))
+            ui.click("shell_action")
             pressDialogButton(android.R.id.button1)
             scenario.awaitStatus(R.string.linux_shell_exit, 0)
             scenario.recreate()
             scenario.awaitStatus(R.string.linux_shell_exit, 0)
-            scenario.onActivity {
-                assertEquals(command, it.findViewById<EditText>(R.id.shell_input).text.toString())
-                assertTrue(it.findViewById<TextView>(R.id.shell_output).text.contains("manual"))
-                it.findViewById<View>(R.id.shell_clear).performClick()
-            }
+            awaitNodeText("shell_input", command)
+            awaitOutput { it.contains("manual") }
+            ui.click("shell_clear")
             scenario.awaitStatus(R.string.linux_shell_ready)
-            scenario.onActivity {
-                assertEquals("", it.findViewById<TextView>(R.id.shell_output).text.toString())
-            }
+            awaitNodeText("shell_output", "")
         }
     }
 
@@ -233,36 +212,47 @@ class LinuxShellActivityTest {
     fun agentSwitchesRequireExplicitApprovalAndRevokeTogether() {
         withShellScreen { scenario ->
             scenario.awaitStatus(R.string.linux_shell_ready)
-            fun click(id: Int) = scenario.onActivity {
-                val switch = it.findViewById<CompoundButton>(id)
-                assertTrue(switch.isEnabled)
-                switch.performClick()
-            }
-            scenario.onActivity {
-                assertFalse(it.findViewById<CompoundButton>(R.id.shell_agent).isChecked)
-                assertFalse(it.findViewById<View>(R.id.shell_automatic).isEnabled)
-            }
-            click(R.id.shell_agent)
-            assertEquals(false, LinuxShellTool.active(context)?.automatic)
-            click(R.id.shell_automatic)
+            fun click(id: String) = ui.click(id)
+            awaitNodeChecked("shell_agent", checked = false)
+            awaitNodeEnabled("shell_automatic", enabled = false)
+            click("shell_agent")
+            awaitNodeChecked("shell_agent", checked = true)
+            awaitCondition("agent access granted") { LinuxShellTool.active(context)?.automatic == false }
+            click("shell_automatic")
             pressDialogButton(android.R.id.button2)
+            awaitNodeChecked("shell_automatic", checked = false)
             assertEquals(false, LinuxShellTool.active(context)?.automatic)
-            click(R.id.shell_automatic)
+            click("shell_automatic")
             pressDialogButton(android.R.id.button1)
-            assertEquals(true, LinuxShellTool.active(context)?.automatic)
-            // Thumb drags update the checked state without calling performClick().
-            scenario.onActivity { it.findViewById<CompoundButton>(R.id.shell_automatic).isChecked = false }
-            assertEquals(false, LinuxShellTool.active(context)?.automatic)
-            scenario.onActivity { it.findViewById<CompoundButton>(R.id.shell_agent).isChecked = false }
-            assertNull(LinuxShellTool.active(context))
-            click(R.id.shell_agent)
-            click(R.id.shell_automatic)
+            awaitNodeChecked("shell_automatic", checked = true)
+            awaitCondition("automatic access granted") {
+                LinuxShellTool.active(context)?.automatic == true
+            }
+            // Toggling the switch revokes automatic approval just like a thumb drag.
+            click("shell_automatic")
+            awaitNodeChecked("shell_automatic", checked = false)
+            awaitCondition("automatic access revoked") {
+                LinuxShellTool.active(context)?.automatic == false
+            }
+            click("shell_agent")
+            awaitNodeChecked("shell_agent", checked = false)
+            awaitCondition("agent access revoked") { LinuxShellTool.active(context) == null }
+            click("shell_agent")
+            awaitNodeChecked("shell_agent", checked = true)
+            awaitNodeEnabled("shell_automatic", enabled = true)
+            click("shell_automatic")
             pressDialogButton(android.R.id.button1)
-            click(R.id.shell_enable)
+            awaitNodeChecked("shell_automatic", checked = true)
+            awaitCondition("automatic access granted again") {
+                LinuxShellTool.active(context)?.automatic == true
+            }
+            click("shell_enable")
+            awaitNodeChecked("shell_enable", checked = false)
             scenario.awaitStatus(R.string.linux_shell_disabled)
             assertNull(LinuxShellTool.active(context))
-            scenario.onActivity { assertFalse(it.findViewById<View>(R.id.shell_agent).isEnabled) }
-            click(R.id.shell_enable)
+            awaitNodeEnabled("shell_agent", enabled = false)
+            click("shell_enable")
+            awaitNodeChecked("shell_enable", checked = true)
             scenario.awaitStatus(R.string.linux_shell_ready)
             assertNull(LinuxShellTool.active(context))
         }
@@ -348,6 +338,76 @@ class LinuxShellActivityTest {
         }
     }
 
+    private fun nodeText(id: String): String = ui.find(id)?.text?.toString().orEmpty()
+
+    private fun awaitNodeText(id: String, expected: String, timeoutMs: Long = 5_000) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var actual = ""
+        do {
+            actual = nodeText(id)
+            if (actual == expected) return
+            SystemClock.sleep(50)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        assertEquals(expected, actual)
+    }
+
+    private fun awaitNodeEnabled(id: String, enabled: Boolean, timeoutMs: Long = 5_000) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var actual = !enabled
+        do {
+            ui.find(id)?.let { actual = it.isEnabled }
+            if (actual == enabled) return
+            SystemClock.sleep(50)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        assertEquals(enabled, actual)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun awaitNodeChecked(id: String, checked: Boolean, timeoutMs: Long = 5_000) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var actual = !checked
+        do {
+            ui.find(id)?.let { actual = it.isChecked }
+            if (actual == checked) return
+            SystemClock.sleep(50)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        assertEquals(checked, actual)
+    }
+
+    private fun awaitOutput(timeoutMs: Long = 5_000, predicate: (String) -> Boolean) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        var text = ""
+        do {
+            text = nodeText("shell_output")
+            if (predicate(text)) return
+            SystemClock.sleep(40)
+        } while (SystemClock.elapsedRealtime() < deadline)
+        assertTrue("Unexpected shell output: $text", predicate(text))
+    }
+
+    private fun awaitCondition(
+        description: String,
+        timeoutMs: Long = 5_000,
+        condition: () -> Boolean,
+    ) {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        while (!condition()) {
+            if (SystemClock.elapsedRealtime() >= deadline) {
+                throw AssertionError("Timed out waiting for $description")
+            }
+            SystemClock.sleep(40)
+        }
+    }
+
+    private fun setInput(text: String) {
+        val input = ui.node("shell_input") { it.isEnabled && it.isEditable }
+        val arguments = Bundle().apply {
+            putString(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
+        }
+        assertTrue("Shell input did not accept text", input.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, arguments))
+        awaitNodeText("shell_input", text)
+    }
+
     private fun pressDialogButton(id: Int) {
         onView(withId(id)).inRoot(isDialog()).perform(object : ViewAction {
             override fun getConstraints() = isDisplayed()
@@ -380,14 +440,11 @@ class LinuxShellActivityTest {
     }
 
     private fun ActivityScenario<LinuxShellActivity>.awaitStatus(id: Int, vararg args: Any) {
+        val expected = context.getString(id, *args)
         val deadline = SystemClock.elapsedRealtime() + 15_000
         var actual = ""
-        var expected = ""
         do {
-            onActivity {
-                actual = it.findViewById<TextView>(R.id.shell_status).text.toString()
-                expected = it.getString(id, *args)
-            }
+            actual = nodeText("shell_status")
             if (actual == expected) return
             SystemClock.sleep(50)
         } while (SystemClock.elapsedRealtime() < deadline)

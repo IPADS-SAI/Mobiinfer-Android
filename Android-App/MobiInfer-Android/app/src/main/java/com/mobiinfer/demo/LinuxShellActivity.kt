@@ -1,24 +1,32 @@
 package com.mobiinfer.demo
 
 import android.app.Application
+import android.content.res.Configuration
+import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.os.Build
 import android.os.Bundle
+import android.view.View
 import androidx.activity.viewModels
 import androidx.annotation.RequiresApi
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.view.ViewCompat
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.ComposeView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.isVisible
-import androidx.core.view.updatePadding
-import androidx.core.widget.doAfterTextChanged
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.lifecycle.viewModelScope
-import com.google.android.material.color.MaterialColors
-import com.mobiinfer.demo.databinding.ActivityLinuxShellBinding
+import com.mobiinfer.demo.ui.linuxshell.LinuxShellScreen
+import com.mobiinfer.demo.ui.linuxshell.LinuxShellSwitches
+import com.mobiinfer.demo.ui.theme.MobiColors
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -31,74 +39,49 @@ import kotlinx.coroutines.withContext
 @RequiresApi(26)
 class LinuxShellActivity : AppCompatActivity() {
     private val shell: LinuxShellViewModel by viewModels()
-    private lateinit var binding: ActivityLinuxShellBinding
     private var warning: AlertDialog? = null
-    private var syncingSwitches = false
+    private var shellState by mutableStateOf(ShellState(ShellPhase.CHECKING))
+    private var switches by mutableStateOf(
+        LinuxShellSwitches(
+            enableEnabled = false,
+            enableChecked = false,
+            agentEnabled = false,
+            agentChecked = false,
+            automaticEnabled = false,
+            automaticChecked = false,
+            hintRes = R.string.linux_shell_agent_off,
+            automatic = false,
+        ),
+    )
+    private var draft by mutableStateOf("")
+    private var inputError by mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        window.setBackgroundDrawableResource(R.color.settings_canvas)
         WindowCompat.setDecorFitsSystemWindows(window, false)
-        binding = ActivityLinuxShellBinding.inflate(layoutInflater)
-        binding.root.maxWidthDp = 800
-        setContentView(binding.root)
-        ViewCompat.setOnApplyWindowInsetsListener(findViewById(android.R.id.content)) { view, insets ->
-            val safe = insets.getInsets(
-                WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or
-                    WindowInsetsCompat.Type.ime(),
-            )
-            view.updatePadding(left = safe.left, top = safe.top, right = safe.right, bottom = safe.bottom)
-            insets
-        }
-        // A landscape IME or a short split window can leave less than 250 dp of usable height.
-        binding.root.addOnLayoutChangeListener { _, _, top, _, bottom, _, _, _, _ ->
-            val heightDp = (bottom - top) / resources.displayMetrics.density
-            binding.toolbar.isVisible = heightDp >= 260
-            val ime = ViewCompat.getRootWindowInsets(binding.root)?.isVisible(WindowInsetsCompat.Type.ime()) == true
-            binding.shellAgentControls.isVisible = !ime || heightDp >= 480
-            val lines = when {
-                heightDp < 260 -> 1
-                heightDp < 360 -> 2
-                else -> 4
+        configureSystemBars()
+        draft = shell.draft
+        inputError = null
+        switches = readSwitches(shell.state.value)
+        setContentView(ComposeView(this).apply {
+            filterTouchesWhenObscured = true
+            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            setContent {
+                LinuxShellScreen(
+                    state = shellState,
+                    switches = switches,
+                    draft = draft,
+                    inputError = inputError,
+                    onDraftChange = ::onDraftChanged,
+                    onBack = ::finish,
+                    onClear = { shell.clear() },
+                    onEnableChange = ::onEnableChanged,
+                    onAgentChange = ::onAgentChanged,
+                    onAutomaticChange = ::onAutomaticChanged,
+                    onAction = ::onAction,
+                )
             }
-            // TextView requests another layout even when the line count does not change.
-            if (binding.shellInput.maxLines != lines) binding.shellInput.maxLines = lines
-        }
-
-        binding.toolbar.setNavigationOnClickListener { finish() }
-        binding.shellClear.setOnClickListener { shell.clear() }
-        binding.shellInput.setText(shell.draft)
-        binding.shellInput.setSelection(shell.draft.length)
-        binding.shellInput.doAfterTextChanged {
-            shell.draft = it?.toString().orEmpty()
-            binding.shellInputLayout.error = null
-            updateAction(shell.state.value.phase)
-        }
-        // A thumb drag can toggle a MaterialSwitch without dispatching a click.
-        binding.shellEnable.setOnCheckedChangeListener { _, enabled ->
-            if (syncingSwitches) return@setOnCheckedChangeListener
-            if (enabled) shell.enable() else shell.disable()
-        }
-        binding.shellAgent.setOnCheckedChangeListener { _, enabled ->
-            if (syncingSwitches) return@setOnCheckedChangeListener
-            LinuxShellRuntime.setAgentEnabled(this, enabled)
-            renderSwitches()
-        }
-        binding.shellAutomatic.setOnCheckedChangeListener { _, enabled ->
-            if (syncingSwitches) return@setOnCheckedChangeListener
-            if (!enabled) LinuxShellRuntime.setAutomatic(this, false)
-            renderSwitches()
-            if (enabled) requestAutomatic()
-        }
-        binding.shellAction.setOnClickListener {
-            when (shell.state.value.phase) {
-                ShellPhase.RUNNING -> shell.stop()
-                ShellPhase.UNAVAILABLE -> shell.enable()
-                ShellPhase.READY, ShellPhase.FINISHED, ShellPhase.FAILED,
-                ShellPhase.STOPPED, ShellPhase.TIMED_OUT -> requestRun()
-                else -> Unit
-            }
-        }
+        })
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
                 shell.state.collect(::render)
@@ -106,29 +89,75 @@ class LinuxShellActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderSwitches(state: ShellState = shell.state.value) = with(binding) {
-        val ready = state.enabled && state.phase != ShellPhase.PREPARING
-        val tool = if (ready) LinuxShellRuntime.agentTool(this@LinuxShellActivity) else null
-        shellEnable.isEnabled = state.phase != ShellPhase.CHECKING && state.phase != ShellPhase.DISABLING
-        shellAgent.isEnabled = ready
-        shellAutomatic.isEnabled = tool != null
-        syncingSwitches = true
-        try {
-            shellEnable.isChecked = state.enabled
-            shellAgent.isChecked = tool != null
-            shellAutomatic.isChecked = tool?.automatic == true
-        } finally {
-            syncingSwitches = false
+    @Suppress("DEPRECATION")
+    private fun configureSystemBars() {
+        val dark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+            Configuration.UI_MODE_NIGHT_YES
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
         }
-        shellAgentHint.setText(when {
-            tool == null -> R.string.linux_shell_agent_off
-            tool.automatic -> R.string.linux_shell_automatic_on
-            else -> R.string.linux_shell_agent_on
-        })
-        shellAgentHint.setTextColor(
-            if (tool?.automatic == true) MaterialColors.getColor(shellAgentHint, com.google.android.material.R.attr.colorError)
-            else getColor(R.color.settings_text_secondary),
+        val background = if (dark) MobiColors.Dark.background else MobiColors.Light.background
+        window.setBackgroundDrawable(ColorDrawable(background.toArgb()))
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+
+    private fun onDraftChanged(value: String) {
+        draft = value
+        shell.draft = value
+        inputError = null
+    }
+
+    private fun onEnableChanged(enabled: Boolean) {
+        if (enabled) shell.enable() else shell.disable()
+    }
+
+    private fun onAgentChanged(enabled: Boolean) {
+        LinuxShellRuntime.setAgentEnabled(this, enabled)
+        refreshSwitches()
+    }
+
+    private fun onAutomaticChanged(enabled: Boolean) {
+        if (!enabled) LinuxShellRuntime.setAutomatic(this, false)
+        refreshSwitches()
+        if (enabled) requestAutomatic()
+    }
+
+    private fun onAction() {
+        when (shell.state.value.phase) {
+            ShellPhase.RUNNING -> shell.stop()
+            ShellPhase.UNAVAILABLE -> shell.enable()
+            ShellPhase.READY, ShellPhase.FINISHED, ShellPhase.FAILED,
+            ShellPhase.STOPPED, ShellPhase.TIMED_OUT -> requestRun()
+            else -> Unit
+        }
+    }
+
+    private fun readSwitches(state: ShellState): LinuxShellSwitches {
+        val ready = state.enabled && state.phase != ShellPhase.PREPARING
+        val tool = if (ready) LinuxShellRuntime.agentTool(this) else null
+        return LinuxShellSwitches(
+            enableEnabled = state.phase != ShellPhase.CHECKING && state.phase != ShellPhase.DISABLING,
+            enableChecked = state.enabled,
+            agentEnabled = ready,
+            agentChecked = tool != null,
+            automaticEnabled = tool != null,
+            automaticChecked = tool?.automatic == true,
+            hintRes = when {
+                tool == null -> R.string.linux_shell_agent_off
+                tool.automatic -> R.string.linux_shell_automatic_on
+                else -> R.string.linux_shell_agent_on
+            },
+            automatic = tool?.automatic == true,
         )
+    }
+
+    private fun refreshSwitches() {
+        switches = readSwitches(shell.state.value)
     }
 
     private fun requestAutomatic() {
@@ -143,7 +172,7 @@ class LinuxShellActivity : AppCompatActivity() {
                     LinuxShellRuntime.agentTool(this) === current
                 ) {
                     LinuxShellRuntime.setAutomatic(this, true)
-                    renderSwitches()
+                    refreshSwitches()
                 }
             }.show()
         warning?.getButton(AlertDialog.BUTTON_POSITIVE)?.filterTouchesWhenObscured = true
@@ -153,10 +182,10 @@ class LinuxShellActivity : AppCompatActivity() {
         if (warning?.isShowing == true) return
         val command = shell.draft
         if (!LinuxShellCommand.isValid(command)) {
-            binding.shellInputLayout.error = getString(R.string.linux_shell_invalid)
+            inputError = getString(R.string.linux_shell_invalid)
             return
         }
-        WindowCompat.getInsetsController(window, binding.root).hide(WindowInsetsCompat.Type.ime())
+        WindowCompat.getInsetsController(window, window.decorView).hide(WindowInsetsCompat.Type.ime())
         if (shell.acknowledged) {
             shell.run(command)
             return
@@ -174,60 +203,9 @@ class LinuxShellActivity : AppCompatActivity() {
         warning?.getButton(AlertDialog.BUTTON_POSITIVE)?.filterTouchesWhenObscured = true
     }
 
-    private fun updateAction(phase: ShellPhase) = with(binding) {
-        shellAction.setText(when (phase) {
-            ShellPhase.RUNNING, ShellPhase.STOPPING -> R.string.linux_shell_stop
-            ShellPhase.UNAVAILABLE -> R.string.linux_shell_retry
-            else -> R.string.linux_shell_run
-        })
-        shellAction.isEnabled = when (phase) {
-            ShellPhase.CHECKING, ShellPhase.DISABLED, ShellPhase.DISABLING,
-            ShellPhase.PREPARING, ShellPhase.STOPPING -> false
-            ShellPhase.RUNNING, ShellPhase.UNAVAILABLE -> true
-            else -> !shellInput.text.isNullOrBlank()
-        }
-    }
-
-    private fun render(state: ShellState) = with(binding) {
-        updateAction(state.phase)
-        renderSwitches(state)
-        shellInput.isEnabled = state.enabled && !state.busy
-        shellClear.isVisible = state.enabled && state.phase != ShellPhase.PREPARING
-        shellClear.isEnabled = !state.busy && state.phase != ShellPhase.READY
-        shellProgress.isVisible = state.busy
-        shellStatus.text = when (state.phase) {
-            ShellPhase.CHECKING -> getString(R.string.linux_shell_checking)
-            ShellPhase.DISABLED -> getString(R.string.linux_shell_disabled)
-            ShellPhase.DISABLING -> getString(R.string.linux_shell_stopping)
-            ShellPhase.PREPARING -> when (state.percent) {
-                null -> getString(R.string.linux_shell_preparing)
-                100 -> getString(R.string.linux_shell_installing)
-                else -> getString(R.string.linux_shell_downloading, state.percent)
-            }
-            ShellPhase.UNAVAILABLE -> getString(R.string.linux_shell_unavailable)
-            ShellPhase.READY -> getString(R.string.linux_shell_ready)
-            ShellPhase.RUNNING -> getString(R.string.linux_shell_running)
-            ShellPhase.STOPPING -> getString(R.string.linux_shell_stopping)
-            ShellPhase.STOPPED -> getString(R.string.linux_shell_stopped)
-            ShellPhase.TIMED_OUT -> getString(R.string.linux_shell_timed_out, LinuxShellCommand.TIMEOUT_SECONDS)
-            ShellPhase.FINISHED -> getString(R.string.linux_shell_exit, state.exitCode)
-            ShellPhase.FAILED -> getString(R.string.linux_shell_failed)
-        }
-        shellTruncated.isVisible = state.output.truncated
-        shellOutput.hint = when (state.phase) {
-            ShellPhase.READY -> getString(R.string.linux_shell_hint)
-            ShellPhase.DISABLED -> getString(
-                if (state.installed) R.string.linux_shell_cached else R.string.linux_shell_download_hint,
-            )
-            ShellPhase.PREPARING -> getString(R.string.linux_shell_cancel_hint)
-            ShellPhase.UNAVAILABLE -> getString(R.string.linux_shell_retry_hint)
-            else -> null
-        }
-        if (shellOutput.text.toString() != state.output.text) {
-            val follow = !shellScroll.canScrollVertically(1)
-            shellOutput.text = state.output.text
-            if (follow) shellScroll.post { shellScroll.scrollTo(0, shellOutput.height) }
-        }
+    private fun render(state: ShellState) {
+        shellState = state
+        switches = readSwitches(state)
     }
 
     override fun onStop() {

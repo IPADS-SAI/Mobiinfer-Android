@@ -30,11 +30,11 @@ internal class HomeAccessibility {
         // getEnabledAccessibilityServiceList(-1) is non-empty. Under UiAutomation alone,
         // Android's AccessibilityCache would otherwise serve stale Compose subtrees after
         // state changes (e.g. ACTION_SET_TEXT, download progress updates, or resizes).
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             automation.clearCache()
         }
         val active = automation.rootInActiveWindow?.also { root ->
-            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                 root.refresh()
             }
         }
@@ -50,7 +50,7 @@ internal class HomeAccessibility {
             ?.mapNotNull { it.root }
             ?.firstOrNull { it.packageName?.toString() == packageName }
             ?.also { root ->
-                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) {
+                if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                     root.refresh()
                 }
             }
@@ -76,7 +76,7 @@ internal class HomeAccessibility {
         matches: (AccessibilityNodeInfo) -> Boolean,
     ): AccessibilityNodeInfo? {
         if (root == null) return null
-        val refreshChildren = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU
+        val refreshChildren = Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE
         val queue = ArrayDeque<AccessibilityNodeInfo>()
         val visited = HashSet<AccessibilityNodeInfo>()
         queue.add(root)
