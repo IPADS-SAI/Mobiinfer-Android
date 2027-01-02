@@ -2343,6 +2343,27 @@ static void test_pair_pref_resolution_for_dense_and_omni() {
         CHECK(r_omni_no.type_k == MoeKvType::Q4_0 && r_omni_no.type_v == MoeKvType::Q8_0 &&
               r_omni_no.tq_fallback && probe_calls == 1,
               "Omni unsupported TQ3_0 V falls back to Q8_0 while preserving Q4_0 K");
+
+        CHECK(!moe_kv_requires_flash_attn(r_omni_f16.type_v),
+              "Omni F16 V does not force Flash Attention");
+        CHECK(moe_kv_requires_flash_attn(r_omni_no.type_v),
+              "Omni Q8_0 fallback V requires Flash Attention");
+        const auto r_omni_q4 = moe_resolve_kv_type_pair_pref(
+            "q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_q4.type_v),
+              "Omni Q4_0 V requires Flash Attention");
+        const auto r_omni_tq3 = moe_resolve_kv_type_pair_pref(
+            "tq4_0/tq3_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_tq3.type_v),
+              "Omni TQ3_0 V requires Flash Attention");
+        const auto r_omni_k8vf16 = moe_resolve_kv_type_pair_pref(
+            "q8_0/f16", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(!moe_kv_requires_flash_attn(r_omni_k8vf16.type_v),
+              "Omni mixed Q8_0 K / F16 V does not force Flash Attention");
+        const auto r_omni_kf16v4 = moe_resolve_kv_type_pair_pref(
+            "f16/q4_0", MoeKvType::Q8_0, 8192, false, false, false, probe_ok);
+        CHECK(moe_kv_requires_flash_attn(r_omni_kf16v4.type_v),
+              "Omni mixed F16 K / Q4_0 V requires Flash Attention");
     }
 }
 

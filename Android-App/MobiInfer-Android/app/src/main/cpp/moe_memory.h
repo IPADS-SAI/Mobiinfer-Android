@@ -74,6 +74,11 @@ inline bool moe_kv_type_is_quantized(MoeKvType type) {
            type == MoeKvType::TQ3_0;
 }
 
+/// True iff the resolved V cache format is quantized and requires Flash Attention enabled.
+inline bool moe_kv_requires_flash_attn(MoeKvType type_v) {
+    return moe_kv_type_is_quantized(type_v);
+}
+
 inline const char * moe_kv_type_canonical_name(MoeKvType type) {
     switch (type) {
         case MoeKvType::F16:     return "f16";
