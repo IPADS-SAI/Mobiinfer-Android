@@ -38,4 +38,15 @@ class MarkdownMathBarsNotTableTest {
         val md2 = "f | value\n--- | ---\nabs | $d|x|$d | ok"
         assertTrue(MarkdownMathExtractor.extract(md2).segments.single().inTable)
     }
+
+    @Test
+    fun tableRowWithoutOuterPipesWhoseOtherPipeIsInsideMathIsStillATableRow() {
+        val display = "f | value\n--- | ---\nabs | $d$d|x|$d$d"
+        val seg = MarkdownMathExtractor.extract(display).segments.single()
+        assertTrue(seg.inTable)
+        assertFalse("a table cell must not be split into its own paragraph", seg.standaloneParagraph)
+
+        val inline = "f | value\n--- | ---\nsign | x\nabs | $d|x|$d"
+        assertTrue(MarkdownMathExtractor.extract(inline).segments.single().inTable)
+    }
 }

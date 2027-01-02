@@ -349,6 +349,8 @@ internal object MarkdownMathExtractor {
         while (p < lineEnd && (s[p] == ' ' || s[p] == '\t')) p++
         if (p >= lineEnd) return false
         if (s[p] == '|') return true
+        // A GFM table (header, delimiter row, body rows) splits on every pipe, math or not.
+        if (isInGfmTableBlock(s, lineStart, lineEnd)) return true
         var pipes = 0
         for (k in p until lineEnd) {
             if (k in index until mathEnd) continue
@@ -356,6 +358,31 @@ internal object MarkdownMathExtractor {
                 pipes++
                 if (pipes >= 2) return true
             }
+        }
+        return false
+    }
+
+    private val gfmDelimiterRow = Regex("""^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)+\|?\s*$|^\s*\|\s*:?-+:?\s*\|\s*$""")
+
+    /** True when the line belongs to a run of pipe lines that contains a GFM delimiter row. */
+    private fun isInGfmTableBlock(s: String, lineStart: Int, lineEnd: Int): Boolean {
+        fun isDelimiter(a: Int, b: Int) = gfmDelimiterRow.matches(s.substring(a, b))
+        if (isDelimiter(lineStart, lineEnd)) return true
+        // Walk up through the contiguous lines that contain a pipe.
+        var end = lineStart - 1
+        while (end > 0) {
+            var start = end
+            while (start > 0 && s[start - 1] != '\n') start--
+            if (s.indexOf('|', start).let { it < 0 || it >= end }) break
+            if (isDelimiter(start, end)) return true
+            end = start - 1
+        }
+        // The header row sits directly above its delimiter row.
+        if (lineEnd < s.length) {
+            val nextStart = lineEnd + 1
+            var nextEnd = nextStart
+            while (nextEnd < s.length && s[nextEnd] != '\n') nextEnd++
+            if (isDelimiter(nextStart, nextEnd)) return true
         }
         return false
     }
