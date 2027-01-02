@@ -29,10 +29,10 @@ index be94ac0..74ca083 100644
 -        }
 +    }
 +    // Always use DMA when VTCM is available (not only for extended >4GB tensors).
-+    // The non-DMA path accesses DDR through DSP L2 cache, which is not fully
-+    // coherent with surrounding DMA-bypass ops inside an OPBATCH on 32-bit VA
-+    // (hex_l2flush steps by 128B instead of 64B and dst dirty ranges are not
-+    // flushed before execute_op), causing non-deterministic data corruption.
++    // Even with 64B dcache flush stride and pre-op dst dirty-overlap flushing
++    // active in htp-core, keeping op_repeat on the VTCM DMA path avoids DSP L2
++    // cache pollution and stays directly coherent with surrounding DMA-bypass
++    // ops inside an OPBATCH on 32-bit VA.
 +    const bool is_extended = htp_tensor_is_extended(src0) || htp_tensor_is_extended(dst);
 +    const bool use_dma     = (vtcm_per_thread >= VLEN);
 +    if (is_extended && !use_dma) {
