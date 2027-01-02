@@ -99,6 +99,10 @@ std::vector<lookahead_expert_prefetch::read_result> llama_moe_slot_runtime::impl
         return results;
     }
     auto & st = layers[(size_t) layer];
+    if (st.slab_released ||
+        layer_stage2_bypasses_lookahead(st, active_step_n_rows.load(std::memory_order_acquire))) {
+        return results;
+    }
     const bool window_mode = tasks.front().to_window;
 
     struct claim_state {

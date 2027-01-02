@@ -455,6 +455,7 @@ void llama_moe_slot_runtime::impl::invalidate_dsp_stage1_preserve_stage2_layer(
 }
 
 void llama_moe_slot_runtime::impl::invalidate_all_dsp_fastpath() {
+    stage2_prev_step_active = false;
     bool any = full_resident_identity_active.exchange(false, std::memory_order_acq_rel);
     for (auto & st : layers) {
         if (st.dsp_fastpath_ready.exchange(false, std::memory_order_acq_rel)) {
@@ -1172,6 +1173,9 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
         !pimpl->was_window.load(std::memory_order_acquire) ||
         pimpl->shared_decode_cache || pimpl->direct_buft || pimpl->matmul_split > 0 ||
         !pimpl->stage2_rows_allowed(n_rows)) {
+        if (pimpl) {
+            pimpl->stage2_prev_step_active = false;
+        }
         return false;
     }
 
@@ -1190,6 +1194,7 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
         }
     }
     if (n_active_s2 == 0) {
+        pimpl->stage2_prev_step_active = false;
         return false;
     }
 
@@ -1197,9 +1202,11 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
     pimpl->ensure_unparked();
     // Lookahead never arms/prefetches into stage2_hot layers (or any layer when
     // streak==0), and commit_stage2_transitions() drains lookahead once on any
-    // false->true graduation. Only drain once on the very first Stage-2 step so
-    // non-hot layers retain full async lookahead overlap across steps.
-    if (pimpl->stage2_steps_run == 0 && pimpl->lookahead.enabled) {
+    // false->true graduation. Also drain when re-entering Stage-2 after a
+    // non-Stage-2 step (e.g. multi-row verify -> B=1) so no in-flight lookahead
+    // worker from the prior step can evict a slot now mapped on DSP.
+    if (pimpl->lookahead.enabled &&
+        (pimpl->stage2_steps_run == 0 || !pimpl->stage2_prev_step_active)) {
         pimpl->lookahead.drain();
     }
     pimpl->release_protected_layer_locked();
@@ -1243,6 +1250,7 @@ bool llama_moe_slot_runtime::begin_stage2_step(int n_rows) {
 
     pimpl->stage2_step_active.store(true, std::memory_order_release);
     pimpl->stage2_step_n_rows = n_rows;
+    pimpl->stage2_prev_step_active = true;
     return true;
 }
 
