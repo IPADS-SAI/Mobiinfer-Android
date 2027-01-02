@@ -12,7 +12,6 @@ import io.noties.markwon.syntax.Prism4jTheme;
 import io.noties.markwon.syntax.Prism4jThemeDarkula;
 import io.noties.markwon.syntax.Prism4jThemeDefault;
 import io.noties.markwon.syntax.SyntaxHighlightPlugin;
-import io.noties.prism4j.Prism4j;
 import io.noties.prism4j.annotations.PrismBundle;
 
 // Bundle only Python; other code blocks retain ordinary Markdown formatting.
@@ -24,7 +23,7 @@ public final class MarkdownRenderer {
         boolean dark = (context.getResources().getConfiguration().uiMode
                 & Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES;
         Prism4jTheme theme = dark ? Prism4jThemeDarkula.create() : Prism4jThemeDefault.create();
-        return SyntaxHighlightPlugin.create(new Prism4j(new PythonGrammarLocator()), theme);
+        return SyntaxHighlightPlugin.create(new CachingPrism4j(new PythonGrammarLocator()), theme);
     }
 
     /** Full Markdown renderer with native table formatting for completed messages and committed table rows. */
