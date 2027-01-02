@@ -1075,19 +1075,35 @@ int32_t llama_moe_slot_runtime::impl::resolve_ownership_group() const {
 
 
 
+int32_t llama_moe_slot_runtime::impl::layer_to_group(size_t il) const {
+    return llama_moe::config::layer_to_arena_group(
+            il, model.layers.size(), ownership_group, arena_group_ranges);
+}
+
+
 size_t llama_moe_slot_runtime::impl::group_begin(int32_t g) const {
-    if ((size_t) g < arena_group_ranges.size()) {
-        return arena_group_ranges[(size_t) g].first;
+    if (g < 0) {
+        return model.layers.size();
     }
-    return (size_t) g * (size_t) ownership_group;
+    if (!arena_group_ranges.empty()) {
+        return (size_t) g < arena_group_ranges.size()
+            ? arena_group_ranges[(size_t) g].first
+            : model.layers.size();
+    }
+    return std::min(model.layers.size(), (size_t) g * (size_t) std::max<int32_t>(1, ownership_group));
 }
 
 
 size_t llama_moe_slot_runtime::impl::group_end(int32_t g) const {
-    if ((size_t) g < arena_group_ranges.size()) {
-        return arena_group_ranges[(size_t) g].second;
+    if (g < 0) {
+        return model.layers.size();
     }
-    return std::min(model.layers.size(), group_begin(g) + (size_t) ownership_group);
+    if (!arena_group_ranges.empty()) {
+        return (size_t) g < arena_group_ranges.size()
+            ? arena_group_ranges[(size_t) g].second
+            : model.layers.size();
+    }
+    return std::min(model.layers.size(), group_begin(g) + (size_t) std::max<int32_t>(1, ownership_group));
 }
 
 
@@ -1342,14 +1358,10 @@ bool llama_moe_slot_runtime::impl::extended_unmap_group(int32_t g, bool quaranti
 
 
 
-/// 按当前 layer_width 建全部组 arena；失败时清空并抛出（init 的 bank-only 回退
-/// 由调用方处理）。调用前 ownership_group 已确定。
-void llama_moe_slot_runtime::impl::build_arenas() {
-    window_arenas.clear();
-    layer_arena.assign(model.layers.size(), -1);
-    window_bytes = 0;
+void llama_moe_slot_runtime::impl::plan_arena_groups() {
     arena_group_ranges.clear();
-    if (env.ownership_max_mib > 0 && !chunk_paging && fixedva_layers.empty() && !env.k8_view && !model.layers.empty()) {
+    if (env.ownership_max_mib > 0 && !chunk_paging && fixedva_layers.empty() &&
+        !env.k8_view && !env.k8_reclaim && !has_k8_split() && !model.layers.empty()) {
         // Greedy size-capped uniform-slab grouping: pack contiguous layers up to
         // ownership_max_mib (capped by ownership_group if explicitly > 0) so every
         // 32-bit VMEM arena stays below HTP_VMEM_HUGE_BYTES with zero fragmentation.
@@ -1357,27 +1369,30 @@ void llama_moe_slot_runtime::impl::build_arenas() {
         const size_t max_layers = (env.ownership_group_present && env.ownership_group > 0)
                                       ? (size_t) env.ownership_group
                                       : model.layers.size();
-        size_t il = 0;
-        while (il < model.layers.size()) {
-            const size_t start = il;
-            size_t acc_bytes = 0;
-            while (il < model.layers.size() && (il - start) < max_layers) {
-                const int32_t w = (il < layer_width.size()) ? layer_width[il] : 0;
-                const size_t lbytes = (layers[il].enabled && w > 0)
-                                          ? ((size_t) w * layer_window_bytes_per_slot(il))
-                                          : 0u;
-                if (il > start && acc_bytes + lbytes > max_bytes) {
-                    break;
-                }
-                acc_bytes += lbytes;
-                ++il;
-            }
-            arena_group_ranges.emplace_back(start, il);
+        std::vector<size_t> layer_bytes(model.layers.size(), 0u);
+        for (size_t il = 0; il < model.layers.size(); ++il) {
+            const int32_t w = (il < layer_width.size()) ? layer_width[il] : 0;
+            layer_bytes[il] = (il < layers.size() && layers[il].enabled && w > 0)
+                                  ? ((size_t) w * layer_window_bytes_per_slot(il))
+                                  : 0u;
         }
+        arena_group_ranges = llama_moe::config::build_arena_group_ranges(layer_bytes, max_bytes, max_layers);
         n_arena_groups = (int32_t) arena_group_ranges.size();
     } else {
-        n_arena_groups = (int32_t) ((model.layers.size() + (size_t) ownership_group - 1) / (size_t) ownership_group);
+        const size_t grp = (size_t) std::max<int32_t>(1, ownership_group);
+        n_arena_groups = (int32_t) ((model.layers.size() + grp - 1) / grp);
     }
+}
+
+
+
+/// 按当前 layer_width 建全部组 arena；失败时清空并抛出（init 的 bank-only 回退
+/// 由调用方处理）。调用前 ownership_group 已确定。
+void llama_moe_slot_runtime::impl::build_arenas() {
+    window_arenas.clear();
+    layer_arena.assign(model.layers.size(), -1);
+    window_bytes = 0;
+    plan_arena_groups();
     window_arenas.clear();
     window_arenas.resize((size_t) n_arena_groups);
     try {

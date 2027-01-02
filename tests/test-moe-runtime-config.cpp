@@ -278,6 +278,15 @@ void test_overrides_and_clamping() {
         const auto cfg_four = parse_from_maps({{"LLAMA_MOE_OWNERSHIP_GROUP", "4"}});
         CHECK(cfg_four.ownership_group_present && cfg_four.ownership_group == 4);
     }
+
+    // LLAMA_MOE_OWNERSHIP_MAX_MIB parsing & clamping [0, 16384]
+    {
+        CHECK(parse_from_maps({}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "-5"}}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "abc"}}).ownership_max_mib == 0);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "450"}}).ownership_max_mib == 450);
+        CHECK(parse_from_maps({{"LLAMA_MOE_OWNERSHIP_MAX_MIB", "20000"}}).ownership_max_mib == 16384);
+    }
 }
 
 void test_prop_precedence() {
@@ -442,6 +451,8 @@ void test_format_summary() {
         {"LLAMA_MOE_DECODE_SPLIT_OVERLAP", "0"},
         {"LLAMA_MOE_CHUNK_PAGING", "1"},
         {"LLAMA_MOE_CHUNK_ONLINE_REBALANCE", "0"},
+        {"LLAMA_MOE_OWNERSHIP_GROUP", "4"},
+        {"LLAMA_MOE_OWNERSHIP_MAX_MIB", "450"},
     };
     const std::string s1 = parse_from_maps(env).format_summary();
     const std::string s2 = parse_from_maps(env).format_summary();
@@ -455,6 +466,8 @@ void test_format_summary() {
     CHECK(s1.find("decode_split=0") != std::string::npos);
     CHECK(s1.find("chunk_paging=1") != std::string::npos);
     CHECK(s1.find("chunk_online_rebalance=0") != std::string::npos);
+    CHECK(s1.find("ownership_group=4") != std::string::npos);
+    CHECK(s1.find("ownership_max_mib=450") != std::string::npos);
 }
 
 } // namespace

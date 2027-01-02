@@ -824,6 +824,9 @@ std::string llama_moe_env_config::format_summary() const {
     if (ownership_group != 0) {
         append("ownership_group=" + std::to_string(ownership_group));
     }
+    if (ownership_max_mib > 0) {
+        append("ownership_max_mib=" + std::to_string(ownership_max_mib));
+    }
     if (!park_window) {
         append("park_window=0");
     }

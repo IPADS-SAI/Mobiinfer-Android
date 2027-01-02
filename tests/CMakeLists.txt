@@ -549,6 +549,13 @@ target_compile_features(test-moe-prefetch-runtime PRIVATE cxx_std_17)
 llama_test(test-moe-prefetch-runtime)
 set_tests_properties(test-moe-prefetch-runtime PROPERTIES TIMEOUT 30)
 
+add_executable(test-moe-slot-arena-group test-moe-slot-arena-group.cpp)
+target_include_directories(test-moe-slot-arena-group PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/ggml/src)
+target_link_libraries(test-moe-slot-arena-group PRIVATE llama Threads::Threads)
+target_compile_features(test-moe-slot-arena-group PRIVATE cxx_std_17)
+llama_test(test-moe-slot-arena-group)
+set_tests_properties(test-moe-slot-arena-group PROPERTIES TIMEOUT 30)
+
 add_executable(test-moe-portable test-moe-portable.cpp)
 target_include_directories(test-moe-portable PRIVATE ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/include)
 target_link_libraries(test-moe-portable PRIVATE ggml-base Threads::Threads)
@@ -1529,6 +1536,7 @@ set(MOBI_L0_CTESTS
     test-moe-runtime-config
     test-moe-shared-pf-dec-pool
     test-moe-slot
+    test-moe-slot-arena-group
     test-moe-stage2-lifecycle
     test-moe-step
     test-moe-unmap-state

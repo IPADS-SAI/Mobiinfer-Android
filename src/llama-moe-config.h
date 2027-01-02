@@ -154,6 +154,60 @@ inline int32_t resolve_default_ownership_group(
     return has_hexagon_32bit_vmem ? 1 : n_layers;
 }
 
+// Greedy size-capped uniform-slab grouping for 32-bit VMEM devices:
+// pack contiguous layers [start, end) into each arena group up to max_bytes
+// (and at most max_layers layers per group), advancing at least one layer per
+// group even if a single layer exceeds max_bytes.
+inline std::vector<std::pair<size_t, size_t>> build_arena_group_ranges(
+        const std::vector<size_t> & layer_bytes,
+        size_t max_bytes,
+        size_t max_layers) {
+    std::vector<std::pair<size_t, size_t>> ranges;
+    const size_t n = layer_bytes.size();
+    if (n == 0) {
+        return ranges;
+    }
+    const size_t cap_layers = std::max<size_t>(1, max_layers);
+    size_t il = 0;
+    while (il < n) {
+        const size_t start = il;
+        size_t acc_bytes = 0;
+        while (il < n && (il - start) < cap_layers) {
+            const size_t lbytes = layer_bytes[il];
+            if (il > start && (lbytes > max_bytes || acc_bytes > max_bytes - lbytes)) {
+                break;
+            }
+            acc_bytes += lbytes;
+            ++il;
+        }
+        ranges.emplace_back(start, il);
+    }
+    return ranges;
+}
+
+// Map a layer index to its arena group index.
+// When arena_group_ranges is non-empty (e.g. LLAMA_MOE_OWNERSHIP_MAX_MIB > 0),
+// locate the [first, second) range containing il; otherwise divide by
+// max(1, ownership_group). Returns -1 if il is out of range / uncovered.
+inline int32_t layer_to_arena_group(
+        size_t il,
+        size_t n_layers,
+        int32_t ownership_group,
+        const std::vector<std::pair<size_t, size_t>> & arena_group_ranges) {
+    if (!arena_group_ranges.empty()) {
+        for (size_t g = 0; g < arena_group_ranges.size(); ++g) {
+            if (il >= arena_group_ranges[g].first && il < arena_group_ranges[g].second) {
+                return (int32_t) g;
+            }
+        }
+        return -1;
+    }
+    if (il >= n_layers) {
+        return -1;
+    }
+    return (int32_t) (il / (size_t) std::max<int32_t>(1, ownership_group));
+}
+
 // LLAMA_MOE_PREFILL_PREFETCH_ALL_ROWS: threshold at which prefill prefetches all
 // experts for the next layer instead of running the lookahead router. <= 0 disables.
 inline constexpr int default_prefill_prefetch_all_rows = 512;
